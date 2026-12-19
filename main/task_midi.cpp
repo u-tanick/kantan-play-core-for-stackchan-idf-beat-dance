@@ -167,6 +167,8 @@ public:
         if (midi->receiveMessage(&message)) {
           do {
             ++rx_count;
+            // Reject malformed channel events before Learn, mappings or MIDI Thru.
+            if (message.status < 0xF0 && !message.validChannelData()) { continue; }
 #if !defined(KANPLAY_SAMPLER)
             if (me->_task_status_index != system_registry_t::reg_task_status_t::TASK_MIDI_INTERNAL
              && message.data.size() >= 2) {

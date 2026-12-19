@@ -26,6 +26,12 @@ namespace midi_driver {
         uint8_t type : 4;
       };
     };
+
+    bool validChannelData() const {
+      const size_t expected = (type == 0x0C || type == 0x0D) ? 1 : 2;
+      return status >= 0x80 && status < 0xF0 && data.size() == expected
+          && data[0] < 0x80 && (expected == 1 || data[1] < 0x80);
+    }
   };
 /*
   // MIDI Encoder class
@@ -50,7 +56,7 @@ namespace midi_driver {
   public:
     MIDI_Decoder() : _runningStatus(0) {}
     virtual ~MIDI_Decoder() = default;
-    void clear(void) { _data.clear(); }
+    void clear(void) { _data.clear(); _runningStatus = 0; }
 
     void addData(const std::vector<uint8_t>& data) {
       _data.insert(_data.end(), data.begin(), data.end());

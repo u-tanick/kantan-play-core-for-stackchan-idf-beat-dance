@@ -1893,10 +1893,14 @@ protected:
         reg_command_mapping_t(uint8_t button_count) : registry_t(button_count * 8, 0, DATA_SIZE_32) {}
         void setCommandParamArray(uint8_t button_index, def::command::command_param_array_t command)
         {
+            if (button_index >= getButtonCount()) { return; }
             set32(button_index * 8, command.raw32_0);
             set32(button_index * 8 + 4, command.raw32_1);
         }
-        def::command::command_param_array_t getCommandParamArray(uint8_t button_index) const { return def::command::command_param_array_t { get32(button_index * 8), get32(button_index * 8 + 4) }; }
+        def::command::command_param_array_t getCommandParamArray(uint8_t button_index) const {
+            if (button_index >= getButtonCount()) { return {}; }
+            return def::command::command_param_array_t { get32(button_index * 8), get32(button_index * 8 + 4) };
+        }
         void reset(void) {
             for (int i = 0; i < _registry_size; i += 4) {
                 set32(i, 0);

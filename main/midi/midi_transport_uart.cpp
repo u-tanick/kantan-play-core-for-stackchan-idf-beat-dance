@@ -84,11 +84,9 @@ std::vector<uint8_t> MIDI_Transport_UART::read(void)
     if (length > 0)
     {
       rxValueVec.resize(length);
-      size_t read_length = uart_read_bytes(uart_num, rxValueVec.data(), length, 1);
-      if (read_length != length) {
-        rxValueVec.resize(read_length);
-        // error
-      }
+      const int read_length = uart_read_bytes(uart_num, rxValueVec.data(), length, 1);
+      // A negative driver error must not become a huge unsigned allocation.
+      rxValueVec.resize(read_length > 0 ? size_t(read_length) : 0);
     }
   }
   return rxValueVec;

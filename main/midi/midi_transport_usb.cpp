@@ -238,7 +238,7 @@ namespace midi_driver {
         uint8_t *const p = transfer->data_buffer;
         {
           std::lock_guard<std::mutex> lock(mutex_rx);
-          for (int i = 0; i < transfer->actual_num_bytes; i += 4) {
+          for (int i = 0; i + 4 <= transfer->actual_num_bytes; i += 4) {
             if ((p[i] + p[i+1] + p[i+2] + p[i+3]) == 0) break;
             _rx_data.insert(_rx_data.end(), p + i, p + i + 4);
             ESP_LOGI("", "midi: %02x %02x %02x %02x",
@@ -805,7 +805,7 @@ std::vector<uint8_t> MIDI_Transport_USB::read(void)
        0, 0, 2, 3, 3, 1, 2, 3,
        3, 3, 3, 3, 2, 2, 3, 1,
     };
-    for (int i = 0; i < _rx_data.size(); i += 4) {
+    for (size_t i = 0; i + 4 <= _rx_data.size(); i += 4) {
       uint8_t cin = _rx_data[i] & 0x0f; // Code Index Number
       size_t len = cin_length_table[cin];
       if (len) {

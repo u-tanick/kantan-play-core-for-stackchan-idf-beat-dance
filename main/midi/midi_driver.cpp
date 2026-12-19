@@ -97,73 +97,43 @@ void MIDI_Encoder::pushMessage(uint8_t status_byte, uint8_t data1, uint8_t data2
 //*/
 bool MIDI_Decoder::popMessage(MIDI_Message* message)
 {
-  if (_data.empty()) { return false; }
-// printf("popMessage : data.size:%d\n", _data.size());
-//  printf("len:%d  data:%02X %02X %02X\n", _data.size(), _data[0], _data[1], _data[2]);
-//  fflush(stdout);
-
-  size_t index = 0;
-  if (_data[index] & 0x80) { // Status byte
-    message->status = _data[index++];
-    _runningStatus = message->status;
-  } else {
-    if (_runningStatus < 0x80) {
-      while (index < _data.size() && (_data[index] & 0x80) == 0) { ++index; }
-// printf("popMessage : invalid data erase : index:%d\n", index);
-      _data.erase(_data.begin(), _data.begin() + index);
-      return false;
-      // index = 0;
-      // _runningStatus = message->status;
+  // An interrupted message is discarded at the next non-realtime status.
+  // Keep scanning so a valid event already in this buffer needs no new IRQ.
+  size_t start = 0;
+  while (start < _data.size()) {
+    const uint8_t first = _data[start];
+    const bool explicit_status = first >= 0x80;
+    if (!explicit_status && !_runningStatus) { ++start; continue; }
+    const uint8_t status = explicit_status ? first : _runningStatus;
+    if (status < 0xF8) {
+      _runningStatus = status < 0xF0 ? status : 0;
     }
-    message->status = _runningStatus;
-  }
-  size_t dataByteLength = getDataByteLength(message->status);
-  if (dataByteLength == -1) {
-    _runningStatus = 0;
-// printf("popMessage : invalid data status:%02x\n", message->status);
-    _data.erase(_data.begin());
-    // _data.erase(_data.begin(), _data.begin() + index);
-    return false;
-  }
-
-  if (dataByteLength == 0) {
-    _runningStatus = 0;
-    if (message->status == 0xF0)
-    { // System Exclusive
-      size_t index_end = index;
-      // while (index_end < _data.size() && _data[index_end] != 0xF7) { ++index_end; }
-      while (index_end < _data.size() && ((_data[index_end] & 0x80) == 0)) { ++index_end; }
-      if (index_end == _data.size()) {
-        // システムエクスクルーシブの終了がまだバッファに入っていない場合
-        return false;
-      }
-      auto data = _data[index_end];
-      if (data > 0xF7) {
-        // システムエクスクルーシブ中に、システム・リアルタイム・メッセージが来た場合
-        // 当該メッセージを先に出力する
-        message->status = data;
+    const size_t begin = start + explicit_status;
+    const bool sysex = status == 0xF0;
+    const size_t end = sysex ? _data.size() : begin + getDataByteLength(status);
+    size_t pos = begin;
+    while (pos < end && pos < _data.size() && _data[pos] < 0x80) { ++pos; }
+    if (pos == _data.size() && (sysex || pos < end)) { break; }
+    if (pos < end) {
+      if (_data[pos] >= 0xF8) {
+        // Real-time bytes can occur even between a note and its velocity.
+        // Remove only that byte and keep the incomplete event for next time.
+        message->status = _data[pos];
         message->data.clear();
-        // 当該メッセージをバッファから削除
-        _data.erase(_data.begin() + index_end);
+        _data.erase(_data.begin() + pos);
+        if (start) { _data.erase(_data.begin(), _data.begin() + start); }
         return true;
       }
-      // if (_data[index_end] == 0xF7) {
-      //   ++index_end; // システムエクスクルーシブの終了バイトを含める
-      // }
-  // printf("sys ex:len:%d  , end:%02x\n", _data.size(), _data[index_end]);
-      message->data.assign(_data.begin() + index, _data.begin() + index_end);
-      _data.erase(_data.begin(), _data.begin() + index_end);
-      return true;
+      if (!sysex) { start = pos; continue; }
+      // Preserve the existing separate End Of Exclusive event.
     }
+    message->status = status;
+    message->data.assign(_data.begin() + begin, _data.begin() + pos);
+    _data.erase(_data.begin(), _data.begin() + pos);
+    return true;
   }
-  if (index + dataByteLength > _data.size()) {
-// printf("data len error: index:%d, dataByteLen:%d, data size:%d\n", index, dataByteLength, _data.size());
-// _data.clear();
-    return false;
-  }
-  message->data.assign(_data.begin() + index, _data.begin() + index + dataByteLength);
-  _data.erase(_data.begin(), _data.begin() + index + dataByteLength);
-  return true;
+  if (start) { _data.erase(_data.begin(), _data.begin() + start); }
+  return false;
 }
 
 //-------------------------------------------------------------------------
