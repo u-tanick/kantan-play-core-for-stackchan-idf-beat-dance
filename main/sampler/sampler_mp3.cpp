@@ -49,27 +49,9 @@ static uint32_t mp3_be32(const uint8_t* p)
 // LAME stores encoder delay and end padding in the first Xing/Info frame.
 // The decoded frame count alone includes both, creating a short silence at
 // the wrap even when the authored audio is exactly loopable.
-static mp3_gapless_t read_mp3_gapless(kanplay_ns::storage_read_stream_t* stream)
+static mp3_gapless_t parse_mp3_gapless(uint8_t* head, size_t count)
 {
   mp3_gapless_t info;
-  if (!kanplay_ns::storage_sd.seekStream(stream, 0)) { return info; }
-  uint8_t id3[10] = {};
-  if (kanplay_ns::storage_sd.readStream(stream, id3, sizeof(id3)) != (int)sizeof(id3)) {
-    return info;
-  }
-  size_t offset = 0;
-  if (memcmp(id3, "ID3", 3) == 0) {
-    if ((id3[6] | id3[7] | id3[8] | id3[9]) & 0x80u) { return info; }
-    offset = 10u + ((size_t)id3[6] << 21) + ((size_t)id3[7] << 14)
-           + ((size_t)id3[8] << 7) + id3[9];
-    if (id3[5] & 0x10u) { offset += 10u; }
-  }
-  if (offset + 192u >= stream->size || !kanplay_ns::storage_sd.seekStream(stream, offset)) {
-    return info;
-  }
-  uint8_t head[1024] = {};
-  const size_t count = std::min<size_t>(sizeof(head), stream->size - offset);
-  if (kanplay_ns::storage_sd.readStream(stream, head, count) != (int)count) { return info; }
   const int sync = MP3FindSyncWord(head, (int)count);
   if (sync < 0 || (size_t)sync + 4 >= count) { return info; }
   const uint8_t* frame = head + sync;
@@ -99,6 +81,30 @@ static mp3_gapless_t read_mp3_gapless(kanplay_ns::storage_read_stream_t* stream)
   info.valid = info.declared_frames != 0 && info.delay < 4096u
             && info.padding < 4096u;
   return info;
+}
+
+static bool mp3_audio_offset(kanplay_ns::storage_read_stream_t* stream, size_t& pos)
+{
+  auto& sd = kanplay_ns::storage_sd;
+  uint8_t id[10];
+  if (!sd.seekStream(stream,0) || sd.readStream(stream,id,sizeof(id)) != sizeof(id)) return false;
+  pos = 0;
+  if (!memcmp(id,"ID3",3)) {
+    if ((id[6]|id[7]|id[8]|id[9]) & 128) return false;
+    pos = 10 + (id[6]<<21) + (id[7]<<14) + (id[8]<<7) + id[9] + ((id[5]&16)?10:0);
+  }
+  return pos + 4 <= stream->size;
+}
+
+static mp3_gapless_t read_mp3_gapless(kanplay_ns::storage_read_stream_t* stream)
+{
+  size_t offset;
+  if (!mp3_audio_offset(stream, offset) || offset + 192u >= stream->size
+      || !kanplay_ns::storage_sd.seekStream(stream, offset)) return {};
+  uint8_t head[1024];
+  const size_t count = std::min<size_t>(sizeof(head), stream->size - offset);
+  if (kanplay_ns::storage_sd.readStream(stream, head, count) != (int)count) return {};
+  return parse_mp3_gapless(head, count);
 }
 
 static bool scan_mp3(const uint8_t* data, size_t size, mp3_scan_t* scan)
@@ -194,7 +200,8 @@ struct mp3_reader_t {
   }
   bool pump(kanplay_ns::storage_read_stream_t* stream, mp3_scan_t* scan,
             int16_t* output, uint32_t target_frames, uint32_t trim_head,
-            void (*progress)(), unsigned passes) {
+            void (*progress)(), unsigned passes, bool verify_tail = false,
+            uint32_t base = 0, uint32_t mask = UINT32_MAX) {
     bool read_error = false;
     for (unsigned pass = 0; pass < passes; ++pass) {
       if (valid - position < 4096 && stream->position < stream->size) {
@@ -206,7 +213,7 @@ struct mp3_reader_t {
         if (got <= 0) { read_error = true; break; }
         valid += (size_t)got;
       }
-      if (valid - position < 4 || (output && output_index >= target_frames)) { eof = true; break; }
+      if (valid - position < 4 || (output && !verify_tail && output_index >= target_frames)) { eof = true; break; }
       const int sync = MP3FindSyncWord(input + position, (int)(valid - position));
       if (sync < 0) {
         position = valid - std::min<size_t>(valid - position, 3);
@@ -250,7 +257,7 @@ struct mp3_reader_t {
                    trim_head + next_source + (fraction != 0) <= source_index) {
               // The weighted sum fits int32_t (32768 * 48000 < INT32_MAX).
               const int32_t f = int32_t(fraction);
-              output[output_index++] = !f ? current
+              output[(base + output_index++) & mask] = !f ? current
                 : int16_t((previous * (int32_t(output_rate) - f) + current * f) / int32_t(output_rate));
               fraction += scan->source_rate;
               if (fraction >= output_rate) {
@@ -275,12 +282,15 @@ static bool walk_mp3_stream(kanplay_ns::storage_read_stream_t* stream,
                             mp3_scan_t* scan, int16_t* output,
                             uint32_t target_frames, uint32_t* written,
                             bool* memory_error, uint32_t trim_head,
-                            void (*progress)(void))
+                            void (*progress)(void), const mp3_preview_info_t* estimate = nullptr)
 {
-  if (!kanplay_ns::storage_sd.seekStream(stream, 0)) { return false; }
+  if (!kanplay_ns::storage_sd.seekStream(stream, estimate ? estimate->offset : 0)) { return false; }
   mp3_reader_t reader;
   if (!reader.init(false)) { *memory_error = true; return false; }
-  if (!reader.pump(stream, scan, output, target_frames, trim_head, progress, UINT32_MAX)) return false;
+  if (!reader.pump(stream, scan, output, target_frames, trim_head, progress, UINT32_MAX, estimate != nullptr)) return false;
+  if (estimate && (scan->source_rate != estimate->source_rate
+      || scan->source_frames != estimate->verified_source_frames
+      || reader.output_index + 8 < target_frames)) return false;
   if (output && reader.have_previous) {
     while (reader.output_index < target_frames) output[reader.output_index++] = reader.previous;
   }
@@ -293,13 +303,8 @@ bool inspect_mp3_beat(kanplay_ns::storage_read_stream_t* stream, mp3_preview_inf
   info = {};
   auto& sd = kanplay_ns::storage_sd;
   const auto gapless = read_mp3_gapless(stream);
-  uint8_t id[10];
-  if (!sd.seekStream(stream,0) || sd.readStream(stream,id,sizeof(id)) != sizeof(id)) return false;
-  size_t pos = 0;
-  if (!memcmp(id,"ID3",3)) {
-    if ((id[6]|id[7]|id[8]|id[9]) & 128) return false;
-    pos = 10 + (id[6]<<21) + (id[7]<<14) + (id[8]<<7) + id[9] + ((id[5]&16)?10:0);
-  }
+  size_t pos;
+  if (!mp3_audio_offset(stream, pos)) return false;
   // Only count frame headers (including VBR). No decoder or PCM on Settings.
   constexpr size_t bytes = 8192;
   auto* buf = (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
@@ -329,6 +334,10 @@ bool inspect_mp3_beat(kanplay_ns::storage_read_stream_t* stream, mp3_preview_inf
     pos+=length;
     if (samples > rate*21u) break;
   }
+  // A partial header scan may suffice for Web display but must never
+  // truncate an import. Accept only EOF or a trailing ID3v1 tag.
+  if (pos == stream->size || (pos + 128 == stream->size && pos + 3 <= end
+      && !memcmp(buf + pos - first, "TAG", 3))) info.verified_source_frames = samples;
   free(buf);
   if (!ok || !samples) return false;
   if (gapless.valid) {
@@ -365,11 +374,30 @@ bool pump_mp3_beat(mp3_reader_t* reader, kanplay_ns::storage_read_stream_t* stre
   return true;
 }
 
+bool pump_mp3_beat(mp3_reader_t* reader, kanplay_ns::storage_read_stream_t* stream,
+                   const mp3_preview_info_t& info, int16_t* pcm, uint32_t& filled,
+                   bool& done, uint32_t base, uint32_t mask, unsigned passes)
+{
+  if (!reader->pump(stream, &reader->stats, pcm, info.frames, info.trim_head, nullptr,
+                    passes, true, base, mask)) return false;
+  if (reader->stats.source_rate && reader->stats.source_rate != info.source_rate) return false;
+  filled = reader->output_index;
+  done = reader->eof;
+  if (done) {
+    if (reader->stats.source_frames != info.verified_source_frames ||
+        !filled || filled + 8 < info.frames) return false;
+    while (filled < info.frames) pcm[(base + filled++) & mask] = reader->previous;
+  }
+  return true;
+}
+
 void close_mp3_beat(mp3_reader_t* reader) { delete reader; }
 #else
 bool inspect_mp3_beat(kanplay_ns::storage_read_stream_t*, mp3_preview_info_t&) { return false; }
 mp3_reader_t* open_mp3_beat(kanplay_ns::storage_read_stream_t*, const mp3_preview_info_t&) { return nullptr; }
 bool pump_mp3_beat(mp3_reader_t*, kanplay_ns::storage_read_stream_t*, const mp3_preview_info_t&, int16_t*, uint32_t&) { return false; }
+bool pump_mp3_beat(mp3_reader_t*, kanplay_ns::storage_read_stream_t*, const mp3_preview_info_t&,
+                   int16_t*, uint32_t&, bool&, uint32_t, uint32_t, unsigned) { return false; }
 void close_mp3_beat(mp3_reader_t*) {}
 #endif
 
@@ -478,6 +506,24 @@ mp3_decode_result_t decode_mp3_stream_mono_48k(
   return mp3_decode_result_t::unsupported_format;
 #else
   bool memory_error = false;
+  mp3_preview_info_t estimate;
+  if (inspect_mp3_beat(stream, estimate) && estimate.verified_source_frames
+      && estimate.frames >= 16 && estimate.frames <= max_frames
+      && estimate.frames <= max_pcm_bytes / sizeof(int16_t)) {
+    auto* output = (int16_t*)heap_caps_malloc(size_t(estimate.frames) * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (output) {
+      mp3_scan_t actual;
+      uint32_t written = 0;
+      if (walk_mp3_stream(stream, &actual, output, estimate.frames, &written, &memory_error,
+                          estimate.trim_head, progress, &estimate) && written == estimate.frames) {
+        *pcm = output;
+        *frames = written;
+        return mp3_decode_result_t::ok;
+      }
+      free(output);
+      memory_error = false;
+    }
+  }
   const mp3_gapless_t gapless = read_mp3_gapless(stream);
   mp3_scan_t scan;
   if (!walk_mp3_stream(stream, &scan, nullptr, 0, nullptr, &memory_error,

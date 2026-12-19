@@ -347,7 +347,9 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
   - Select BeatのPattern/MIDI行でFn1を押すと、候補を本来のTempoで1周だけ試聴する。MIDIにTempo情報がない場合は120 BPMとする。現在のTempo / Beat Repeatは適用しない
   - Pattern試聴は現在のLoopと生演奏を停止し、最大20秒のモノラル一時PCM（8秒以下は32kHz、8秒超は16kHz）へオフライン合成して専用Voiceで再生する。現在のBeat Pool、Kit、Recイベントは書き換えない
   - 現在のPattern KitがRAMにある場合はそのPCMを読み取り専用で利用し、不足Padだけ内蔵WAVを直接参照する。試聴停止、カーソル移動、Back / Exit、自然終了で一時PCMを解放する
-  - Audio Beat（WAV/MP3）と`Sampler Pad`の選択行ではFn1で最大2秒を試聴／停止する。Pattern/MIDIは専用の一時PCMで試聴する。いずれもカーソル移動、Back、OKで必ず停止する
+  - SDのAudio Beat（WAV/MP3）はFn1で先頭から順次再生し、全体（最大20秒）をループする。Fn1の再押下、カーソル移動、Back、Exit、OKで停止する。`Sampler Pad`と通常のサンプル試聴は最大2秒のまま
+  - 本体のMP3試聴はファイルエディタと同じく再生前に長さを調べ、原則2秒分のPCMを先読みする。短い音源は全体の変換が終わり次第再生する。供給が途切れた場合は1秒分の補充または変換完了を待って再開する。メモリ不足時は循環バッファの容量に応じて先読み量を減らす
+  - Audio Beatの試聴中にOKで選択した場合、テンポ選択中もPCMを保持し、確定時は未変換の残りだけを処理する。全体を保持できる場合は試聴中に自動トリムを適用し、確定時に同じ範囲とPCMを引き継ぐ。メモリ不足時は64〜256 KiBの循環バッファでSDから元の範囲を繰り返し、確定時に通常の読み込みと自動トリムを行う
   - `Select Kit` はPattern Beat表示時だけ現れ、`Acoustic` / `Dance` / `Chiptune` のドラム音色セットを選ぶ。Audio Beatには適用しない
   - `Sampler Pad` はPadをプレビューしてから確認し、現在のStart/End/Reverseを反映した独立Audio Beatを作る。元Padは変更・削除しない。作成したBeatは`/sampler/session/beat_from_pad.wav`へ保存し、以後のPad編集や削除からも独立する
   - Beat選択中のプレビューはSamplerの記録済みシーケンスだけを一時Muteし、Beat単体を確認できるようにする。停止、タイムアウト、選択変更、メニュー離脱、再生失敗の全経路で一時Muteを解除し、ユーザーのMixer/Play Mute設定は変更しない

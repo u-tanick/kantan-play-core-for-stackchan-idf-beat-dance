@@ -126,8 +126,8 @@ static void service()
   const auto available = auto_trim ? std::min(filled,total-beat_trim::holdback(total,rate)) : filled;
   if (started) {
     beat_preview_bus.publish(available);
-  } else if (available >= (compressed ? 2 * rate : rate / 3)) {
-    beat_preview_bus.start(pcm,total,available,compressed ? rate : 0);
+  } else if (available >= (compressed ? mp3_preview_start_frames(rate) : rate / 3)) {
+    beat_preview_bus.start(pcm,total,available,compressed ? mp3_preview_refill_frames(rate) : 0);
     phase.store(phase_t::playing);
   }
 }

@@ -2366,16 +2366,18 @@ static void clear_pad_sample(uint8_t pad, bool remove_loop_events);
 static void clear_sound_pad_sample(performance_page_t page, uint8_t pad,
                                    bool remove_loop_events);
 static void clear_all_pad_samples(void);
-static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim = true);
+static bool load_audio_beat_file(const char* path, const char* display_name,
+                                 bool auto_trim = true, bool reuse_preview = false);
 static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* display_name,
                                         const char* file_path, uint8_t loop_repeats,
                                         bool auto_detect_key);
 static uint8_t* temp_alloc(size_t bytes);
-static void clear_menu_preview(void);
+static void clear_menu_preview(bool keep_beat = false);
 static void stop_web_beat_preview();
 static void release_menu_ktsynth_preview(void);
 static bool play_sound_page_preview(void);
 static bool play_menu_audio_preview(const char* path, uint32_t max_ms);
+static bool start_menu_audio_beat(const char* path);
 static bool play_menu_builtin_preview(const char* builtin_id, uint32_t max_ms);
 static bool play_menu_builtin_background_preview(const char* builtin_id, uint32_t max_ms);
 static bool decode_menu_ktsynth_preview(const uint8_t* data, size_t size,
@@ -12071,6 +12073,9 @@ static bool play_selected_menu_file_preview(void)
   if (has_lower_suffix(source, ".mid") || has_lower_suffix(source, ".midi")) {
     return play_menu_pattern_preview(path.c_str());
   }
+  if (kit_edit_state == kit_edit_state_t::select_bgm_wav && is_audio_file_name(source)) {
+    return start_menu_audio_beat(path.c_str());
+  }
   return play_menu_audio_preview(path.c_str(), preview_ms);
 }
 
@@ -14758,6 +14763,7 @@ static void menu_back(void)
     return;
   }
   if (kit_edit_state == kit_edit_state_t::confirm_beat_rec) {
+    clear_menu_preview();
     if (pending_beat_source == pending_beat_source_t::sd_midi) {
       kit_edit_state = kit_edit_state_t::select_midi_beat_mapping;
       menu_cursor = pending_midi_beat_mapping;
@@ -15437,7 +15443,8 @@ static bool parse_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
 static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
                                           const audio_beat_wav_stream_t& info,
                                           uint32_t output_rate, int16_t* output,
-                                          uint32_t output_frames, uint32_t first_frame = 0)
+                                          uint32_t output_frames, uint32_t first_frame = 0,
+                                          uint32_t base = 0, uint32_t mask = UINT32_MAX)
 {
   static constexpr size_t cache_bytes = 8192;
   auto* cache = temp_alloc(cache_bytes);
@@ -15474,7 +15481,7 @@ static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
       ok = false;
       break;
     }
-    output[i] = fraction && source + 1 < info.frames
+    output[(base + i) & mask] = fraction && source + 1 < info.frames
       ? (int16_t)((int32_t)a + (((int64_t)b - a) * fraction >> 16)) : a;
     if (!first_frame && (i & 0x07FFu) == 0) { draw_busy_status_dots_tick(); }
   }
@@ -15769,7 +15776,7 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
                      source == pending_beat_source_t::builtin_pattern);
   }
 
-  clear_menu_preview();
+  clear_menu_preview(source == pending_beat_source_t::sd_audio);
   kit_edit_state = kit_edit_state_t::idle;
   menu_page = menu_parent_page(menu_page_t::beat_select);
   menu_cursor = menu_parent_cursor(menu_page_t::beat_select);
@@ -15794,7 +15801,8 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
                             &midi_skipped_notes, -1, snapshot.events.size());
     break;
   case pending_beat_source_t::sd_audio:
-    ok = load_audio_beat_file(pending_beat_path, pending_beat_name);
+    ok = load_audio_beat_file(pending_beat_path, pending_beat_name, true, true);
+    clear_menu_preview();
     break;
   case pending_beat_source_t::sampler_pad:
     ok = beat_pending_source_pad >= 0 && make_beat_from_sample_pad((uint8_t)beat_pending_source_pad);
@@ -15885,7 +15893,7 @@ static void begin_pending_beat_load(void)
 static void select_background_wav(void)
 {
   if (menu_cursor >= kit_wav_list.size()) { return; }
-  clear_menu_preview();
+  clear_menu_preview(true);
   const auto& f = kit_wav_list[menu_cursor];
   std::string name = f.filename;
   if (name.rfind("pattern:", 0) == 0) {
@@ -31880,8 +31888,22 @@ static void release_menu_ktsynth_preview(void)
   if (menu_visible) { draw_menu_keypad(true); }
 }
 
-static void clear_menu_preview(void)
+#include "sampler_menu_beat_preview.inl"
+
+static bool start_menu_audio_beat(const char* path)
 {
+  if (!menu_beat::preview.start(path)) {
+    menu_beat::preview.stop();
+    return false;
+  }
+  synth_menu_preview_sample_active = true;
+  return true;
+}
+
+static void clear_menu_preview(bool keep_beat)
+{
+  if (keep_beat) menu_beat::preview.park();
+  else menu_beat::preview.stop();
   stop_web_beat_preview();
   web_preview_result.fetch_and(~1u);
   if (midi_bass_preview.pad >= 0) {
@@ -31927,6 +31949,13 @@ static void clear_menu_preview(void)
 
 static void service_synth_menu_preview(uint32_t now)
 {
+  auto& preview = menu_beat::preview;
+  if ((preview.pcm || preview.decoding()) && !preview.parked && !preview.pump()) {
+    clear_menu_preview();
+    if (menu_visible) draw_menu_keypad(true);
+    show_status_message("Preview unavailable", 1400, true);
+    return;
+  }
   auto& bass = midi_bass_preview;
   if (!bass.notes.empty() && (int32_t)(now - midi_preview_start) >= 0
    && (int32_t)(now - synth_menu_preview_stop_msec) < 0) {
@@ -32747,7 +32776,7 @@ static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* 
   return true;
 }
 
-static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim)
+static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim, bool reuse_preview)
 {
   set_audio_beat_error("");
   if (!path) {
@@ -32757,6 +32786,31 @@ static bool load_audio_beat_file(const char* path, const char* display_name, boo
   if (!kp::storage_sd.beginStorage()) {
     set_audio_beat_error("No SD");
     return false;
+  }
+  uint16_t source_bpm_x100 = 0;
+  uint32_t cached_frames = 0;
+  beat_trim::range_t cached_range{};
+  int16_t* cached = nullptr;
+  if (reuse_preview && auto_trim && menu_beat::preview.parked) {
+    const auto& preview = menu_beat::preview;
+    const size_t size = preview.stream.isOpen() ? preview.stream.size : kp::storage_sd.getFileSize(path);
+    cached = menu_beat::preview.take(path, size, audio_beat_pcm_budget_bytes(),
+                                     cached_frames, source_bpm_x100, cached_range);
+    menu_beat::preview.stop();
+  }
+  const auto install = [&](int16_t* pcm, uint32_t frames, uint32_t rate) {
+    const auto range = cached ? cached_range : auto_trim ? beat_trim::apply(pcm,frames,rate,source_bpm_x100)
+                                                        : beat_trim::range_t{0,frames};
+    if (range.start) memmove(pcm,pcm+range.start,range.size()*sizeof(int16_t));
+    install_audio_beat_pcm(pcm,range.size(),rate,display_name,path,1,true,
+                           source_bpm_x100 ? source_bpm_x100 : range.grid_bpm100);
+    // Allocation remains at the original size even after a logical trim.
+    sampler_pool_t::setAudioBeatBytes(size_t(frames)*sizeof(int16_t));
+    audio_beat.auto_trim = auto_trim;
+  };
+  if (cached) {
+    install(cached, cached_frames, sampler_audio_t::sample_rate);
+    return true;
   }
   kp::storage_read_stream_t stream;
   if (!kp::storage_sd.openReadStream(path, &stream)) {
@@ -32774,17 +32828,7 @@ static bool load_audio_beat_file(const char* path, const char* display_name, boo
     return false;
   }
   bool ok = false;
-  const uint16_t source_bpm_x100 = read_source_tempo(&stream);
-  const auto install = [&](int16_t* pcm, uint32_t frames, uint32_t rate) {
-    const auto range = auto_trim ? beat_trim::apply(pcm,frames,rate,source_bpm_x100)
-                                 : beat_trim::range_t{0,frames};
-    if (range.start) memmove(pcm,pcm+range.start,range.size()*sizeof(int16_t));
-    install_audio_beat_pcm(pcm,range.size(),rate,display_name,path,1,true,
-                           source_bpm_x100 ? source_bpm_x100 : range.grid_bpm100);
-    // Allocation remains at the original size even after a logical trim.
-    sampler_pool_t::setAudioBeatBytes(size_t(frames)*sizeof(int16_t));
-    audio_beat.auto_trim = auto_trim;
-  };
+  source_bpm_x100 = read_source_tempo(&stream);
   if (has_lower_suffix(path, ".mp3")) {
     int16_t* pcm = nullptr;
     uint32_t frames = 0;
@@ -39180,7 +39224,7 @@ static void service_startup_update_check_finish(void)
 static void service_sampler_cpu_clock(uint32_t now)
 {
   if (kp::system_registry == nullptr) { return; }
-  const bool busy = loop_playing
+  const bool busy = loop_playing || menu_beat::preview.decoding()
                  || sampler_music_player_t::state() == sampler_music_player_t::state_t::loading
                  || sampler_music_player_t::isPlaying()
                  || recording_pad >= 0
@@ -39379,11 +39423,15 @@ static void update(void)
   service_edit_trim_reset_hold(msec);
   service_sample_add_hold(msec);
   service_sample_delete_confirm(msec);
-  service_sample_asset_compaction(msec);
-  service_pending_sustain_analysis();
-  service_sampler_sustain_cache();
-  service_pending_session_save();
-  service_sample_stretch(msec);
+  // File Editor also suspends idle maintenance during streaming. Don't
+  // let SD saves or offline pitch renders block a menu MP3 decoder batch.
+  if (!menu_beat::preview.decoding()) {
+    service_sample_asset_compaction(msec);
+    service_pending_sustain_analysis();
+    service_sampler_sustain_cache();
+    service_pending_session_save();
+    service_sample_stretch(msec);
+  }
   if (loop_record_full_notice_pending) {
     loop_record_full_notice_pending = false;
     if ((int32_t)(msec - loop_record_full_notice_cooldown_msec) >= 0) {

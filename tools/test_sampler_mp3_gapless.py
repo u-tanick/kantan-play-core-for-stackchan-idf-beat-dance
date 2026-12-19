@@ -80,7 +80,8 @@ def main():
     source = (ROOT / "main/sampler/sampler_mp3.cpp").read_text()
     structures = source[source.index("struct mp3_gapless_t {"):
                         source.index("static uint32_t mp3_be32(")]
-    signatures = ["static uint32_t mp3_be32(", "static mp3_gapless_t read_mp3_gapless("]
+    signatures = ["static uint32_t mp3_be32(", "static mp3_gapless_t parse_mp3_gapless(",
+                  "static bool mp3_audio_offset(", "static mp3_gapless_t read_mp3_gapless("]
     with tempfile.TemporaryDirectory(prefix="sampler-gapless-test-") as directory:
         path = pathlib.Path(directory)
         harness = path / "test.cpp"
