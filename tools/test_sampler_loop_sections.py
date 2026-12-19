@@ -122,9 +122,9 @@ def main() -> None:
     print("PASS: Duplicate and Blank insert after current; Delete is protected and boundary-queued")
 
     clear = function(source, "static void clear_rec_data(")
-    assert "event.page != performance_page_t::drum || event.layer != 0" in clear
+    assert "event.page != performance_page_t::drum && !is_part_pattern_event(event)" in clear
     assert "is_part_pattern_event(event)" in clear
-    assert "loop_events.swap(patterns);" in clear
+    assert "loop_events.erase(" in clear and "auto_configure_loop_grid" not in clear
     assert "loop_sections" not in clear
     assert "if (!loop_length_fixed) { loop_playing = false; }" in activate
     for sig in ("static bool loop_undo_current_page(", "static void delete_part_pattern(",
@@ -137,7 +137,7 @@ def main() -> None:
     assert "loop_clear_prompt.active" in function(source, "static void process_touch(")
     assert '"Clear Patterns"' in source and '"Clear Pattern"' not in source
     print("PASS: section clear confirmation and final-event reset paths")
-    print("PASS: Clear Rec affects only the current section and retains Pattern layer 0")
+    print("PASS: Clear Rec affects only the current section and retains all Beat layers")
 
     save = function(source, "static bool save_kit_to_storage(")
     assert 'doc["version"] = project_format_version;' in save
@@ -179,6 +179,10 @@ def main() -> None:
     playback = function(source, "static void refresh_loop_playback_events(")
     assert "beat_format == beat_format_t::audio" in playback
     assert "event.page == performance_page_t::drum" in playback
+    for sig in ("static void play_audio_beat_at(", "static void resync_audio_beat_at_cycle_head("):
+        assert "loop_sections[current_loop_section].audio_beat_removed" in function(source, sig)
+    assert 'section["audioBeatRemoved"]' in save and 'stored_section["audioBeatRemoved"]' in load
+    assert "added.audio_beat_removed = source.audio_beat_removed" in add
     print("PASS: shared Audio Beat suppresses retained per-section Pattern playback without duplicating PCM")
 
 

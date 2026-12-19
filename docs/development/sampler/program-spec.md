@@ -331,8 +331,8 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
 - ループ・伴奏パターンの消去、サンプルの重ね合わせ、テンポやピッチ変更に伴うSD保存の確認画面では、下ダイヤルの押し込みでもOKを選べる。Backと同時に押した場合はBackを優先する
 - Loop: `Quantize` / `Clear Rec` / `Clear Loop` / `Add Loop Section` / `Delete Loop Section` / `Save as Beat`
   - Note Off Gridは独立したUIを持たず、Note Gridの2倍の分割数へ自動追随する。内部値は16 / 32 / 64 / 128 / 256としてProject/Resumeへ保持する
-  - `Clear Rec` はユーザーが記録したSampler / Bass / Melody / Chord / Beatの演奏レイヤーだけを消去する。伴奏パターンと音源は維持する。演奏記録も伴奏もなくなった場合はループ長を未確定に戻す
-  - `Clear Loop`（ループを空にする）は現在のセクションの演奏記録と伴奏パターンを消去する。セクション自体、各キット、シンセ音色、キー、スケールは残す。Audio Beatは単一セクションでは割り当てを解除し、複数セクションでは共有音源とループ長を維持する。SDのファイルは削除しない
+  - `Clear Rec` は現在のセクションで録音したSampler / Bass / Melody / Chordの演奏を消去する。Beatは手打ち・重ね録りを含めて全て残し、Audio Beat、登録済みシンセ伴奏パターン、音源も維持する。演奏記録も伴奏もなくなった場合はループ長を未確定に戻す
+  - `Clear Loop`（ループを空にする）は現在のセクションの演奏記録と伴奏パターンを消去する。セクション自体、各キット、シンセ音色、キー、スケールは残す。Audio Beatは単一セクションでは割り当てを解除し、複数セクションでは現在のセクションだけ再生を解除し、他のセクションの共有音源とループ長を維持する。解除状態は `loop.sections[].audioBeatRemoved` に保存し、Audio Beatを新しく読み込むと全セクションで有効になる。SDのファイルは削除しない
   - `Clear Loop`と`Clear Patterns`は対象セクションと消去内容を確認し、OKで実行、Backで中止。確認中に対象や記録が変わった場合は実行しない
   - `Add Loop Section`の下に`Duplicate Current Loop`と`Add Blank Loop`を置く。前者は現在Section全体、後者は現在のPattern Beatだけを引き継いだユーザー演奏なしのSectionを、どちらも現在位置の直後へ挿入する。最大4 Section
   - 追加結果は`S1 DUPLICATED AS S2`、`S1 PATTERN > BLANK S2`などコピー元と追加先が分かるメッセージで通知する。`Delete Loop Section`は2回押しで確定し、最低1 Sectionを残す
@@ -745,7 +745,7 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
   - 停止中のENC3選択は即時、再生中は次のLoop境界で切り替える。ヘッダーは現在Sectionと予約先を`S1 > S3`形式で表示し、現在Sectionへ戻す選択で予約を解除する
   - 境界では旧Sectionの記録済みNoteを安全に閉じ、物理的に押下中のライブ発音は維持する。Section確定後に再生スナップショットを更新してから先頭イベントを走査し、0msイベントを欠落／二重発火させない
   - Duplicateは現在Section全体、Blankはドラムのlayer 0と各シンセのパターンを引き継ぎ、現在Sectionの直後へ挿入する。Deleteは2.5秒以内の2回押しで確定する。再生中の追加先選択と削除はLoop境界で確定する
-  - Undo履歴は現在Loop Section専用で、Section切替時に破棄する。`Clear Rec`は現在Sectionの演奏記録を消し、ドラムのlayer 0と各シンセのパターンを残す
+  - Undo履歴は現在Loop Section専用で、Section切替時に破棄する。`Clear Rec`は現在SectionのBeat以外の演奏記録を消し、ドラムの全レイヤーと各シンセのパターンを残す
 - ループ長:
   - 新規ループ記録時は最初のPad押下から `END` Fn押下までの長さで確定
   - Pattern Beatは2小節または4小節を推奨。新規作成・MIDI取り込み時は1パターン最大20秒。本体の新規パターン記録は20秒で長さが確定し、ループ記録を継続する。ビートなしの自由演奏にはこの上限を適用しない

@@ -1340,6 +1340,7 @@ static_assert(sizeof(loop_event_t) <= 16,
 static constexpr uint8_t loop_section_max = 4;
 struct loop_section_data_t {
   section_mix_t mix;
+  bool audio_beat_removed = false; // Shared PCM and clock, per-section assignment.
   std::vector<loop_event_t> events;
   char pattern_name[24] = {};
   uint32_t pattern_base_length_msec = 0;
@@ -7334,6 +7335,15 @@ static void draw_wave(void) {
     }
     if (current_page == performance_page_t::drum
      && beat_format == beat_format_t::audio && audio_beat.isValid()) {
+      if (loop_sections[current_loop_section].audio_beat_removed) {
+        c.setFont(&fonts::efontJA_16_b);
+        c.setTextSize(1);
+        c.setTextColor(0xA0A0A8u, 0x080810u);
+        c.setTextDatum(m5gfx::textdatum_t::middle_center);
+        c.drawString("NO AUDIO BEAT", w / 2, h / 2);
+        push_wave_canvas();
+        return;
+      }
       for (int x = 0; x < w; ++x) {
         const uint32_t a = ((uint64_t)x * audio_beat.frames) / w;
         uint32_t b = ((uint64_t)(x + 1) * audio_beat.frames) / w;
@@ -16435,7 +16445,8 @@ static void ask_loop_clear(bool whole)
     d.drawString(ja ? "演奏とパターンを消去" : "Erase notes and patterns", cx, 88);
     d.setTextColor(0xFFB050u, 0x101018u);
     if (prompt.audio && prompt.count > 1) {
-      d.drawString(ja ? "共有Audio Beatと長さは維持" : "Keep shared beat and length", cx, 128);
+      d.drawString(ja ? "この区間のAudio Beatを解除" : "Remove beat here only", cx, 120);
+      d.drawString(ja ? "共有の長さは維持" : "Keep shared length", cx, 145);
     } else {
       if (prompt.audio) { d.drawString(ja ? "Audio Beatの割当を解除" : "Remove Audio Beat", cx, 120); }
       d.drawString(ja ? "長さをリセットします" : "Reset loop length", cx, 145);
@@ -18480,47 +18491,6 @@ static void loop_reset_recording_state_if_empty(void)
   // by per-Pad delete, part clear and menu Clear Pattern, so the next hit
   // always starts a new capture consistently.
   loop_reset_recording_state();
-}
-
-static void clear_rec_data(void)
-{
-  const uint32_t section_length = loop_length_msec;
-  const bool pattern_beat = beat_format == beat_format_t::pattern;
-  bool has_bass_pattern = false;
-  std::vector<loop_event_t> patterns;
-  {
-    loop_events_guard_t guard;
-    patterns.reserve(loop_events.size());
-    for (const auto& event : loop_events) {
-      if (is_part_pattern_event(event)) {
-        has_bass_pattern = true;
-      } else if (!pattern_beat || event.page != performance_page_t::drum || event.layer != 0) {
-        continue;
-      }
-      patterns.push_back(event);
-    }
-  }
-
-  if (patterns.empty() && !audio_beat.isValid()) { reset_empty_pattern_metadata(); }
-  loop_reset_recording_state();
-  if (!patterns.empty()) {
-    {
-      loop_events_guard_t guard;
-      loop_events.swap(patterns);
-    }
-    update_loop_layer_sequence();
-    const uint32_t length = has_bass_pattern ? section_length : beat_pattern_base_length_msec
-      * std::max<uint8_t>(1, audio_beat.loop_repeats);
-    if (length) {
-      loop_length_msec = length;
-      loop_length_fixed = true;
-      auto_configure_loop_grid(length);
-    }
-    sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
-  }
-  advance_loop_events_revision();
-  invalidate_loop_timeline_cache();
-  save_resume_kit();
 }
 
 static bool looks_like_external_input(const int16_t* data, uint32_t frames)
@@ -26267,6 +26237,9 @@ static void activate_loop_section(uint8_t target)
     current_loop_section = target;
   }
   restore_active_loop_section_pattern_metadata();
+  if (audio_beat.isValid() && loop_sections[current_loop_section].audio_beat_removed) {
+    stop_audio_beat();
+  }
   // Entering a cleared section must wait for the first hit, not start the
   // twenty-second capture timer at the preceding section's loop boundary.
   if (!loop_length_fixed) { loop_playing = false; }
@@ -26347,6 +26320,7 @@ static bool add_loop_section(loop_section_add_mode_t mode)
     added.beat_repeats = source.beat_repeats;
     added.swing_amount = source.swing_amount;
     added.mix = source.mix;
+    added.audio_beat_removed = source.audio_beat_removed;
     for (uint8_t section = loop_section_count; section > insert; --section) {
       loop_sections[section] = std::move(loop_sections[section - 1u]);
     }
@@ -26378,6 +26352,9 @@ static void delete_active_loop_section_now(void)
     current_loop_section = std::min<uint8_t>(removed, loop_section_count - 1u);
   }
   restore_active_loop_section_pattern_metadata();
+  if (audio_beat.isValid() && loop_sections[current_loop_section].audio_beat_removed) {
+    stop_audio_beat();
+  }
   // Entering a cleared section must wait for the first hit, not start the
   // twenty-second capture timer at the preceding section's loop boundary.
   if (!loop_length_fixed) { loop_playing = false; }
@@ -30608,7 +30585,7 @@ static uint32_t circular_frame_distance(uint32_t a, uint32_t b, uint32_t frames)
 
 static void resync_audio_beat_at_cycle_head(uint32_t loop_pos_ms)
 {
-  if (!audio_beat.isValid()
+  if (!audio_beat.isValid() || loop_sections[current_loop_section].audio_beat_removed
    || active_mix().muted[(uint8_t)mixer_part_t::beat]) { return; }
 
   uint32_t frame = 0;
@@ -32590,7 +32567,7 @@ static void stop_audio_beat(void)
 
 static void play_audio_beat_at(uint32_t pos_ms)
 {
-  if (!audio_beat.isValid()
+  if (!audio_beat.isValid() || loop_sections[current_loop_section].audio_beat_removed
    || active_mix().muted[(uint8_t)mixer_part_t::beat]) { return; }
   // Half/Double Time changes how many source cycles fit in one transport
   // without changing its length, so source position follows playback speed.
@@ -32611,6 +32588,7 @@ static void play_audio_beat_at(uint32_t pos_ms)
 static void clear_audio_beat(void)
 {
   stop_audio_beat();
+  for (auto& section : loop_sections) { section.audio_beat_removed = false; }
   if (audio_beat.pcm) {
     M5.delay(8);
     free(audio_beat.pcm);
@@ -33297,11 +33275,46 @@ static bool is_backing_pattern(const loop_event_t& event)
       || is_part_pattern_event(event);
 }
 
+static void clear_rec_data(void)
+{
+#if !defined(M5UNIFIED_PC_BUILD)
+  while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) { vTaskDelay(1); }
+#endif
+  // A first take may already contain hand-played drums but have no END yet.
+  if (loop_playing && !loop_length_fixed) { loop_finish_length_capture(M5.millis()); }
+  stop_all_audio();
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
+  loop_section_delete_confirm = bass_confirm_section = -1;
+  {
+    loop_events_guard_t guard;
+    // Keep the complete Beat, including overdubs outside the first Repeat.
+    // Synth patterns are backing data, separate from recorded root gestures.
+    loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
+      [](const loop_event_t& event) {
+        return event.page != performance_page_t::drum && !is_part_pattern_event(event);
+      }), loop_events.end());
+  }
+  for (auto& history : loop_undo_history) { history.clear(); }
+  loop_reset_recording_state_if_empty();
+  update_loop_layer_sequence();
+  store_active_loop_section_pattern_metadata();
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+#if !defined(M5UNIFIED_PC_BUILD)
+  __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+  save_resume_kit();
+}
+
 static void clear_section_content(bool whole)
 {
   stop_all_audio();
-  if (whole && audio_beat.isValid() && loop_section_count == 1) { clear_audio_beat(); }
   if (whole) {
+    if (audio_beat.isValid()) {
+      if (loop_section_count == 1) { clear_audio_beat(); }
+      else { loop_sections[current_loop_section].audio_beat_removed = true; }
+    }
     loop_reset_recording_state();
     reset_empty_pattern_metadata();
   } else {
@@ -36334,6 +36347,7 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
     const auto& section_data = loop_sections[section_index];
     JsonObject section = sections.add<JsonObject>();
     write_mix(section["mixer"].to<JsonObject>(), section_data.mix);
+    if (audio_beat.isValid() && section_data.audio_beat_removed) { section["audioBeatRemoved"] = true; }
     JsonObject timing = section["timing"].to<JsonObject>();
     timing["lengthMs"] = section_data.length_msec;
     timing["lengthFixed"] = section_data.length_fixed;
@@ -37241,6 +37255,7 @@ static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
         JsonObject timing = stored_section["timing"].as<JsonObject>();
         JsonObject pattern = stored_section["pattern"].as<JsonObject>();
         auto& section_data = loop_sections[section_index];
+        section_data.audio_beat_removed = audio_beat.isValid() && (stored_section["audioBeatRemoved"] | false);
         section_data.mix = read_mix(stored_section["mixer"].as<JsonObjectConst>(), legacy_mix);
         section_data.length_msec = timing["lengthMs"] | loop_length_msec;
         section_data.length_fixed = timing["lengthFixed"] | loop_length_fixed;

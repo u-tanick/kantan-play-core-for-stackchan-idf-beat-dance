@@ -113,7 +113,7 @@ ${functionBody('static uint8_t builtin_beat_pattern_index(')}
 ${functionBody('static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events)\n{')}
 ${functionBody('static bool load_midi_beat_file(const char* path, const char* display_name,\n                                uint8_t start_note, bool* skipped_notes, int bass_channel,')}
 ${functionBody('static void reset_empty_pattern_metadata()')}
-${functionBody('static void clear_rec_data(void)\n{')}
+static void clear_rec_data();
 bool loop_service_busy = false, loop_playing = false, session_state_save_pending = false;
 int current_loop_section = 0, bass_confirm_section = -1, loop_swing_amount = 0;
 uint32_t bass_confirm_revision = 0, bass_confirm_until = 0;
@@ -156,6 +156,8 @@ uint8_t bass_imported_root_note = 0xff;
 uint16_t synth_sounding_layer[5][12] = {}, bass_phrase_layer = 0;
 void release_synth_trigger(performance_page_t, uint8_t, int) {}
 uint8_t loop_section_count = 1;
+struct { bool audio_beat_removed = false; } loop_sections[4];
+void vTaskDelay(int) { assert(false); }
 int pending_loop_section = -1, pending_loop_section_delete = -1, loop_section_delete_confirm = -1;
 constexpr performance_page_t pattern_parts[] = {performance_page_t::bass,performance_page_t::melody,performance_page_t::chord};
 void stop_all_audio() { loop_playing = false; }
@@ -264,6 +266,7 @@ ${functionBody('static uint32_t quantize_loop_note_off_pos_ms(uint32_t pos_ms, u
 ${functionBody('static void quantize_loop_events_to_length(uint32_t length_ms)\n{')}
 ${functionBody('static void loop_finish_length_capture(uint32_t now)\n{')}
 ${functionBody('static void service_pattern_capture_limit(uint32_t now)')}
+${functionBody('static void clear_rec_data(void)\n{')}
 int main() {
   kp::file = {'M','T','h','d',0,0,0,6,0,1,0,3,0,96};
   track({0,0x99,38,110,96,0x99,41,90,96,0x99,61,99,96,0xff,0x2f,0});
@@ -606,7 +609,34 @@ int main() {
   assert(loop_length_fixed && loop_length_msec==8000 && beat_tempo_bpm_x2==240);
   assert(beat_pattern_base_length_msec==8000 && audio_beat.loop_repeats==1);
   clear_rec_data();
+  assert(loop_events.size()==1 && loop_events.front().page==drums && loop_events.front().layer==1);
+  assert(loop_length_fixed && loop_length_msec==8000 && beat_pattern_base_length_msec==8000);
+
+  // Hand-played hits in later repeats must keep their positions and layers.
+  beat_pattern_base_length_msec=2000; audio_beat.loop_repeats=4;
+  loop_quantize_option_index=4;
+  loop_events={{drums,0,note_on,0,0},{drums,4,note_on,7500,15,0,99},
+               {drums,4,note_off,7750,15},{melody,3,note_on,100,16},
+               {chord,2,note_on,50,17},{performance_page_t::sample,3,note_on,250,18}};
+  clear_rec_data();
+  clear_rec_data();
+  assert(loop_events.size()==3 && loop_events[0].layer==0 && loop_layer_seq==16);
+  assert(loop_events[1].pos_ms==7500 && loop_events[1].velocity==99);
+  assert(loop_events[2].type==note_off && loop_events[2].pos_ms==7750);
+  assert(beat_pattern_base_length_msec==2000 && audio_beat.loop_repeats==4);
+  assert(loop_length_msec==8000 && loop_quantize_option_index==4);
+  clear_section_content(true);
   assert(loop_events.empty() && !loop_length_fixed && !beat_pattern_base_length_msec);
+
+  // A Beat recorded from scratch has no preset layer or base length.
+  beat_format=beat_format_t::none; loop_length_fixed=true; loop_length_msec=3100;
+  loop_events={{drums,2,note_on,2900,8},{basspart,1,note_on,300,9}};
+  clear_rec_data();
+  assert(loop_events.size()==1 && loop_events[0].pos_ms==2900 && loop_length_msec==3100 && loop_length_fixed);
+  loop_events={{melody,2,note_on,0,1}};
+  clear_rec_data();
+  assert(loop_events.empty() && !loop_length_fixed);
+  beat_format=beat_format_t::pattern;
   loop_section_count = 1;
   loop_events = {{drums, 0, note_on, 0, 0},{chord, 0, note_on, 10, 1, bass_pattern_flag}};
   loop_length_fixed = true;
@@ -621,8 +651,13 @@ int main() {
   clear_section_content(true);
   assert(loop_events.empty() && !loop_length_fixed);
   audio_beat.valid = true; beat_format = beat_format_t::audio; loop_section_count = 2;
+  current_loop_section=1;
   loop_events = {{melody,2,note_on,0,4}};
+  clear_rec_data();
+  assert(loop_events.empty() && audio_beat.valid && !loop_sections[1].audio_beat_removed);
   clear_section_content(true);
+  assert(loop_sections[1].audio_beat_removed && !loop_sections[0].audio_beat_removed);
+  current_loop_section=0;
   assert(loop_events.empty() && audio_beat.valid && loop_length_fixed && loop_length_msec==3500);
   loop_section_count = 1;
   clear_section_content(true);
