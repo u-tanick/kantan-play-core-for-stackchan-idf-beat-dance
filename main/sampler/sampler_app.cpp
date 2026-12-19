@@ -71,6 +71,10 @@
 #include "sampler_source_tempo.hpp"
 #include "sampler_web.hpp"
 
+#if !defined(M5UNIFIED_PC_BUILD)
+#include "sampler_reset.hpp"
+#endif
+
 namespace sampler_ns {
 namespace kp = kanplay_ns;
 using def::mode::sampler_mode_t;
@@ -4255,11 +4259,20 @@ static void clear_sampler_sustain_cache_for_pad(int pad)
 static size_t compact_sample_assets_now(bool restore_synth_cache)
 {
   if (!sampler_pool_t::compactionPending()) { return 0; }
-  // Compaction changes the backing PCM address. The caller guarantees that
-  // no audio voice is active; clear every prepared cache that still records
-  // the former source address before moving the shared ranges. Let the audio
-  // task finish its current block after the active flags have gone idle.
-  M5.delay(8);
+  // Silence between repeat hits is not idle. The independent clock can
+  // start a voice even when the main loop transport is stopped.
+  if (loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask) { return 0; }
+  M5.delay(8);  // Let the audio task finish the previous block.
+#if !defined(M5UNIFIED_PC_BUILD)
+  bool expected = false;
+  if (!__atomic_compare_exchange_n(&loop_service_busy, &expected, true, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { return 0; }
+  struct clock_release_t {
+    ~clock_release_t() { __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE); }
+  } release_clock;
+#endif
+  if (loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask
+   || sampler_cpu_has_active_voice()) { return 0; }
   sampler_audio_t::clearSynthSustainCache();
   for (auto& owner : sampler_sustain_cache_owner) { owner = -1; }
   const size_t reclaimed = sampler_pool_t::compactSparseAssets();
@@ -16875,7 +16888,11 @@ static void menu_execute_action(menu_action_t action)
       , (int)def::app::app_version_major, (int)def::app::app_version_minor, (int)def::app::app_version_patch
       , (unsigned)(((sampler_pool_t::pool_budget_bytes - sampler_pool_t::freeBytes()) * 100)
                    / sampler_pool_t::pool_budget_bytes));
-    show_status_message(msg, 1600, false);
+#if !defined(M5UNIFIED_PC_BUILD)
+    const size_t used = strlen(msg);
+    snprintf(msg + used, sizeof(msg) - used, " %s", sampler_reset::reason(esp_reset_reason()));
+#endif
+    show_status_message(msg, 4000, false);
     break; }
   case menu_action_t::web_manual:
     clear_status_message(false);
@@ -20297,7 +20314,7 @@ static void service_sample_stretch(uint32_t now)
   static uint32_t previous_bpm = 0;
   if (edit_pad < 0) { pitch_preview = pitch_preview_t::idle; }
   const bool audition = pitch_preview == pitch_preview_t::requested;
-  const bool busy = loop_playing || sample_grid_loop_active_mask || recording_pad >= 0
+  const bool busy = loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask || recording_pad >= 0
     || performance_record_active || performance_record_finishing || processing_screen_visible
     || ui_surface_exclusive || sampler_music_player_t::isPlaying();
   if (busy || (audition && sampler_cpu_has_active_voice())) {
@@ -38596,6 +38613,9 @@ static void power_on_base(void)
 
 static void init(void)
 {
+#if !defined(M5UNIFIED_PC_BUILD)
+  sampler_reset::begin();
+#endif
   // Keep loop recording allocation-free.  These vectors are touched from the
   // performance path, where a first-time heap growth can postpone a dense
   // synth hit by an audible amount.
@@ -38852,6 +38872,9 @@ static void init(void)
   // Probe once at boot so System > SD Card can distinguish READY from a
   // card-less startup. No file list or Project is loaded by this probe.
   kp::storage_sd.beginStorage();
+#if !defined(M5UNIFIED_PC_BUILD)
+  sampler_reset::report();
+#endif
   const external_input_mode_t boot_input_mode = external_input_mode;
   char boot_ble_address[sizeof(ble_preferred_address)] = {};
   char boot_ble_name[sizeof(ble_preferred_name)] = {};
@@ -38894,6 +38917,7 @@ static void init(void)
   // Wi-Fiを起動する挙動と、無線初期化のメモリピークを避ける。更新確認は
   // メニューのUpdateから明示的に実行でき、その場合は排他的にBLEを停止する。
   startup_update_check_pending = wifi_auto_update_check
+    && !sampler_reset::interrupted_check
     && kp::task_wifi_t::hasSavedSTAConfig()
     && external_input_mode != external_input_mode_t::ble_midi;
   startup_update_check_active = false;
@@ -38929,6 +38953,12 @@ static void init(void)
     show_status_message(message, 6000, true);
   }
 #if !defined (M5UNIFIED_PC_BUILD)
+  if (!ble_boot_recovery_stage && sampler_reset::unexpected(esp_reset_reason())) {
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Reset %s%s", sampler_reset::reason(esp_reset_reason()),
+             sampler_reset::saved ? " (SD log)" : "");
+    show_status_message(msg, 8000, true);
+  }
   // One clock tick may dispatch several voices plus pitch-bend MIDI. The
   // former 2KB stack was marginal for these nested C++ paths and could fail
   // only under dense loop automation, making the crash appear intermittent.
@@ -39056,6 +39086,7 @@ static void service_startup_update_check(uint32_t now)
   if (!startup_update_check_is_fully_idle(now)) { return; }
 
   startup_update_check_pending = false;
+  sampler_reset::phase = sampler_reset::checking;
   startup_update_check_active = true;
   startup_update_check_returning = false;
   begin_wifi_radio_request(wifi_radio_request_t::update_check);
@@ -39114,8 +39145,41 @@ static void service_sampler_cpu_clock(uint32_t now)
   }
 }
 
+#if !defined(M5UNIFIED_PC_BUILD)
+static void sample_reset_context(uint32_t now)
+{
+  static uint32_t last;
+  auto& s = sampler_reset::live;
+  if (s.magic && now - last < 5000) { return; }
+  last = now;
+  constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  s.magic = 0;
+  s.ms = now;
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, caps);
+  s.free_bytes = info.total_free_bytes;
+  s.low_bytes = info.minimum_free_bytes;
+  s.largest = info.largest_free_block;
+  s.main_stack = uxTaskGetStackHighWaterMark(nullptr);
+  s.ui_stack = touch_render_task_handle ? uxTaskGetStackHighWaterMark(touch_render_task_handle) : 0;
+  s.clock_stack = loop_clock_task_handle ? uxTaskGetStackHighWaterMark(loop_clock_task_handle) : 0;
+  s.mode = unsigned(current_mode);
+  s.page = unsigned(current_page);
+  s.section = current_loop_section + 1;
+  s.input = unsigned(external_input_mode);
+  s.flags = (loop_playing ? 1u : 0u) | (loop_record_enabled ? 2u : 0u)
+          | (menu_visible ? 4u : 0u) | (recording_pad >= 0 ? 8u : 0u)
+          | (cpu_performance_clock ? 16u : 0u) | (wifi_file_server_qr_active ? 32u : 0u)
+          | (wifi_update_active ? 64u : 0u) | (processing_screen_visible ? 128u : 0u);
+  s.magic = sampler_reset::signature;
+}
+#endif
+
 static void update(void)
 {
+#if !defined(M5UNIFIED_PC_BUILD)
+  sample_reset_context(M5.millis());
+#endif
   // With BLE selected the external controller is the primary instrument.
   // Its Note queue is drained first, with a strict time/message budget so the
   // Loop clock and local controls still receive a scheduling point.
@@ -39235,6 +39299,9 @@ static void update(void)
   if (startup_update_check_returning) {
     if (performance_ui_arena_suspended) { return; }
     startup_update_check_returning = false;
+#if !defined(M5UNIFIED_PC_BUILD)
+    sampler_reset::phase = 0;
+#endif
   }
   if (wifi_update_active || startup_update_check_active) { return; }
   service_sampler_sd_error();

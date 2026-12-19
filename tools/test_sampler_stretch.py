@@ -31,7 +31,7 @@ size_t available = 0;
 size_t sampler_pool_t::freeBytes() { return available; }
 bool loop_playing, performance_record_active, performance_record_finishing;
 bool pending_sample_sync, session_state_save_pending;
-bool processing_screen_visible, ui_surface_exclusive, edit_timing_page, sample_grid_loop_active_mask;
+bool processing_screen_visible, ui_surface_exclusive, edit_timing_page, sample_grid_loop_active_mask, pad_repeat_active_mask;
 int edit_pad = -1, recording_pad = -1, edit_param = 3;
 unsigned bpm = 13000;
 unsigned transport_bpm_x100() { return bpm; }
@@ -230,6 +230,12 @@ int main() {
   tick();
   assert(asset.stretch_position == partial);
   loop_playing = false;
+  for (auto pending : {&pad_repeat_active_mask, &sample_grid_loop_active_mask}) {
+    *pending = true;
+    tick();
+    assert(asset.stretch_position == partial);
+    *pending = false;
+  }
   for (unsigned target : {6000,12000,24000,48000}) {
     assert(slot.playbackTempoQ8(target)==256 && !stretch_target_frames(slot,target));
   }
