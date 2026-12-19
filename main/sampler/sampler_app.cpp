@@ -13099,7 +13099,8 @@ static void draw_wifi_setup_qr(void)
     // 2行を分離して、接続中・接続済みの長い文言も枠内に収める。
     d.setTextSize(1, 1);
     d.drawString(file_server ? (!file_server_connected ? "Connecting Wi-Fi..."
-                               : client_connected ? "File Editor Connected" : "Scan for File Editor")
+                               : client_connected ? sampler_menu_text("File Editor Connected")
+                                                  : sampler_menu_text("Scan for File Editor"))
                               : "Scan QR or type URL", cx, y + window_h - 4);
   } else {
     d.setTextSize(1, 1);
@@ -16221,7 +16222,7 @@ static const char* sampler_sd_busy_reason(void)
 {
   if (performance_record_active || performance_record_finishing) { return "RECORDING"; }
   if (performance_record_confirm_active) { return "SAVE RECORDING"; }
-  if (wifi_file_server_qr_active || sampler_web_storage_stop_requested) { return "FILE EDITOR"; }
+  if (wifi_file_server_qr_active || sampler_web_storage_stop_requested) { return sampler_menu_text("FILE EDITOR"); }
   if (processing_screen_visible || music_load_processing) { return "FILE OPERATION"; }
   return nullptr;
 }

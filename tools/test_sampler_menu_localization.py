@@ -50,6 +50,10 @@ assert 'if (ok || back || chop)' in nav and 'const int dir = back ? -1 : 1;' in 
 assert 'fg = btn == 4 ? menu_exit_label_color : menu_back_label_color;' in SOURCE
 
 for english, japanese in {
+    "File Editor": "ファイルエディタ",
+    "FILE EDITOR": "ファイルエディタ",
+    "File Editor Connected": "ファイルエディタ接続済",
+    "Scan for File Editor": "ファイルエディタを開く",
     "Beat Setting": "ビート設定",
     "Sampler Setting": "サンプラー設定",
     "Music Setting": "ミュージック設定",

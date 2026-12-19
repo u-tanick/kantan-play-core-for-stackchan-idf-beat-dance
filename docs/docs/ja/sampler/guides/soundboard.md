@@ -20,9 +20,9 @@
 
 [サンプルを追加する](../tutorials/add-sample.md){ .md-button }
 
-複数の音を整理して入れる場合は、File Editorが便利です。
+複数の音を整理して入れる場合は、ファイルエディタが便利です。
 
-[File EditorでAssignする](../reference/file-editor.md#assign-sample){ .md-button .md-button--primary }
+[ファイルエディタでAssignする](../reference/file-editor.md#assign-sample){ .md-button .md-button--primary }
 
 ## 2. 音を整える
 

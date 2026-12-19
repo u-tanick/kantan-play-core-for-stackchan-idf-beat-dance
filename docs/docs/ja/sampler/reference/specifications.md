@@ -58,4 +58,4 @@ WAV / MP3はmono / stereoを受け付けます。本体内部では用途に合�
 | Music | `/sampler/music/` |
 | Performance Recording | `/sampler/recordings/` |
 
-通常はフォルダーを直接操作せず、File Editorまたは本体メニューを使います。
+通常はフォルダーを直接操作せず、ファイルエディタまたは本体メニューを使います。

@@ -6,9 +6,9 @@ Music Playerでは、SDカードのWAV / MP3を曲全体として再生できま
 
 ## 1. MusicファイルをSDカードへ入れる
 
-File Editorの`Music`タブを開き、WAVまたはMP3をUploadします。MusicファイルはSDカードの`/sampler/music/`に保存されます。
+ファイルエディタの`Music`タブを開き、WAVまたはMP3をUploadします。MusicファイルはSDカードの`/sampler/music/`に保存されます。
 
-[File Editorの使い方](../reference/file-editor.md){ .md-button }
+[ファイルエディタの使い方](../reference/file-editor.md){ .md-button }
 
 ## 2. 曲を読み込む
 

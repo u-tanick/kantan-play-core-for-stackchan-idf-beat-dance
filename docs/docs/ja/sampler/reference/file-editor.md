@@ -1,10 +1,10 @@
-# File Editor
+# ファイルエディタ
 
-File Editorは、PCやスマートフォンからKANTAN SamplerのSDカード内ファイルを管理する画面です。
+ファイルエディタは、PCやスマートフォンからKANTAN SamplerのSDカード内ファイルを管理する画面です。
 
 サンプルタブとビートタブでは、内蔵PresetまたはSD上のサンプルをパッドへAssignできます。サンプルのStart / End、Pitch、Volumeなどは本体で編集します。
 
-## File Editorでできること
+## ファイルエディタでできること
 
 - サンプル、ビート、Kit、Project、Musicファイルの表示
 - SDカードへのUpload
@@ -14,15 +14,15 @@ File Editorは、PCやスマートフォンからKANTAN SamplerのSDカード内
 - サンプルのPreviewとパッドへのAssign
 - Sample KitとBeat Kitの読み込み・保存
 
-ビートのLoadや音量変更、Rec設定、ProjectのSave / Loadなど、本体の演奏状態を変える操作はFile Editorにはありません。
+ビートのLoadや音量変更、Rec設定、ProjectのSave / Loadなど、本体の演奏状態を変える操作はファイルエディタにはありません。
 
 ## 開く前の準備
 
 1. KANTAN SamplerをWi-Fiへ接続します
-2. 本体メニューから`File Editor`を選びます
+2. 本体メニューから`ファイルエディタ`を選びます
 3. 画面に表示されたQRコードまたはアドレスを、同じWi-Fiに接続したPCやスマートフォンで開きます
 
-File Editorを開いている間は、ファイル保護のため本体の演奏機能が制限されます。
+ファイルエディタを開いている間は、ファイル保護のため本体の演奏機能が制限されます。
 
 ## サンプルをAssignする { #assign-sample }
 
@@ -81,6 +81,6 @@ Beat Kitを開くとBEATパッドの音源と設定が切り替わります。�
 !!! warning
     Upload、Rename、Deleteの処理中は、本体の電源を切ったりSDカードを抜いたりしないでください。
 
-## File Editorを終了する
+## ファイルエディタを終了する
 
-本体で別の操作を行うとFile Editorを終了します。ファイル処理が進行中でないことを確認してから終了してください。
+本体で別の操作を行うとファイルエディタを終了します。ファイル処理が進行中でないことを確認してから終了してください。

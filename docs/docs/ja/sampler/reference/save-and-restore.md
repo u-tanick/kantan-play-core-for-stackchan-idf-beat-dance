@@ -76,6 +76,6 @@ Default Kitは個人用の保存先です。`Reset Kit`の結果には使われ�
 
 ## ファイルをPCへバックアップする
 
-File EditorではProject、Kitと、それぞれに対応する音声ファイルをDownloadできます。RenameやDeleteでは関連する音声フォルダーも一緒に処理されます。
+ファイルエディタではProject、Kitと、それぞれに対応する音声ファイルをDownloadできます。RenameやDeleteでは関連する音声フォルダーも一緒に処理されます。
 
-[File Editorの使い方](file-editor.md){ .md-button }
+[ファイルエディタの使い方](file-editor.md){ .md-button }

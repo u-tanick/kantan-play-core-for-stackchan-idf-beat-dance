@@ -101,7 +101,7 @@ static constexpr menu_item_ptr menu_system[] = {
   MENU_BUILDER(mi_tree_t              , 1    , { "Wi-Fi"           , "Wi-Fi"       }),
   MENU_BUILDER(mi_otaupdate_t         ,  2   , { "Update"          , "ファーム更新" }),
   MENU_BUILDER(mi_wifiap_t            ,  2   , { "Wi-Fi Setup"     , "Wi-Fi設定"    }),
-  MENU_BUILDER(mi_web_filer_t         ,  2   , { "File Editor"     , "ファイル編集" }),
+  MENU_BUILDER(mi_web_filer_t         ,  2   , { "File Editor"     , "ファイルエディタ" }),
   MENU_BUILDER(mi_webserver_t         ,  2   , { "Web server"      , "Webサーバ"    }),
   MENU_BUILDER(mi_tree_t              , 1    , { "System"           , "システム"     }),
   MENU_BUILDER(mi_tree_t              ,  2   , { "Control Mapping", "操作マッピング" }),

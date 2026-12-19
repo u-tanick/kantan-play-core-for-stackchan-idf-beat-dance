@@ -11,7 +11,7 @@
 | **内蔵サンプルをImport** | すぐに別の音を試したい |
 | **SDカードからImport** | 手元の効果音や音楽素材を使いたい |
 | **マイクでRecord** | 声、手拍子、机を叩いた音などをその場で録りたい |
-| **File EditorからAssign** | PCやスマートフォンで複数ファイルを整理しながら割り当てたい |
+| **ファイルエディタからAssign** | PCやスマートフォンで複数ファイルを整理しながら割り当てたい |
 
 ## 1. Loop再生を止める
 
@@ -58,11 +58,11 @@
 
 [マイク録音の詳しい手順](record-sample.md){ .md-button .md-button--primary }
 
-### File Editorを使う
+### ファイルエディタを使う
 
-複数のファイルをまとめて転送したい場合は、File Editorを使います。File Editorでは内蔵PresetとSDフォルダーを分けて表示し、選んだサンプルを任意のパッドへAssignできます。
+複数のファイルをまとめて転送したい場合は、ファイルエディタを使います。ファイルエディタでは内蔵PresetとSDフォルダーを分けて表示し、選んだサンプルを任意のパッドへAssignできます。
 
-[File Editorの使い方](../reference/file-editor.md){ .md-button }
+[ファイルエディタの使い方](../reference/file-editor.md){ .md-button }
 
 ## 追加したあとは
 

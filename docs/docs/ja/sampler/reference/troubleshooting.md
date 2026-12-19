@@ -65,9 +65,9 @@ Undoは現在パートの直前のRec操作へ適用されます。
 
 ## Music Playerの曲が表示されない
 
-- WAV / MP3をFile EditorのMusicタブへUploadする
+- WAV / MP3をファイルエディタのMusicタブへUploadする
 - SDカードの`/sampler/music/`に保存されているか確認する
-- File Editorを終了してから`Load Music`を開き直す
+- ファイルエディタを終了してから`Load Music`を開き直す
 
 ## Performance Recordingを開始できない
 
@@ -76,13 +76,13 @@ Undoは現在パートの直前のRec操作へ適用されます。
 - SDカードの空き容量を確認します
 - `Project` → `Performance Recording`がOnか確認します
 
-## File Editorを開けない
+## ファイルエディタを開けない
 
 1. 本体とPC・スマートフォンが同じWi-Fiか確認します
 2. `Wi-Fi Info`で本体の接続状態を確認します
 3. QRコードをもう一度読み取ります
 4. ゲストWi-Fiや端末間通信を禁止する設定を避けます
-5. 本体でFile Editorを終了し、再度開きます
+5. 本体でファイルエディタを終了し、再度開きます
 
 ## SDカードを挿し直しても表示されない
 
@@ -97,7 +97,7 @@ Undoは現在パートの直前のRec操作へ適用されます。
 ## Eject SD CardがBUSYになる
 
 画面に表示された処理を終えてから再実行します。Performance Recording中は録音を停止し、録音結果を
-保存または削除します。File Editor中はUpload、Rename、Deleteを終え、本体操作でFile Editorを終了します。
+保存または削除します。ファイルエディタ中はUpload、Rename、Deleteを終え、本体操作でファイルエディタを終了します。
 保存・読込画面が表示されている場合は完了を待ちます。
 
 ## BLE MIDIがつながらない

@@ -41,13 +41,13 @@ SDカードをPCなどへ移すときは、電源を切る代わりに次の手�
 | 状態 | 意味 |
 |---|---|
 | `READY` | SDカードを使用できます |
-| `BUSY` | 録音、保存、File EditorなどがSDカードを使用中です |
+| `BUSY` | 録音、保存、ファイルエディタなどがSDカードを使用中です |
 | `NOT INSERTED` | カードがないか、まだ読み込まれていません |
 | `SAFE TO REMOVE` | 安全に取り外せます |
 | `ERROR` | 読み書きに失敗しました。カードを確認して`Load SD Card`を実行します |
 
 Eject後も、すでに読み込んだサンプル、ビート、KANTAN Synth、Recは演奏できます。
-Music、保存、SDからの読込、File Editor、Performance Recordingは`Load SD Card`が成功するまで使えません。
+Music、保存、SDからの読込、ファイルエディタ、Performance Recordingは`Load SD Card`が成功するまで使えません。
 
 !!! danger
     録音、保存、Upload、Rename、Delete中にカードを物理的に抜くと、ファイルが破損することがあります。
