@@ -355,7 +355,7 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
   - `Select Kit` はPattern Beat表示時だけ現れ、`Acoustic` / `Dance` / `Chiptune` のドラム音色セットを選ぶ。Audio Beatには適用しない
   - `Sampler Pad` はPadをプレビューしてから確認し、現在のStart/End/Reverseを反映した独立Audio Beatを作る。元Padは変更・削除しない。作成したBeatは`/sampler/session/beat_from_pad.wav`へ保存し、以後のPad編集や削除からも独立する
   - Beat選択中のプレビューはSamplerの記録済みシーケンスだけを一時Muteし、Beat単体を確認できるようにする。停止、タイムアウト、選択変更、メニュー離脱、再生失敗の全経路で一時Muteを解除し、ユーザーのMixer/Play Mute設定は変更しない
-  - SDのAudio BeatとSampler Pad由来のAudio Beatは、読込後に楽曲向けのキー推定を行う。SDファイル名に独立した音名があればそのKeyを優先し、末尾の小文字`m`でマイナーが明示された場合は共通ScaleをMinorに、それ以外の有効なKey判定ではMajorにする。ファイル名からKeyを読めない場合は、十分な和声・低音の手がかりがあるときだけMelody/Bass/Chordの共通KeyとScaleを更新し、ドラムのみなど曖昧な素材は現在のKey/Scaleを維持する。組み込みBeatとPattern Beatは自動変更しない
+  - SDのAudio BeatとSampler Pad由来のAudio Beatは、読込後に楽曲向けのキー推定を行う。SDファイル名に独立した音名があればそのKeyを優先し、末尾の小文字`m`でマイナーが明示された場合は共通ScaleをMinorに、音名のみの場合はMajorにする。ファイル名からKeyを読めない場合は、十分な和声・低音の手がかりがあるときだけMelody/Bass/Chordの共通KeyとScaleを更新し、ドラムのみなど曖昧な素材は現在のKey/Scaleを維持する。組み込みBeatとPattern Beatは自動変更しない
 - Recデータがある状態でBeatを差し替えると、`Follow New Beat` / `Keep Current Tempo` / `Clear Rec` を選ぶ。`Follow New Beat` はSampler/Bass/Melody/Chordの記録位置を新しいLoop長へ比例配置し、Chopグループの再生倍率も新しいBeatへ合わせる。`Keep Current Tempo` はRec位置と現在のLoop長を保ち、読み込むAudio/Pattern Beat側を現在の速さへ合わせる。`Clear Rec` は記録を消して新しいBeatを基準にし、残っているChop素材は新しい速さへ追随する
 - Pattern Beatの読込み、Beat Repeat変更、通常のTempo変更は現在Sectionだけを更新し、他Sectionのイベント、Loop長、Beat Repeat、Tempo、Swingを変更しない。既存SectionでPatternを差し替える場合はそのSectionのBeat Repeatを維持し、空の新規Projectへ最初に読み込む場合だけRepeat 2を初期値にする
 - Beat読込み成功時の通知は、Audio/Pattern、テンポ追随方式、キー判定結果を区別せず `Beat Loaded` に統一する。内部形式を意識させず、失敗時だけ原因別メッセージを表示する
@@ -712,7 +712,9 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
 - Pattern対応形式: Standard MIDI File `.mid/.midi`、または本体Pad演奏
 - MP3はHelixで取り込み時に48kHz / mono / PCM16へ変換し、演奏中はデコードしない
 - LAME/Xingのgapless情報があるMP3は、エンコーダ遅延と末尾パディングを除いてPCM化し、ループ境界に余分な無音を残さない
-- Audio Beatのファイル名に独立した音名トークン（例: `_F_`、`_Eb_`）があれば作者の指定キーとして優先し、無い場合は音声解析を使う。`_Am_`、`_Ebm_`、`_F#m_` のように末尾の小文字 `m` でマイナーが明示された場合は共通ScaleをMinorへ変更する。音名のみの表記と有効な音声解析結果ではMajorへ変更し、判定できない場合はKey/Scaleとも維持する
+- Audio Beatのファイル名に独立した音名トークン（例: `_F_`、`_Eb_`）があれば作者の指定キーとして優先し、無い場合は音声解析を使う。`_Am_`、`_Ebm_`、`_F#m_` のように末尾の小文字 `m` でマイナーが明示された場合は共通ScaleをMinorへ変更する。音名のみの表記はMajorにする。判定できない場合はKey/Scaleとも維持する
+  - 音声解析では全体に分散した17区間で隣接音より際立つ成分を集計し、全12音の長三和音と短三和音を評価する。和音主体の音源では平行調をまとめてMajorで設定する
+  - 4拍子で2小節以上を想定できる場合、最大16拍の後半で低音の強さと倍音を調べる。繰り返すキックが明瞭なら解析位置だけを補正する。少数の低音が支配的な場合、出現頻度・冒頭・小節頭・全体の音程分布から主音を判断する。短3度が長3度より明確に強く、短3度または短7度のベースも繰り返し検出された場合は主音を保ってMinorにする。短7度だけではMinorにしない
 - 内部形式: PCM16 mono
 - 推奨長: 3〜8秒程度の2小節/4小節リズムトラック
 - 読込上限: 最大20秒。新規読み込み時のBeat Repeatは1回

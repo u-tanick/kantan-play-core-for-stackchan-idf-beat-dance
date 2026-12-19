@@ -16,6 +16,8 @@ PREAMBLE = r'''
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <new>
+#include "main/sampler/sampler_audio_beat_key.hpp"
 #include <vector>
 namespace sampler_ns {
 static uint8_t* temp_alloc(size_t bytes) { return (uint8_t*)malloc(bytes); }
@@ -78,12 +80,42 @@ int main() {
   assert(current_key == 9 && harmony_scale == 5); // filename works without audio confidence
   apply_audio_beat_key_detection(pcm.data(), frames, rate, "/loops/song.wav");
   assert(current_key == 9 && harmony_scale == 5 && last_auto_beat_key == -1);
+  // Rotate identical pitch-class evidence through every key. These are
+  // observations, not audio fixtures or a sequence of musical events.
+  for (int root=0; root<12; ++root) {
+    beat_key::analyser_t a{};
+    a.voiced = 16;
+    a.pitched = 16;
+    a.first_bass = root;
+    a.bass[root] = a.bass[(root+10)%12] = 8;
+    a.downbeats[root] = 4;
+    a.chroma[root] = 6;
+    a.chroma[(root+10)%12] = 5;
+    assert(a.decide(16).key < 0); // flat seventh alone is not a minor key
+    a.chroma[(root+3)%12] = 5;
+    auto result = a.decide(16);
+    assert(result.key == root && result.minor);
+    a.chroma[(root+3)%12] = 0;
+    a.chroma[(root+4)%12] = 5;
+    result = a.decide(16);
+    assert(result.key == root && !result.minor);
+    beat_key::analyser_t chord{};
+    chord.voiced = 15;
+    chord.chroma[root] = chord.chroma[(root+3)%12] = chord.chroma[(root+7)%12] = 5;
+    result = chord.decide(0);
+    assert(result.key == (root+3)%12 && !result.minor);
+  }
+  beat_key::analyser_t noise{};
+  noise.voiced = 12;
+  std::fill_n(noise.chroma, 12, 1.f);
+  assert(noise.decide(0).key < 0);
+  puts("PASS: 12 bass tonics, major/minor evidence, relative keys and inconclusive input");
   puts("PASS: audio key and filename tonic/minor precedence");
 }
 '''
 
 
-def main():
+def harness_source():
     source = (ROOT / "main/sampler/sampler_app.cpp").read_text()
     structures = source[source.index("struct chop_key_result_t {"):
                         source.index("// Estimate a musical centre", source.index("struct chop_key_result_t {"))]
@@ -92,15 +124,19 @@ def main():
                   "static void apply_audio_beat_key_detection("]
     detected_harmony = function(source, "static void set_detected_harmony(")
     assert("set_detected_harmony(detected_key.key, false);" in source)
-    hint_structure = source[source.index("struct audio_beat_key_hint_t {"):
+    hint_structure = source[source.index("using audio_beat_key_hint_t ="):
                             source.index("static audio_beat_key_hint_t audio_beat_filename_key_hint(")]
+    return PREAMBLE + structures + detected_harmony + hint_structure + "\n".join(
+        function(source, signature) for signature in signatures)
+
+
+def main():
     with tempfile.TemporaryDirectory(prefix="sampler-key-test-") as directory:
         path = pathlib.Path(directory)
         harness = path / "test.cpp"
-        harness.write_text(PREAMBLE + structures + detected_harmony + hint_structure + "\n".join(
-            function(source, signature) for signature in signatures) + HARNESS)
+        harness.write_text(harness_source() + HARNESS)
         binary = path / "test"
-        subprocess.run(["c++", "-std=c++17", "-O2", str(harness), "-o", str(binary)], check=True)
+        subprocess.run(["c++", "-std=c++17", "-O2", "-I",str(ROOT), str(harness), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
 

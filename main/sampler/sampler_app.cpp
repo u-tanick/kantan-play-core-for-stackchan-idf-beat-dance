@@ -51,6 +51,8 @@
 #include "sampler_audio.hpp"
 #include "sampler_beat_preview.hpp"
 #include "sampler_beat_trim.hpp"
+#include "sampler_audio_beat_key.hpp"
+#include <new>
 #include "sampler_amy_engine.hpp"
 #include "sampler_amy_probe.hpp"
 #include "sampler_pool.hpp"
@@ -8366,8 +8368,6 @@ static void set_harmony_key(uint8_t key, bool redraw = true)
 
 static void set_detected_harmony(uint8_t key, bool minor)
 {
-  // The audio analyser currently returns a major-key result. A filename's
-  // explicit trailing 'm' is the only source of a minor-key result.
   harmony_scale = minor ? 5 : 1; // Minor / Major
   melody_settings.scale = harmony_scale;
   bass_settings.scale = harmony_scale;
@@ -21684,14 +21684,8 @@ static chop_key_result_t detect_chop_music_key(const int16_t* pcm, uint32_t fram
   return result;
 }
 
-// Audio Beats and chopped songs use the same conservative music-key analysis.
-// Drum-only or uncertain material deliberately leaves the current Key alone:
-// unexpectedly changing the whole instrument layout is worse than missing a
-// weak key estimate.
-struct audio_beat_key_hint_t {
-  int8_t key = -1;
-  bool minor = false;
-};
+// A filename hint takes precedence over inferred harmony.
+using audio_beat_key_hint_t = beat_key::result_t;
 
 static audio_beat_key_hint_t audio_beat_filename_key_hint(const char* path)
 {
@@ -21714,7 +21708,7 @@ static audio_beat_key_hint_t audio_beat_filename_key_hint(const char* path)
     while (*end && !delimiter(*end)) { ++end; }
     const size_t length = (size_t)(end - token);
     // A lowercase trailing m is an explicit minor mode: Am, Ebm, F#m.
-    // A bare note preserves the user's current scale, as before.
+    // A bare note selects Major.
     const bool minor = length >= 2 && token[length - 1] == 'm';
     const size_t note_length = length - (minor ? 1u : 0u);
     if (note_length == 1 || note_length == 2) {
@@ -21740,20 +21734,25 @@ static audio_beat_key_hint_t audio_beat_filename_key_hint(const char* path)
 }
 
 static void apply_audio_beat_key_detection(const int16_t* pcm, uint32_t frames,
-                                           uint32_t sample_rate, const char* file_path)
+                                           uint32_t sample_rate, const char* file_path,
+                                           uint16_t bpm100 = 0)
 {
   last_auto_beat_key = -1;
-  const chop_key_result_t result = detect_chop_music_key(
-    pcm, frames, sample_rate, 0.08f, nullptr, 0, draw_busy_status_dots_tick);
-  // An explicit standalone filename note (for example *_112_F_*) is
-  // authored metadata and takes priority over a fallible full-mix estimate.
-  // Files without that hint use the conservative audio analysis as before.
-  const audio_beat_key_hint_t hint = audio_beat_filename_key_hint(file_path);
-  const int8_t key = hint.key >= 0 ? hint.key
-    : result.valid ? (int8_t)result.key : -1;
-  if (key < 0) { return; }
-  last_auto_beat_key = key;
-  set_detected_harmony((uint8_t)key, hint.key >= 0 && hint.minor);
+  auto result = audio_beat_filename_key_hint(file_path);
+  if (result.key < 0) {
+    auto* storage = temp_alloc(sizeof(beat_key::analyser_t));
+    if (!storage) return;
+    auto* analyser = new (storage) beat_key::analyser_t;
+    result = analyser->analyse(pcm, frames, sample_rate, [] {
+      draw_busy_status_dots_tick();
+      M5.delay(1);
+    }, bpm100);
+    analyser->~analyser_t();
+    free(storage);
+  }
+  if (result.key < 0) return;
+  last_auto_beat_key = result.key;
+  set_detected_harmony((uint8_t)result.key, result.minor);
   // A newly analysed source establishes a new pitch reference. Source-audio
   // micro-tuning is intentionally not estimated; only known speed changes
   // add a fine offset afterwards.
@@ -32667,7 +32666,7 @@ static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sampl
   const uint32_t previous_loop_length = loop_length_fixed ? loop_length_msec : 0;
   last_auto_beat_key = -1;
   if (auto_detect_key) {
-    apply_audio_beat_key_detection(pcm, frames, sample_rate, file_path);
+    apply_audio_beat_key_detection(pcm, frames, sample_rate, file_path, source_bpm_x100);
   }
   clear_audio_beat();
   stop_beat_voices();
