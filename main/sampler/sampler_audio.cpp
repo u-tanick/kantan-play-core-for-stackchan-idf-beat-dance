@@ -9,6 +9,7 @@
 #include <M5Unified.h>
 
 #include "sampler_audio.hpp"
+#include "sampler_beat_preview.hpp"
 #include "sampler_amy_engine.hpp"
 #include "sampler_performance_probe.hpp"
 #include "sampler_pcm_render.hpp"
@@ -2439,6 +2440,7 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
     int32_t min_level = INT32_MAX;
     int32_t max_level = INT32_MIN;
     mix_voice_block();
+    beat_preview_bus.mix(mixed_block);
     for (int i = 0; i < i2s_dma_frame_num; i += 2) {
       const mixed_buses_t mixed = mixed_block[i / 2];
       int64_t deck_l = 0;
@@ -2548,7 +2550,7 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
     int32_t min_level = INT32_MAX;
     int32_t max_level = INT32_MIN;
 
-    if (!output_muted) { mix_voice_block(); }
+    if (!output_muted) { mix_voice_block(); beat_preview_bus.mix(mixed_block); }
 
     for (int i = 0; i < i2s_dma_frame_num; i += 2) {
       // 入力(SAM音源/マイク)のパススルーにボイスをミキシング

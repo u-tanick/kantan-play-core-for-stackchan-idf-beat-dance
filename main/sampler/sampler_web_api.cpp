@@ -40,6 +40,11 @@ static constexpr const web_dir_t web_dirs[] = {
   { "projects", "/sampler/projects", ".json", 128 * 1024, "application/json", false },
 };
 
+// Only the Library importer can add missing audio to a Project bundle.
+static constexpr web_dir_t project_audio = {
+  "projects", "/sampler/projects", nullptr, 4 * 1024 * 1024, nullptr, true
+};
+
 static bool web_sd_mounted = false;
 
 static esp_err_t send_error(httpd_req_t* req, const char* status, const char* message)
@@ -134,6 +139,16 @@ static const web_dir_t* parse_dir_and_name(httpd_req_t* req, std::string* name)
     }
     if (path[token_len] != '/') { continue; }
     std::string decoded = url_decode(path + token_len + 1, path_len - token_len - 1);
+    if (strcmp(dir.token, "projects") == 0 && valid_relative_path(decoded, nullptr)) {
+      const auto slash = decoded.find('/');
+      if (slash != std::string::npos && is_asset_directory(dir, decoded.substr(0, slash))
+       && decoded.find('/', slash + 1) == std::string::npos
+       && (has_suffix(decoded, ".wav") || is_ktsynth_name(decoded))
+       && (req->method == HTTP_GET || req->method == HTTP_PUT)) {
+        if (name) { *name = decoded; }
+        return &project_audio;
+      }
+    }
     if (!valid_web_file_name(dir, decoded)) { return nullptr; }
     if (name) { *name = decoded; }
     return &dir;
@@ -273,6 +288,9 @@ static esp_err_t list_files(httpd_req_t* req, const web_dir_t& dir)
   std::string header;
   serializeJson(path, header);
   header.insert(0, "{\"path\":");
+  if (query_is_one(req, "capacity")) {
+    header += ",\"freeBytes\":" + std::to_string(kanplay_ns::storage_sd.availableBytes());
+  }
   header += ",\"files\":[";
   httpd_resp_send_chunk(req, header.c_str(), header.size());
   bool first = true;
@@ -405,7 +423,7 @@ static esp_err_t put_file(httpd_req_t* req, const web_dir_t& dir, const std::str
   }
   if (req->content_len == 0 || (size_t)req->content_len > dir.max_bytes) { return send_error(req, "413 Payload Too Large", "file too large"); }
   std::string path = full_path(dir, name);
-  const bool create_only = is_ktkit_name(name) && query_is_one(req, "createOnly");
+  const bool create_only = &dir == &project_audio || query_is_one(req, "createOnly");
   if (create_only && kanplay_ns::storage_sd.getFileSize(path.c_str()) >= 0) {
     return send_error(req, "409 Conflict", "This filename already exists. Choose a new name.");
   }
@@ -612,13 +630,38 @@ static esp_err_t response_ktsynth_preview(httpd_req_t* req)
 static esp_err_t response_state(httpd_req_t* req)
 {
   sampler_web_note_client_access();
-  std::string json;
-  const bool ok = query_is_one(req, "preview")
-    ? sampler_web_export_preview_state(json) : sampler_web_export_state(json);
-  if (!ok) { return send_error(req, "500 Internal Server Error", "state unavailable"); }
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json.c_str(), json.size());
+  char query[64], token[12];
+  if (httpd_req_get_url_query_str(req,query,sizeof(query)) == ESP_OK
+   && httpd_query_key_value(query,"beatPreview",token,sizeof(token)) == ESP_OK) {
+    char json[112];
+    sampler_web_beat_status(strtoul(token,nullptr,10),json,sizeof(json));
+    return httpd_resp_sendstr(req,json);
+  }
+  if (query_is_one(req, "beatRequest")) {
+    char status[40];
+    snprintf(status,sizeof(status),"{\"id\":%u}",unsigned(sampler_web_beat_request()));
+    return httpd_resp_sendstr(req,status);
+  }
+  if (query_is_one(req, "kit")) {
+    char status[40];
+    snprintf(status, sizeof(status), "{\"revision\":%u}", unsigned(sampler_web_kit_status()));
+    return httpd_resp_sendstr(req, status);
+  }
+  if (query_is_one(req, "preview")) {
+    std::string json;
+    if (!sampler_web_export_preview_state(json)) {
+      return send_error(req, "500 Internal Server Error", "preview unavailable");
+    }
+    return httpd_resp_send(req, json.c_str(), json.size());
+  }
+  // Also protect older editors which poll the full state during Kit I/O.
+  for (int i = 0; i < 200 && sampler_web_kit_in_progress(); ++i) { M5.delay(20); }
+  if (sampler_web_kit_in_progress()) { return send_error(req, "503 Service Unavailable", "Kit busy"); }
+  sampler_web_json_t json(nullptr, &std::free);
+  if (!sampler_web_export_state(json)) { return send_error(req, "503 Service Unavailable", "state unavailable"); }
+  return httpd_resp_sendstr(req, json.get());
 }
 
 static esp_err_t response_audio(httpd_req_t* req)

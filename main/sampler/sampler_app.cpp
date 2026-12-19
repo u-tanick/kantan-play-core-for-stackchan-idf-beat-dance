@@ -49,6 +49,8 @@
 #include "sampler_define.hpp"
 #include "sampler_logo.hpp"
 #include "sampler_audio.hpp"
+#include "sampler_beat_preview.hpp"
+#include "sampler_beat_trim.hpp"
 #include "sampler_amy_engine.hpp"
 #include "sampler_amy_probe.hpp"
 #include "sampler_pool.hpp"
@@ -139,10 +141,12 @@ static SemaphoreHandle_t sampler_web_command_mutex = nullptr;
 #endif
 static std::string sampler_web_pending_command;
 static volatile uint32_t sampler_web_command_revision = 0;
+static std::atomic<uint32_t> completed_beat_request{0};
 static const char* sampler_web_beat_load_error = "";
 static volatile uint32_t sampler_web_beat_pad_revision = 0;
 static char sampler_web_beat_pad_error[40] = {};
-static volatile uint32_t sampler_web_kit_revision = 0;
+static std::atomic<uint32_t> sampler_web_kit_revision{0};
+static std::atomic<bool> sampler_web_kit_busy{false};
 static const char* sampler_web_kit_error = "";
 static volatile bool sampler_web_storage_stop_requested = false;
 static volatile bool sampler_web_storage_stop_done = false;
@@ -2083,6 +2087,7 @@ static uint8_t part_volume_step_from_percent(uint8_t percent)
 }
 
 struct audio_beat_t {
+  bool auto_trim = false;
   int16_t* pcm = nullptr;
   uint32_t frames = 0;
   uint32_t sample_rate = sampler_audio_t::sample_rate;
@@ -2361,12 +2366,13 @@ static void clear_pad_sample(uint8_t pad, bool remove_loop_events);
 static void clear_sound_pad_sample(performance_page_t page, uint8_t pad,
                                    bool remove_loop_events);
 static void clear_all_pad_samples(void);
-static bool load_audio_beat_file(const char* path, const char* display_name);
+static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim = true);
 static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* display_name,
                                         const char* file_path, uint8_t loop_repeats,
                                         bool auto_detect_key);
 static uint8_t* temp_alloc(size_t bytes);
 static void clear_menu_preview(void);
+static void stop_web_beat_preview();
 static void release_menu_ktsynth_preview(void);
 static bool play_sound_page_preview(void);
 static bool play_menu_audio_preview(const char* path, uint32_t max_ms);
@@ -13353,6 +13359,7 @@ static void cancel_startup_update_check(void)
 
 static void stop_file_server_session(const char* reason)
 {
+  stop_web_beat_preview();
   M5.Log.printf("[wifi-ui] stop file server: %s\r\n", reason ? reason : "unknown");
   auto reg = kp::system_registry;
   reg->wifi_control.setWebServerMode(kp::def::command::webserver_mode_t::ws_disable);
@@ -15045,50 +15052,32 @@ static void select_sample_category(void)
   draw_menu_keypad();
 }
 
-static bool begin_kit_file_select(void)
+static bool begin_kit_file_select(ktkit_kind_t expected)
 {
   if (!kp::storage_sd.beginStorage()) {
     show_status_message("No SD", 1600, true);
     return false;
   }
   ensure_sampler_sd_dirs();
-  kit_dialog_is_beat = false;
+  kit_dialog_is_beat = expected == ktkit_kind_t::beat;
   kit_wav_list.clear();
   snprintf(kit_wav_dir, sizeof(kit_wav_dir), "%s", sampler_sd_folders[2]);
-  kp::storage_sd.getFileList(kit_wav_list, sampler_sd_folders[2], "");
+  kp::storage_sd.getFileList(kit_wav_list, kit_wav_dir, "");
   kit_wav_list.erase(std::remove_if(kit_wav_list.begin(), kit_wav_list.end(),
-    [](const kp::file_info_string_t& file) {
-      return !has_lower_suffix(file.filename, ".ktkit")
-          && !has_lower_suffix(file.filename, ".json");
+    [expected](const kp::file_info_string_t& file) {
+      // Legacy JSON Kits are supported only by the Sample loader.
+      if (has_lower_suffix(file.filename, ".json")) { return expected != ktkit_kind_t::sampler; }
+      if (!has_lower_suffix(file.filename, ".ktkit")) { return true; }
+      const std::string path = std::string(kit_wav_dir) + "/" + file.filename;
+      ktkit_kind_t kind;
+      return !ktkit_read_kind(path.c_str(), kind) || kind != expected;
     }), kit_wav_list.end());
   std::sort(kit_wav_list.begin(), kit_wav_list.end(),
     [](const kp::file_info_string_t& a, const kp::file_info_string_t& b) {
       return a.filename < b.filename;
     });
   if (kit_wav_list.empty()) {
-    show_status_message("No kit", 1600, true);
-    return false;
-  }
-  kit_edit_state = kit_edit_state_t::select_kit_file;
-  menu_cursor = 0;
-  menu_depth = menu_dynamic_depth();
-  menu_sound_cursor(1);
-  draw_menu_page_transition(1);
-  draw_menu_keypad();
-  return true;
-}
-
-static bool begin_beat_kit_file_select(void)
-{
-  if (!kp::storage_sd.beginStorage()) {
-    show_status_message("No SD", 1600, true);
-    return false;
-  }
-  ensure_sampler_sd_dirs();
-  kit_dialog_is_beat = true;
-  load_menu_file_list_from(sampler_sd_folders[2], ".ktkit");
-  if (kit_wav_list.empty()) {
-    show_status_message("No Beat Kit", 1600, true);
+    show_status_message(kit_dialog_is_beat ? "No Beat Kit" : "No Sample Kit", 1600, true);
     return false;
   }
   kit_edit_state = kit_edit_state_t::select_kit_file;
@@ -15448,7 +15437,7 @@ static bool parse_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
 static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
                                           const audio_beat_wav_stream_t& info,
                                           uint32_t output_rate, int16_t* output,
-                                          uint32_t output_frames)
+                                          uint32_t output_frames, uint32_t first_frame = 0)
 {
   static constexpr size_t cache_bytes = 8192;
   auto* cache = temp_alloc(cache_bytes);
@@ -15474,7 +15463,7 @@ static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
     return true;
   };
   bool ok = true;
-  for (uint32_t i = 0; i < output_frames; ++i) {
+  for (uint32_t i = first_frame; i < output_frames; ++i) {
     const uint64_t position = ((uint64_t)i * info.sample_rate << 16) / output_rate;
     const uint32_t source = (uint32_t)(position >> 16);
     const uint32_t fraction = (uint32_t)position & 0xFFFFu;
@@ -15486,8 +15475,8 @@ static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
       break;
     }
     output[i] = fraction && source + 1 < info.frames
-      ? (int16_t)((int32_t)a + (((int32_t)b - a) * (int32_t)fraction >> 16)) : a;
-    if ((i & 0x07FFu) == 0) { draw_busy_status_dots_tick(); }
+      ? (int16_t)((int32_t)a + (((int64_t)b - a) * fraction >> 16)) : a;
+    if (!first_frame && (i & 0x07FFu) == 0) { draw_busy_status_dots_tick(); }
   }
   free(cache);
   return ok;
@@ -16511,13 +16500,13 @@ static void menu_execute_action(menu_action_t action)
     show_status_message("Music removed", 1200, false);
     return; }
   case menu_action_t::kit_load: {
-    begin_kit_file_select();
+    begin_kit_file_select(ktkit_kind_t::sampler);
     return; }
   case menu_action_t::kit_save: {
     begin_kit_save();
     return; }
   case menu_action_t::beat_kit_load: {
-    begin_beat_kit_file_select();
+    begin_kit_file_select(ktkit_kind_t::beat);
     return; }
   case menu_action_t::beat_kit_save: {
     begin_beat_kit_save();
@@ -31893,6 +31882,7 @@ static void release_menu_ktsynth_preview(void)
 
 static void clear_menu_preview(void)
 {
+  stop_web_beat_preview();
   web_preview_result.fetch_and(~1u);
   if (midi_bass_preview.pad >= 0) {
     stop_synth_trigger(performance_page_t::bass, (uint8_t)midi_bass_preview.pad);
@@ -32611,6 +32601,7 @@ static void clear_audio_beat(void)
     M5.delay(8);
     free(audio_beat.pcm);
   }
+  audio_beat.auto_trim = false;
   audio_beat.pcm = nullptr;
   sampler_pool_t::setAudioBeatBytes(0);
   audio_beat.frames = 0;
@@ -32756,7 +32747,7 @@ static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* 
   return true;
 }
 
-static bool load_audio_beat_file(const char* path, const char* display_name)
+static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim)
 {
   set_audio_beat_error("");
   if (!path) {
@@ -32784,6 +32775,16 @@ static bool load_audio_beat_file(const char* path, const char* display_name)
   }
   bool ok = false;
   const uint16_t source_bpm_x100 = read_source_tempo(&stream);
+  const auto install = [&](int16_t* pcm, uint32_t frames, uint32_t rate) {
+    const auto range = auto_trim ? beat_trim::apply(pcm,frames,rate,source_bpm_x100)
+                                 : beat_trim::range_t{0,frames};
+    if (range.start) memmove(pcm,pcm+range.start,range.size()*sizeof(int16_t));
+    install_audio_beat_pcm(pcm,range.size(),rate,display_name,path,1,true,
+                           source_bpm_x100 ? source_bpm_x100 : range.grid_bpm100);
+    // Allocation remains at the original size even after a logical trim.
+    sampler_pool_t::setAudioBeatBytes(size_t(frames)*sizeof(int16_t));
+    audio_beat.auto_trim = auto_trim;
+  };
   if (has_lower_suffix(path, ".mp3")) {
     int16_t* pcm = nullptr;
     uint32_t frames = 0;
@@ -32797,7 +32798,7 @@ static bool load_audio_beat_file(const char* path, const char* display_name)
         audio_beat_pcm_budget_bytes(), &pcm, &frames, draw_busy_status_dots_tick);
     }
     if (result == mp3_decode_result_t::ok && frames >= sampler_audio_t::sample_rate / 2) {
-      install_audio_beat_pcm(pcm, frames, sampler_audio_t::sample_rate, display_name, path, 1, true, source_bpm_x100);
+      install(pcm,frames,sampler_audio_t::sample_rate);
       ok = true;
     } else {
       free(pcm);
@@ -32811,7 +32812,7 @@ static bool load_audio_beat_file(const char* path, const char* display_name)
     if (!parse_audio_beat_wav_stream(&stream, &info)) {
       set_audio_beat_error("Bad Audio Beat WAV");
     } else {
-      const uint32_t target_rate = info.sample_rate == 44100
+      const uint32_t target_rate = auto_trim || info.sample_rate == 44100
         ? sampler_audio_t::sample_rate : info.sample_rate;
       const uint32_t frames = resampled_frame_count(info.frames, info.sample_rate, target_rate);
       const size_t bytes = (size_t)frames * sizeof(int16_t);
@@ -32833,7 +32834,7 @@ static bool load_audio_beat_file(const char* path, const char* display_name)
           free(pcm);
           set_audio_beat_error("Audio Beat read failed");
         } else {
-          install_audio_beat_pcm(pcm, frames, target_rate, display_name, path, 1, true, source_bpm_x100);
+          install(pcm,frames,target_rate);
           ok = true;
         }
       }
@@ -36014,6 +36015,21 @@ static void load_chop_metadata(JsonObjectConst object, sample_slot_t& slot)
   if (slot.awaitsSyncTempo()) { pending_sample_sync = true; }
 }
 
+// Keep ArduinoJson pools and strings out of internal RAM. Documents own
+// their allocations and release them on every return, including parse errors.
+struct sampler_json_allocator_t final : ArduinoJson::Allocator {
+  void* allocate(size_t size) override { return temp_alloc(size); }
+  void deallocate(void* ptr) override { free(ptr); }
+  void* reallocate(void* ptr, size_t size) override {
+#if defined(M5UNIFIED_PC_BUILD)
+    return realloc(ptr, size);
+#else
+    return heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+  }
+};
+static sampler_json_allocator_t sampler_json_allocator;
+
 static bool save_json_document(kp::storage_base_t& storage, const char* path,
                                const JsonDocument& doc)
 {
@@ -36036,7 +36052,7 @@ static bool save_sample_kit_to_storage(kp::storage_base_t& storage, const char* 
   if (!path || !storage.beginStorage()) { return false; }
   // Legacy JSON remains load-only. Every new Kit is a self-contained KTKIT.
   if (!has_lower_suffix(path, ".ktkit") || &storage != &kp::storage_sd) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["formatVersion"] = ktkit_format_version;
   doc["kind"] = "sample-kit";
   JsonObject sampler = doc["sampler"].to<JsonObject>();
@@ -36100,6 +36116,7 @@ static bool save_sample_kit_to_storage(kp::storage_base_t& storage, const char* 
     s["beatAnchorFrame"] = slot.beat_anchor_frame;
     save_chop_metadata(s, slot);
   }
+  if (doc.overflowed()) { return false; }
   const size_t manifest_capacity = measureJson(doc) + 1u;
   uint8_t* manifest = temp_alloc(manifest_capacity);
   if (!manifest) { return false; }
@@ -36114,7 +36131,7 @@ static bool save_beat_kit_to_storage(const char* path)
 {
   if (!path || !has_lower_suffix(path, ".ktkit") || !kp::storage_sd.beginStorage()
    || beat_format != beat_format_t::pattern) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["formatVersion"] = ktkit_format_version;
   doc["kind"] = "beat-kit";
   doc["drumKit"] = beat_drum_kit_token(beat_drum_kit);
@@ -36156,6 +36173,7 @@ static bool save_beat_kit_to_storage(const char* path)
     item["loopWholeSample"] = slot.loop_whole_sample;
     item["loopGridHalfSteps"] = slot.loop_grid_half_steps;
   }
+  if (doc.overflowed()) { return false; }
   const size_t manifest_capacity = measureJson(doc) + 1u;
   uint8_t* manifest = temp_alloc(manifest_capacity);
   if (!manifest) { return false; }
@@ -36214,7 +36232,7 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
   const bool is_resume = strcmp(path, sampler_resume_path) == 0;
   std::string asset_dir;
   if (!is_resume && !make_kit_asset_directory(storage, path, asset_dir)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   store_active_loop_section_pattern_metadata();
   doc["version"] = project_format_version;
   doc["kind"] = "project";
@@ -36354,6 +36372,9 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
     audio_beat_file = asset_path;
   }
   audio_beat_data["file"] = audio_beat_file;
+  // Project assets already contain the corrected PCM. Only a resume that
+  // references the original SD file should run the detector again.
+  if (is_resume && audio_beat.auto_trim) audio_beat_data["autoTrimLoop"] = true;
   audio_beat_data["volume"] = audio_beat.volume_q8;
   audio_beat_data["repeats"] = audio_beat.loop_repeats;
   audio_beat_data["tempoQ8"] = audio_beat.tempo_q8;
@@ -36676,7 +36697,7 @@ static bool load_sample_ktkit(const char* path, bool create_rollback)
   ktkit_package_t package;
   if (!ktkit_open_validate(path, ktkit_kind_t::sampler,
                            sampler_pool_t::pool_budget_bytes, package)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (!validate_ktkit_manifest(package, doc)) { return false; }
 
   static constexpr const char* rollback_path = "/sampler/session/.kit_rollback.ktkit";
@@ -36755,7 +36776,7 @@ static bool load_beat_ktkit(const char* path, bool create_rollback)
   ktkit_package_t package;
   if (!ktkit_open_validate(path, ktkit_kind_t::beat,
                            beat_pool_t::pool_budget_bytes, package)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (!validate_ktkit_manifest(package, doc)) { return false; }
   uint64_t runtime_bytes = 0;
   for (JsonObjectConst item : doc["pads"].as<JsonArrayConst>()) {
@@ -36896,7 +36917,7 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   }
   data[len] = 0;
 
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   DeserializationError err = deserializeJson(doc, data, len);
   free(data);
   if (err) { return false; }
@@ -37183,7 +37204,8 @@ static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
     if (find_builtin_audio_beat(audio_beat_file)) {
       load_builtin_audio_beat(audio_beat_file);
     } else if (allow_sd_assets) {
-      load_audio_beat_file(audio_beat_file, audio_beat_data["name"] | "Audio Beat");
+      load_audio_beat_file(audio_beat_file, audio_beat_data["name"] | "Audio Beat",
+                           audio_beat_data["autoTrimLoop"] | false);
     } else {
       skipped_sd_assets = true;
     }
@@ -37711,6 +37733,9 @@ static bool sampler_web_audio_path_is_in(const char* path, const char* directory
         && has_lower_suffix(path, ".ktsynth")));
 }
 
+#include "sampler_web_beat_preview.inl"
+static void stop_web_beat_preview() { web_beat::stop(); }
+
 static bool sampler_web_kit_path_is_in(const char* path)
 {
   return sampler_web_path_is_in(path, "/sampler/kits", ".ktkit")
@@ -37758,6 +37783,7 @@ static void service_sampler_web_storage_stop(void)
 {
   if (!sampler_web_storage_stop_requested) { return; }
   sampler_web_storage_stop_requested = false;
+  stop_web_beat_preview();
   stop_all_audio();
   bool ok = true;
   if (sampler_web_storage_remount_requested) {
@@ -37780,16 +37806,24 @@ static void service_sampler_web_storage_stop(void)
   sampler_web_storage_stop_done = true;
 }
 
-bool sampler_web_export_state(std::string& out)
+uint32_t sampler_web_beat_request() { return completed_beat_request.load(); }
+uint32_t sampler_web_kit_status() { return sampler_web_kit_revision.load(); }
+bool sampler_web_kit_in_progress() { return sampler_web_kit_busy.load(); }
+
+bool sampler_web_export_state(sampler_web_json_t& out)
 {
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["version"] = 1;
   doc["midiBeatMapping"] = true;
   doc["midiBeatPreview"] = true;
+  doc["audioBeatPreview"] = true;
+  doc["autoTrimLoop"] = true;
   doc["midiBassPattern"] = true;
   doc["midiArpPattern"] = true;
   doc["midiBeatRange"] = true;
   doc["renamePad"] = true;
+  doc["libraryImport"] = 1;
+  doc["projectFormat"] = project_format_version;
   doc["beatLoadError"] = sampler_web_beat_load_error;
   doc["commandRevision"] = sampler_web_command_revision;
   doc["tapPreview"] = true;
@@ -37806,7 +37840,8 @@ bool sampler_web_export_state(std::string& out)
   JsonObject kit = doc["kit"].to<JsonObject>();
   kit["sampleFile"] = current_kit_path;
   kit["beatFile"] = current_beat_kit_path;
-  kit["revision"] = sampler_web_kit_revision;
+  kit["revision"] = sampler_web_kit_status();
+  kit["compactStatus"] = true;
   kit["error"] = sampler_web_kit_error;
   JsonArray builtin_samples_json = doc["builtinSamples"].to<JsonArray>();
   for (const auto& source : builtin_samples) {
@@ -37940,14 +37975,16 @@ bool sampler_web_export_state(std::string& out)
     item["velocity"] = e.velocity;
     if (e.page == performance_page_t::bass && e.midi_note < 128) { item["midiNote"] = e.midi_note; }
   }
-  serializeJson(doc, out);
-  return true;
+  if (doc.overflowed()) { return false; }
+  const size_t size = measureJson(doc);
+  out.reset(reinterpret_cast<char*>(temp_alloc(size + 1)));
+  return out && serializeJson(doc, out.get(), size + 1) == size;
 }
 
 bool sampler_web_export_preview_state(std::string& out)
 {
   const uint32_t result = web_preview_result.load();
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["id"] = result >> 2;
   doc["started"] = (result & 2u) != 0;
   doc["playing"] = (result & 1u) != 0 && sampler_audio_t::isPlaying(menu_preview_voice);
@@ -38015,16 +38052,29 @@ static void service_sampler_web_command(void)
   // Publish one completion revision on every exit path so the browser can
   // wait for long Project saves without guessing a fixed delay.
   struct command_revision_guard_t {
+    uint32_t beat_request = 0;
     ~command_revision_guard_t() {
       sampler_web_command_revision = sampler_web_command_revision + 1;
+      if (beat_request) completed_beat_request.store(beat_request);
     }
   } command_revision_guard;
 
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (deserializeJson(doc, command)) { return; }
   const char* action = doc["action"] | "";
   const bool beat_target = strcmp(doc["target"] | "", "beat") == 0;
   const uint32_t preview_id = (doc["previewId"] | 0u) & 0x3fffffffu;
+  if (strcmp(action,"stopBeatPreview") == 0) {
+    if (preview_id && web_beat::id.load() == preview_id) stop_web_beat_preview();
+    return;
+  }
+  if (strcmp(action,"inspectAudioBeat") == 0 || strcmp(action,"previewAudioBeat") == 0) {
+    if (web_beat::phase.load() != web_beat::phase_t::ready) clear_menu_preview();
+    if (preview_id) web_beat::open(doc["file"] | "", preview_id, strcmp(action,"previewAudioBeat") == 0,
+                                    doc["autoTrimLoop"] | true);
+    return;
+  }
+  if (web_beat::phase.load() != web_beat::phase_t::idle) stop_web_beat_preview();
   auto read_midi_selection = [&](midi_beat_selection_t& options) {
     const int bars = doc["bars"] | 0;
     const int start = doc["startBar"] | 1;
@@ -38164,6 +38214,13 @@ static void service_sampler_web_command(void)
     return;
   }
   if (strcmp(action, "loadKit") == 0 || strcmp(action, "saveKit") == 0) {
+    struct kit_operation_t {
+      kit_operation_t() { sampler_web_kit_busy.store(true); }
+      ~kit_operation_t() {
+        sampler_web_kit_busy.store(false);
+        ++sampler_web_kit_revision;
+      }
+    } operation;
     const bool load = strcmp(action, "loadKit") == 0;
     const char* path = doc["file"] | "";
     auto& current_path = beat_target ? current_beat_kit_path : current_kit_path;
@@ -38202,9 +38259,11 @@ static void service_sampler_web_command(void)
       if (saved) { snprintf(current_path, sizeof(current_path), "%s", path); }
       else { error = "Could not save the kit."; }
     }
-    if (!error[0]) { save_resume_kit(); }
+    if (!error[0] && !save_resume_kit()) {
+      error = load ? "Kit opened, but could not save startup settings."
+                   : "Kit saved, but could not save startup settings.";
+    }
     sampler_web_kit_error = error;
-    sampler_web_kit_revision = sampler_web_kit_revision + 1;
     return;
   }
   if (strcmp(action, "loadProject") == 0) {
@@ -38461,6 +38520,7 @@ static void service_sampler_web_command(void)
   }
   if (strcmp(action, "loadBeat") == 0 || strcmp(action, "loadBgm") == 0) {
     const char* path = doc["file"] | "";
+    command_revision_guard.beat_request = doc["beatRequest"] | 0u;
     const std::string beat_path(path);
     const bool midi_pattern = sampler_web_path_is_in(path, "/sampler/loops", "")
       && (has_lower_suffix(beat_path, ".mid") || has_lower_suffix(beat_path, ".midi"));
@@ -38488,7 +38548,7 @@ static void service_sampler_web_command(void)
       }
     } else if (sampler_web_audio_path_is_in(path, "/sampler/loops")) {
       const char* name = strrchr(path, '/');
-      loaded = load_audio_beat_file(path, name ? name + 1 : path);
+      loaded = load_audio_beat_file(path, name ? name + 1 : path, doc["autoTrimLoop"] | true);
     }
     if (loaded) {
       bool swing_confident = false;
@@ -39308,6 +39368,7 @@ static void update(void)
   service_sampler_sd_error();
   service_sampler_web_storage_stop();
   service_sampler_web_command();
+  web_beat::service();
   service_music_key_analysis();
   service_performance_recording();
   service_startup_update_check(msec);

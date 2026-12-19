@@ -213,6 +213,10 @@ struct wifi_state_t {
   // HTTP server
   httpd_handle_t http_server = nullptr;
   bool mdns_started = false;
+#if defined(KANPLAY_SAMPLER)
+  wifi_ps_type_t editor_previous_ps = WIFI_PS_NONE;
+  bool editor_restore_ps = false;
+#endif
 };
 static wifi_state_t* _ws = nullptr;
 
@@ -592,8 +596,14 @@ static bool wifi_state_create() {
 // 競合し、次回起動時にクラッシュすることがある。ドライバは一度だけ初期化して
 // 保持し、演奏中は radio を止めるだけにする。
 // 呼び出し元(task_func)は事前に HTTP/mDNS/DNS サーバを停止してから呼ぶこと。
+#if defined(KANPLAY_SAMPLER)
+static void restore_editor_power_save();
+#endif
 static void wifi_state_stop() {
   if (!_ws) return;
+#if defined(KANPLAY_SAMPLER)
+  restore_editor_power_save();
+#endif
 
   // Wi-Fi停止だけなら、次回のesp_wifi_startで同じnetif/イベントハンドラを
   // 安全に再利用できる。Wi-Fiスタックの確保量は少し残るが、通信負荷はゼロになる。
@@ -676,7 +686,11 @@ static esp_err_t response_main_handler(httpd_req_t *req)
   httpd_resp_sendstr_chunk(req, "</title><link rel=\"stylesheet\" href=\"");
   httpd_resp_sendstr_chunk(req, base);
   httpd_resp_sendstr_chunk(req,
+#if defined(KANPLAY_SAMPLER)
+    "/app.css?v=137-loop-range\"></head><body>"
+#else
     "/app.css?v=121-pad-sound-names\"></head><body>"
+#endif
     // sampler-ui/index.htmlと同じ最小シェルを本体側で返す。CSS/JSはGitHub
     // Pagesから読み、APIだけを本体のlocation.originへ向ける。
 #if defined(KANPLAY_SAMPLER)
@@ -700,7 +714,7 @@ static esp_err_t response_main_handler(httpd_req_t *req)
     "<script type=\"module\" src=\"");
   httpd_resp_sendstr_chunk(req, base);
 #if defined(KANPLAY_SAMPLER)
-  httpd_resp_sendstr_chunk(req, "/app.js?v=128-beat-preview\"></script></body></html>");
+  httpd_resp_sendstr_chunk(req, "/app.js?v=138-grid-trim\"></script></body></html>");
 #else
   httpd_resp_sendstr_chunk(req, "/app.js?v=124-midi-beat-range\"></script></body></html>");
 #endif
@@ -1161,14 +1175,40 @@ static bool wifi_web_services_active()
               || _ws->mdns_started);
 }
 
+#if defined(KANPLAY_SAMPLER)
+// Avoid allocating a new PHY tracking timer on every modem wakeup during
+// Kit saves. Keep the original power policy scoped to this HTTP session.
+static void restore_editor_power_save()
+{
+  if (!_ws || !_ws->editor_restore_ps) { return; }
+  if (esp_wifi_set_ps(_ws->editor_previous_ps) == ESP_OK) {
+    _ws->editor_restore_ps = false;
+  } else {
+    M5_LOGE("[wifi] failed to restore power saving");
+  }
+}
+#endif
+
 static bool start_wifi_web_services(bool setup_ap)
 {
   if (!_ws) { return false; }
   if (_ws->http_server != nullptr) { return true; }
 
   log_wifi_web_memory(setup_ap ? "setup-start-before" : "file-start-before");
+#if defined(KANPLAY_SAMPLER)
+  if (!setup_ap && !_ws->editor_restore_ps) {
+    if (esp_wifi_get_ps(&_ws->editor_previous_ps) != ESP_OK) { return false; }
+    if (_ws->editor_previous_ps != WIFI_PS_NONE) {
+      if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) { return false; }
+      _ws->editor_restore_ps = true;
+    }
+  }
+#endif
   _ws->http_server = start_webserver();
   if (_ws->http_server == nullptr) {
+#if defined(KANPLAY_SAMPLER)
+    restore_editor_power_save();
+#endif
     log_wifi_web_memory("start-failed");
     return false;
   }
@@ -1222,6 +1262,9 @@ static void stop_wifi_web_services(const char* reason)
   // httpd and lwIP release their worker allocations asynchronously relative
   // to the control registry. Give them a scheduling window before radio stop.
   M5.delay(32);
+#if defined(KANPLAY_SAMPLER)
+  restore_editor_power_save();
+#endif
   log_wifi_web_memory("stop-after");
 }
 

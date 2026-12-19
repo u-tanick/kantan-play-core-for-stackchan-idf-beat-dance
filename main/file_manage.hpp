@@ -106,6 +106,7 @@ public:
   uint32_t mediaGeneration(void) const { return _media_generation; }
   bool isMounted(void) const { return _media_state == sd_media_state_t::mounted && _is_begin; }
   bool takeMediaError(void);
+  int64_t availableBytes();
   int getFileSize(const char* path) override;
   int loadFromFileToMemory(const char* path, uint8_t* dst, size_t max_length) override;
   int saveFromMemoryToFile(const char* path, const uint8_t* data, size_t length) override;

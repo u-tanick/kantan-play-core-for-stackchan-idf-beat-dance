@@ -547,6 +547,20 @@ bool storage_sd_t::takeMediaError(void)
   return pending;
 }
 
+int64_t storage_sd_t::availableBytes()
+{
+  if (!isMounted()) { return -1; }
+#if !defined(M5UNIFIED_PC_BUILD) && !KANPLAY_USE_VFS_SD && __has_include(<SdFat.h>)
+  spi_lock();
+  const int32_t clusters = SD.vol()->freeClusterCount();
+  const uint32_t bytes = SD.vol()->bytesPerCluster();
+  spi_unlock();
+  return clusters < 0 || !bytes ? -1 : (int64_t)clusters * bytes;
+#else
+  return -1;
+#endif
+}
+
 int storage_sd_t::getFileSize(const char* path)
 {
   if (!isMounted() || !path) { return -1; }

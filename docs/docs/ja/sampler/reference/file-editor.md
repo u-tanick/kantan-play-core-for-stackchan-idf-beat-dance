@@ -13,8 +13,10 @@
 - SDカード内のフォルダー作成と表示先の切り替え
 - サンプルのPreviewとパッドへのAssign
 - Sample KitとBeat Kitの読み込み・保存
+- ビートの試聴・区間選択・Assign
+- LibraryからSDカードへの保存
 
-ビートのLoadや音量変更、Rec設定、ProjectのSave / Loadなど、本体の演奏状態を変える操作はファイルエディタにはありません。
+ビートやサンプルを `Assign` すると、本体の演奏内容が変わります。現在の演奏を残すには、先に本体でProjectを保存してください。
 
 ## 開く前の準備
 
@@ -27,16 +29,36 @@
 ## サンプルをAssignする { #assign-sample }
 
 1. `Sample`タブを開きます
-2. `Assignment target`で割り当て先パッドを選びます
+2. `Pad Assignment`で割り当て先パッドを選びます
 3. `Location`を選びます
 4. 使いたいサンプルのファイル名をタップして音を確認します
 5. `Assign`を押します
 
-<!-- IMAGE FILE-01: Sampleタブ全体。Assignment targetとLocationが同時に見える画面。 -->
+<!-- IMAGE FILE-01: Sampleタブ全体。Pad AssignmentとLocationが同時に見える画面。 -->
 
 `Beat`タブでは最初に`Beat Pattern`が開きます。本体がPattern Beatモードのときは、`Pad Assignment`を開き、`Beat Pads`で割り当て先を選びます。内蔵音源かSD上のWAV／MP3を`Assign`します。サンプルを差し替えても、パターンに記録された演奏は保持されます。
 
 音源が入っているパッドは、パッドをタップすると試聴できます。再生中は`Playing · Tap to stop`と表示され、同じパッドやファイル名をもう一度タップすると停止します。
+
+PCでは、音名の左のハンドルをパッドへドラッグしても割り当てられます。SD上のファイルをダウンロード、名前変更、削除するには、一覧右上の `Manage Files` を押します。`Done` で割り当て画面に戻ります。
+
+## ビートを選ぶ
+
+1. `Beat` → `Beat Pattern` で `Location` を選びます。内蔵パターンは `Device`、SD上のファイルは `SD / Beat` またはその下のフォルダーにあります。
+2. SD上のMIDI、WAV、MP3は `Settings` を開きます。MIDIはトラックや小節範囲、音声はループ範囲を選びます。
+3. 対応ファームでは `Preview on Device` で本体から音を聞けます。`Assign` でビートを切り替えます。Audio Beatの登録時は元のビートと録音ループが置き換わります。
+
+### 長いWAV・MP3の一部を使う
+
+`Loop Range` で全体、半分、4分の1を選び、`Section` で使う区間を指定します。1区間は0.5〜20秒です。SDに転送できない大きな素材は、`Upload` で端末のファイルを1つ選び、`Open Beat Settings` を押します。
+
+`Auto Trim Loop` は初期状態でオンです。先頭と末尾の余白、音の繰り返しやテンポを確認し、補正できる場合は分割前に長さを調整します。意図した休符まで短くなったときはオフにしてください。
+
+分割した区間は試聴時に一時的にSDへ転送され、`Assign` すると別名のWAVとして残ります。元のファイルは変更されません。区間選択はファイルエディタ専用です。
+
+## Libraryから素材を追加する
+
+`Library` で素材を選び、`Add to SD` で保存します。保存後は使いたい画面で開きます。FX Padsは `Sample Kit` と `Beat Kit` の2種類があるので、用途に合わせて選んでください。Projectは本体のメニューで読み込みます。
 
 ## キットを開く・保存する
 
@@ -63,7 +85,7 @@ Beat Kitを開くとBEATパッドの音源と設定が切り替わります。�
 ## ファイルをUploadする
 
 1. 保存先の`Location`を選びます
-2. ファイルをUpload領域へドラッグ＆ドロップするか、領域を押して選びます
+2. `Upload` を押し、ファイルを表示された領域へドラッグ＆ドロップするか、領域を押して選びます
 3. `Upload files`を押します
 4. 進捗が完了するまで待ちます
 
@@ -77,6 +99,8 @@ Beat Kitを開くとBEATパッドの音源と設定が切り替わります。�
 | ビート（`Beat`） | WAV、MP3、MID、MIDI、Beat Kit（KTKIT） |
 | Project | JSON |
 | Music | WAV、MP3 |
+| Synth | SF2、WAV、MP3、KTSYNTH |
+| Library | サンプル、Sample Kit、Beat Kit、Project |
 
 !!! warning
     Upload、Rename、Deleteの処理中は、本体の電源を切ったりSDカードを抜いたりしないでください。

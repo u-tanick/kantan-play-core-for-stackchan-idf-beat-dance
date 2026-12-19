@@ -1,9 +1,10 @@
+import * as beatRange from './converter/beat-range.js?v=138';
 import { parseSf2, listSoundPrograms, initialSoundProgramIndex, resolvePresetRegions, extractRegionPcm } from './converter/sf2.js?v=104-kts2-layer2';
 import { resamplePcm, trimLoopTail, PreviewPlayer } from './converter/audio.js?v=104-kts2-layer2';
 import { encodeKtSynth, parseKtSynth, estimateKtSynthBytes, gainPercentToQ8, attenuationCbToGainPercent, KTSYNTH_MAX_BYTES } from './converter/ktsynth.js?v=104-kts2-layer2';
 import { decodeAudioFile, midiNoteName } from './converter/audio-input.js?v=104-kts2-layer2';
 import { midiTrackChoices } from './converter/midi-tracks.js?v=127';
-import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_COUNT, KIT_SAMPLE_RATE } from './converter/beat-kit.js?v=121-pad-sound-names';
+import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_COUNT, KIT_SAMPLE_RATE } from './converter/beat-kit.js?v=130-kit-types';
 
 (() => {
   const PREVIEW = !(window.KANPLAY && window.KANPLAY.api) || new URLSearchParams(location.search).has('demo');
@@ -26,6 +27,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
   let draggedSample = null;
   let beatSection = 'pattern';
   let assigningBeatPattern = false;
+  const managingFiles = {pattern:false, sample:false, beat:false};
   let kitDialog = null;
   const cleanKitSnapshots = {};
   let activePreview = null;
@@ -128,7 +130,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       {name:'Kick.wav',size:44482,folder:'Drum'}, {name:'Snare.wav',size:8620,folder:'Drum'},
       {name:'Song Intro.wav',size:80896,folder:'Song1'}
     ],
-    loops:[{name:'night-drive.wav',size:704000}],
+    loops:[{name:'night-drive.wav',size:704000},{name:'groove.mid',size:1200},{name:'break.mp3',size:68000}],
     kits:[{name:'Starter Beat.ktkit',size:184320,kitType:'beat'},
       {name:'Pentatonic Jam.ktkit',size:233472,kitType:'sample'}],
     projects:[{name:'First Jam.json',size:8420}, {name:'Night Session.json',size:9172}],
@@ -161,7 +163,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     return rootFolder(kind) + '/' + (relative ? relative + '/' : '') + name;
   }
   async function listFiles(kind, path = activeFolder(kind)) {
-    if (kind === 'samples' && path === DEVICE_PRESET) return {files:[]};
+    if ((kind === 'samples' || kind === 'loops') && path === DEVICE_PRESET) return {files:[]};
     const response = await request('/api/sampler/files/' + kind + (path ? '?path=' + encodeURIComponent(path) : ''));
     const body = await response.text();
     try {
@@ -200,7 +202,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     if (!res.ok) { let msg = res.statusText; try { msg = (await res.json()).error || msg; } catch (_) {} throw new Error(msg); }
     return res;
   }
-  function status(text, error = false) { const n = $('#status'); n.textContent = text; n.style.color = error ? 'var(--danger)' : ''; }
+  function status(text, error = false) { const n = $('#status'); n.textContent = text; n.toggleAttribute('data-connected',text === 'Connected'); n.style.color = error ? 'var(--danger)' : ''; }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitForCommandApplied(payload) {
     if (payload.action === 'renamePad') {
@@ -219,14 +221,19 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     if (['loadKit','saveKit'].includes(payload.action) && state.kit) {
       const revision = state.kit.revision;
       const until = Date.now() + 30000;
+      const compact = state.kit.compactStatus;
       while (Date.now() < until) {
+        await sleep(compact ? 500 : 350);
+        if (compact) {
+          const progress = await request('/api/sampler/state?kit=1', {cache:'no-store'}).then(r=>r.json());
+          if (progress.revision === revision) continue;
+        }
         const next = await request('/api/sampler/state').then(r=>r.json());
         if (next.kit.revision !== revision) {
           state = next;
           if (next.kit.error) throw new Error(next.kit.error);
-          return;
+          return true;
         }
-        await sleep(150);
       }
       throw new Error('Kit operation timed out.');
     }
@@ -246,8 +253,13 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     }
     if (['loadBeat','saveProject','loadProject','newProject','projectRenamed','kitRenamed','documentDeleted'].includes(payload.action)) {
       const revision = Number(state && state.commandRevision || 0);
-      const until = Date.now() + 20000;
+      const until = Date.now() + (payload.beatRequest ? 45000 : 20000);
       while (Date.now() < until) {
+        if (payload.beatRequest) {
+          await sleep(300);
+          const result = await request('/api/sampler/state?beatRequest=1',{cache:'no-store'}).then(r=>r.json());
+          if (result.id !== payload.beatRequest) continue;
+        }
         const next = await request('/api/sampler/state').then(r => r.json());
         if (Number(next.commandRevision || 0) !== revision) {
           state = next;
@@ -320,17 +332,17 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       return;
     }
     const applied = await waitForCommandApplied(payload);
-    await refresh();
+    await refresh(applied === true && ['loadKit','saveKit','loadBeat'].includes(payload.action));
     if (payload.action === 'assignSample' && applied === false) {
       throw new Error('Could not confirm Pad assignment.');
     }
   }
-  async function refresh() {
+  async function refresh(reuseState = false) {
     if (PREVIEW) {
       state = previewState;
       files = Object.fromEntries(Object.entries(previewFiles).map(([kind, entries]) => [
         kind,
-        kind === 'samples' && activeFolder(kind) === DEVICE_PRESET
+        (kind === 'samples' || kind === 'loops') && activeFolder(kind) === DEVICE_PRESET
           ? [] : entries.filter(file => (file.folder || '') === activeFolder(kind))
       ]));
       folders = previewFolders;
@@ -340,7 +352,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       return;
     }
     try {
-      state = await request('/api/sampler/state').then(r => r.json());
+      if (reuseState !== true) state = await request('/api/sampler/state').then(r => r.json());
       const projectApi = Boolean(state.folders && state.folders.projects && $('#project-view'));
       const musicApi = Boolean(state.folders && state.folders.music && $('#music-view'));
       const results = await Promise.allSettled([
@@ -390,7 +402,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
         return;
       }
       const name = previewFileName(payload.file);
-      previewState.beat = {format:'audio',name,volume:previewState.beat.volume};
+      Object.assign(previewState.beat,{format:'audio',name});
       previewState.loop.background = { file:payload.file, name, frames:192000, sampleRate:48000, volume:208 };
     }
     if (payload.action === 'newBeatPattern') previewState.beat = {format:'pattern',name:'NEW PATTERN',volume:previewState.beat.volume};
@@ -657,20 +669,36 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
   function assignSampleToPad(file, target, pad) {
     return padCommand({action:'assignSample',pad,file},target);
   }
-  function presetFilePanel(target) {
-    const list = el('ul',{class:'file-list'});
-    for (const file of builtinFiles('samples')) {
-      const details = file.category ? el('small',{},file.category) : null;
-      const name = target === 'beat' && file.beatName ? file.beatName : fileDisplayLabel('samples',file);
-      const label = draggableSampleLabel(previewFileLabel(name,file.file),file.file,name,target);
-      list.append(el('li',{},label,details,assignButton(file.file,target)));
-    }
-    return list;
+  function filesHeading(title, key, device) {
+    const manage = !device && managingFiles[key];
+    const id = key === 'pattern' ? 'beat-files-toggle' : key + '-sources-toggle';
+    const toggle = el('button',{id,type:'button',disabled:device ? '' : null,
+      'aria-pressed':String(manage),onclick:()=>{
+        managingFiles[key] = !manage;
+        if (key === 'sample') renderSamples();
+        else renderBeat();
+        document.getElementById(id).focus({preventScroll:true});
+      }},manage ? 'Done' : 'Manage Files');
+    return el('div',{class:'files-heading'},el('h2',{},title),toggle);
   }
   function sampleLibrary(target) {
-    const accept = target === 'beat' || activeFolder('samples') === DEVICE_PRESET ? '.wav,.mp3' : '.wav,.mp3,.ktsynth';
-    const library = el('div', {class:'panel'}, el('h2', {}, 'Sample source'), folderPanel('samples', accept));
-    library.append(activeFolder('samples') === DEVICE_PRESET ? presetFilePanel(target) : filePanel('samples', target));
+    const device = activeFolder('samples') === DEVICE_PRESET;
+    const accept = target === 'beat' || device ? '.wav,.mp3' : '.wav,.mp3,.ktsynth';
+    const library = el('div',{class:'panel sample-library'},
+      filesHeading('Sample source',target,device),folderPanel('samples',accept));
+    if (!device && managingFiles[target]) {
+      library.append(filePanel('samples'));
+      return library;
+    }
+    const list = el('ul',{class:'file-list sample-choices'});
+    for (const file of device ? builtinFiles('samples') : files.samples) {
+      if (!device && target === 'beat' && !/\.(wav|mp3)$/i.test(file.name)) continue;
+      const name = device && target === 'beat' && file.beatName ? file.beatName : fileDisplayLabel('samples',file);
+      const path = device ? file.file : browserFilePath('samples',file.name);
+      const label = draggableSampleLabel(previewFileLabel(name,path),path,name,target);
+      list.append(el('li',{},label,assignButton(path,target)));
+    }
+    library.append(list.childElementCount ? list : el('p',{},'No samples here.'));
     return library;
   }
   function renderSamples() {
@@ -860,17 +888,298 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     if(sf2Editor.savedPath)return el('section',{class:'panel sf2-converter','aria-live':'polite'},el('h2',{},'Saved to SD'),el('p',{class:'success'},sf2Editor.savedPath),el('p',{},'Ready for Bass, Melody, and Chord.'),el('div',{class:'actions'},el('button',{onclick:()=>downloadSynthOutput(builder)},'Download'),el('button',{class:'primary',onclick:()=>{sf2Editor=newSf2Editor();sf2Editor.open=true;renderSamples();}},'Make Another')));
     if(!sf2Editor.method)return synthMethodPanel();return sf2Editor.method==='audio'?audioPanel():sf2Editor.method==='ktsynth'?ktsynthPanel():sf2Panel();
   }
+  function openAudioBeatDialog(file,name,local=null,destination=activeFolder('loops')) {
+    const duration = el('dd',{},'—'), bpm = el('dd',{},'—');
+    const trimSupported = PREVIEW || state.autoTrimLoop === true;
+    const trim = el('input',{type:'checkbox',checked:'',disabled:''});
+    const loop = el('dd',{},'—');
+    const seconds = ms => ms ? (ms/1000).toFixed(3)+' sec' : '—';
+    let rawMs = 0, loopMs = 0;
+    const showLength = () => { loop.textContent = trim.checked ? seconds(loopMs) : seconds(rawMs); };
+    const feedback = el('div',{class:'audio-feedback',role:'status'});
+    const play = el('button',{type:'button',disabled:''},'Preview on Device');
+    const cancel = el('button',{type:'button'},'Cancel');
+    const assign = el('button',{type:'button',class:'primary',disabled:''},'Assign');
+    let source=null, parts=1, index=0, staged=null, bpm100=0, busy=false;
+    const slicing = () => !!local || parts!==1 || !!source && rawMs>20000;
+    const choices = [1,2,4].map(n=>el('button',{type:'button',disabled:'',onclick:()=>changeRange(n,0)},'1/'+n));
+    const sectionLabel=el('span',{},'Section');
+    const sections = el('div',{class:'range-options','aria-label':'Section',role:'group'});
+    const rangeBox = el('div',{class:'beat-range'},el('span',{},'Loop Range'),
+      el('div',{class:'range-options',role:'group','aria-label':'Loop Range'},choices),sectionLabel,sections);
+    const notice=el('p',{},'Assign replaces the current Beat and its recorded loop.');
+    const chosenRange=()=>source && (trim.checked ? source.trimmed : source.raw);
+    const length=()=>source ? (chosenRange().end-chosenRange().start)/48000 : rawMs/1000;
+    function drawRange() {
+      const secondsTotal=length();
+      if (source) {
+        const tempo=source.bpm100 || chosenRange().bpm100;
+        bpm.textContent=tempo ? String(tempo/100) : '—';
+      }
+      const valid=beatRange.fits(secondsTotal,parts);
+      choices.forEach((button,i)=>{
+        const n=1<<i;
+        button.disabled=busy || !beatRange.fits(secondsTotal,n);
+        button.setAttribute('aria-pressed',String(n===parts));
+      });
+      sectionLabel.hidden=sections.hidden=parts===1;
+      sections.replaceChildren(...Array.from({length:parts},(_,i)=>el('button',{
+        type:'button',disabled:busy?'':null,'aria-pressed':String(i===index),
+        'aria-label':'Section '+(i+1)+' of '+parts,onclick:()=>changeRange(parts,i)
+      },String(i+1))));
+      if (slicing()) loop.textContent=seconds(secondsTotal*1000/parts);
+      else showLength();
+      notice.textContent=slicing() ? 'Assign saves this section as a new WAV on SD and replaces the current Beat and its recorded loop.'
+        : 'Assign replaces the current Beat and its recorded loop.';
+      assign.disabled=busy || !valid;
+      play.disabled=busy || !valid || !supported;
+      trim.disabled=busy;
+      if (!valid && !busy) feedback.textContent='Choose a section between 0.5 and 20 seconds.';
+    }
+    async function readSource(){
+      if (source) return;
+      loading('Reading audio…');
+      if (PREVIEW && !local) {
+        const pcm=new Int16Array(Math.round(rawMs*48));
+        source={pcm,bpm100,raw:{start:0,end:pcm.length},trimmed:{start:0,end:pcm.length}};
+      } else {
+        if (!local && files.loops.find(item=>item.name===name)?.size>beatRange.BEAT_TRANSFER_LIMIT) {
+          throw new Error('File too large to transfer. Use Upload → Open Beat Settings with the original file.');
+        }
+        const blob=local || await request('/api/sampler/files/loops/'+encodeURIComponent(file.slice(rootFolder('loops').length+1)),
+          {cache:'no-store'}).then(r=>r.blob());
+        if (closing) return;
+        source=await beatRange.decodeBeatSource(blob,bpm100);
+      }
+      rawMs=source.pcm.length/48;
+      duration.textContent=seconds(rawMs);
+      bpm.textContent=source.bpm100 ? String(source.bpm100/100) : '—';
+    }
+    async function discard(){
+      if (!staged) return;
+      const entry=staged;
+      staged=null;
+      if (!PREVIEW) {
+        try {await request(entry.url,{method:'DELETE',keepalive:true});}
+        catch(err){status('Could not remove '+entry.name+'. Check Manage Files.',true);}
+      }
+    }
+    async function changeRange(n,i) {
+      if (busy || applying || closing) return;
+      busy=true;
+      drawRange();
+      try {
+        if (token) await stop();
+        await discard();
+        if (n!==1 || local) await readSource();
+        if (closing) return;
+        parts=beatRange.fits(length(),n) ? n : beatRange.divisions.find(d=>beatRange.fits(length(),d)) || 4;
+        index=parts===n ? i : 0;
+        feedback.textContent='';
+      } catch(err) { feedback.textContent=err.message; }
+      finally { busy=false; if(!closing) drawRange(); }
+    }
+    async function prepareSection(){
+      if (!slicing()) return file;
+      if (staged) return staged.file;
+      loading('Preparing section…');
+      const blob=await beatRange.sectionWav(source,trim.checked,parts,index);
+      if (closing) return;
+      const folder=destination ? destination+'/' : '';
+      const uid=Array.from(crypto.getRandomValues(new Uint8Array(4)),n=>n.toString(16).padStart(2,'0')).join('');
+      const suffix='-'+(index+1)+'of'+parts+'-'+uid+'.wav';
+      let stem=name.replace(/\.[^.]*$/,'').replace(/[.\\/:*?"<>|]/g,'_');
+      const bytes=new TextEncoder();
+      while(stem && bytes.encode('/sampler/loops/'+folder+stem+suffix).length>=80)
+        stem=Array.from(stem).slice(0,-1).join('');
+      if (!stem) throw new Error('Choose a shorter folder path.');
+      const savedName=stem+suffix, relative=folder+savedName;
+      const url='/api/sampler/files/loops/'+encodeURIComponent(relative);
+      if (!PREVIEW) await uploadRequest(url+'?createOnly=1',blob,p=>loading('Sending section · '+Math.round(p)+'%'));
+      staged={url,name:savedName,file:'/sampler/loops/'+relative,size:blob.size};
+      if (closing) { await discard(); return; }
+      return staged.file;
+    }
+    const dialog = el('dialog',{class:'kit-dialog audio-settings','aria-labelledby':'audio-title'},
+      el('h2',{id:'audio-title'},'Audio Beat'),el('strong',{},name),
+      el('dl',{},el('dt',{},'Duration'),duration,el('dt',{},'BPM'),bpm,
+        trimSupported ? [el('dt',{},'Loop Length'),loop] : null),
+      rangeBox,trimSupported ? el('label',{class:'trim-loop'},trim,'Auto Trim Loop') : null,
+      feedback,play,notice,
+      el('div',{class:'actions'},cancel,assign));
+    let token = 0, closing = false, applying = false;
+    const supported = PREVIEW || state.audioBeatPreview;
+    const loading = label => feedback.replaceChildren(el('span',{class:'upload-spinner','aria-hidden':'true'}),label);
+    const send = (action,id,path=file) => request('/api/sampler/command',{method:'POST',keepalive:action==='stopBeatPreview',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({action,previewId:id,file:path,autoTrimLoop:trim.checked && !slicing()})});
+    async function stop() {
+      const id = token;
+      token = 0;
+      play.disabled = true;
+      play.textContent = 'Preview on Device';
+      feedback.textContent = '';
+      if (id && !PREVIEW) {
+        for (let attempt=0;attempt<4;attempt++) {
+          try { await send('stopBeatPreview',id); break; }
+          catch(err) {
+            if (attempt===3) { feedback.textContent='Connection lost. Preview stops automatically.'; break; }
+            await sleep(120);
+          }
+        }
+      }
+      if (!closing && !applying && !busy) {
+        play.disabled = false;
+        trim.disabled = false;
+        assign.disabled = false;
+      }
+    }
+    async function start(listen) {
+      const id = token = previewId = previewId % 0x3fffffff + 1;
+      loading(listen ? 'Buffering…' : 'Loading…');
+      busy=true;
+      if (listen) drawRange();
+      play.disabled=assign.disabled=trim.disabled=true;
+      try {
+        togglePreview(null,null);
+        await previewQueue;
+        if (token !== id) return;
+        if (!listen && local) {
+          await readSource();
+          if (closing) return;
+          parts=beatRange.divisions.find(n=>beatRange.fits(length(),n)) || 4;
+          token=0;
+          busy=false;
+          feedback.textContent='';
+          drawRange();
+          return;
+        }
+        const path=listen ? await prepareSection() : file;
+        if(token!==id || closing) return;
+        if (!PREVIEW) await send(listen?'previewAudioBeat':'inspectAudioBeat',id,path);
+        if (token !== id) return;
+        if (listen) { play.textContent='Stop'; busy=false; drawRange(); }
+        const deadline = Date.now()+15000;
+        let playing = false;
+        while (token === id) {
+          await sleep(playing ? 1000 : PREVIEW ? 300 : 120);
+          if (token !== id) return;
+          const result = PREVIEW ? {id,state:listen?'playing':'ready',ms:4000,bpm100:12000,loopMs:4000}
+            : await request('/api/sampler/state?beatPreview='+id,{cache:'no-store',signal:AbortSignal.timeout(5000)}).then(r=>r.json());
+          if (token !== id) return;
+          if (result.id!==id || result.state==='buffering') {
+            if (playing || Date.now()>deadline) throw new Error('Preview interrupted.');
+            continue;
+          }
+          if (!slicing()) {
+            rawMs = result.ms;
+            bpm100 = result.bpm100 || 0;
+            duration.textContent = seconds(rawMs);
+            if (trim.checked && result.loopMs) loopMs = result.loopMs;
+            showLength();
+            bpm.textContent = bpm100 ? String(bpm100/100) : '—';
+          }
+          if (!listen && result.state==='length' && !rawMs) {
+            throw new Error('Use Upload → Open Beat Settings with the original file.');
+          }
+          if (!listen && (result.state==='ready' || (result.state==='length' && rawMs>20000))) {
+            if (rawMs>20000) {
+              await readSource();
+              if (closing) return;
+              parts=beatRange.divisions.find(n=>beatRange.fits(length(),n)) || 4;
+            }
+            token=0;
+            busy=false;
+            feedback.textContent='';
+            drawRange();
+            return;
+          }
+          if (result.state!=='playing') throw new Error(({
+            length:'Choose a Beat between 0.5 and 20 seconds.',
+            memory:'Not enough memory for preview.',io:'Could not read the Beat from SD.',
+            invalid:'Unsupported audio file.',idle:'Preview stopped.'
+          })[result.state] || 'Preview unavailable.');
+          playing=true;
+          feedback.textContent=PREVIEW?'Demo · No device audio':
+            !slicing() && trimSupported && trim.checked && !result.loopMs ? 'Playing · Checking loop…' : 'Looping on device';
+        }
+      } catch(err) {
+        if (token!==id) return;
+        await stop();
+        if (listen) await discard();
+        busy=false;
+        if (listen) drawRange();
+        else play.disabled=assign.disabled=trim.disabled=true;
+        feedback.textContent=err.message;
+      }
+    }
+    trim.onchange=()=>changeRange(parts,index);
+    play.onclick=async()=>{
+      if (busy || closing) return;
+      if (!token) return start(true);
+      busy=true;
+      drawRange();
+      await stop();
+      busy=false;
+      drawRange();
+    };
+    cancel.onclick=()=>dialog.close();
+    assign.onclick=async()=>{
+      applying=busy=true;
+      drawRange();
+      assign.disabled=cancel.disabled=play.disabled=trim.disabled=true;
+      // loadBeat releases this preview before allocating the assigned Beat.
+      token=0;
+      play.textContent='Preview on Device';
+      loading('Assigning…');
+      try {
+        const path=await prepareSection();
+        if (closing) return;
+        // Once loadBeat is submitted the device may reference the file even
+        // if the final response is lost. Never delete a possible assignment.
+        if (staged) {
+          if (PREVIEW) previewFiles.loops.push({name:staged.name,size:staged.size,folder:destination});
+          browseFolders.loops=destination;
+          staged=null;
+        }
+        await applyBeatPattern({action:'loadBeat',file:path,autoTrimLoop:trim.checked && !slicing()});
+        dialog.close();
+      } catch(err) {
+        feedback.textContent=err.message;
+        applying=busy=false;
+        cancel.disabled=false;
+        drawRange();
+      }
+    };
+    const leave=()=>{
+      if(closing) return;
+      closing=true;
+      source=null;
+      void stop().then(discard);
+    };
+    window.addEventListener('pagehide',leave);
+    dialog.addEventListener('cancel',event=>{if(applying)event.preventDefault();});
+    dialog.addEventListener('close',()=>{
+      window.removeEventListener('pagehide',leave);
+      leave();
+      dialog.remove();
+    },{once:true});
+    document.body.append(dialog);
+    dialog.showModal();
+    if (supported || local) start(false);
+    else {
+      feedback.textContent='Update firmware for loop preview.';
+      assign.disabled=false;
+    }
+  }
   function assignBeatPattern(file, name) {
+    const device = file.startsWith('pattern:');
     return el('button',{type:'button',class:'primary',disabled:assigningBeatPattern ? '' : null,onclick:()=>{
       if (assigningBeatPattern) return;
-      if (/\.(mid|midi)$/i.test(file)) {
-        openMidiBeatDialog(file,name);
-        return;
-      }
-      if (!confirm('Assign “' + name + '”? This replaces the current Beat and clears its recorded loop.' +
-        (file.startsWith('pattern:') ? ' Device presets also reload Beat Pad sounds.' : ''))) return;
+      if (/\.(mid|midi)$/i.test(file)) return openMidiBeatDialog(file,name);
+      if (!device) return openAudioBeatDialog(file,name);
+      if (!confirm('Assign “' + name + '”? This replaces the current Beat, clears its recorded loop and reloads Beat Pad sounds.')) return;
       applyBeatPattern({action:'loadBeat',file}).catch(err=>status(err.message,true));
-    }},'Assign');
+    }},device ? 'Assign' : 'Settings');
   }
   async function applyBeatPattern(payload) {
     assigningBeatPattern = true;
@@ -878,6 +1187,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     try {
       togglePreview(null,null);
       await previewQueue;
+      if (state.audioBeatPreview) payload.beatRequest = previewId = previewId % 0x3fffffff + 1;
       await command(payload);
     } finally {
       assigningBeatPattern = false;
@@ -1029,26 +1339,40 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
         });
     }
   }
+  function beatFilesPanel() {
+    const device = activeFolder('loops') === DEVICE_PRESET;
+    const manage = !device && managingFiles.pattern;
+    const panel = el('div',{class:'panel beat-files'},
+      filesHeading('Beat Files','pattern',device),folderPanel('loops'));
+    const entries = device ? state.builtinBeatPatterns || [] : files.loops;
+    if (!entries.length) {
+      panel.append(el('p',{},'No Beat files here.'));
+    } else if (manage) {
+      panel.append(filePanel('loops'));
+    } else {
+      const list = el('ul',{class:'file-list beat-choices'});
+      for (const entry of entries) {
+        const path = device ? entry.file : browserFilePath('loops',entry.name);
+        const audio = !device && /\.(wav|mp3)$/i.test(entry.name);
+        const type = device ? 'Device pattern' : audio ? 'Audio' : 'MIDI';
+        const icon = kitIcon(audio
+          ? 'M2 10v4 M6 6v12 M10 3v18 M14 8v8 M18 5v14 M22 10v4'
+          : 'M3 6h7 M14 6h4 M7 12h7 M18 12h3 M3 18h3 M11 18h9');
+        const label = el('span',{class:'name'},entry.name);
+        list.append(el('li',{},el('span',{class:audio?'audio-icon':'pattern-icon',role:'img',
+          'aria-label':type,title:type},icon),label,assignBeatPattern(path,entry.name)));
+      }
+      panel.append(list);
+    }
+    return panel;
+  }
   function renderBeat() {
     const root = $('#beat-view');
     if (!root) return;
     if (draggedSample?.target === 'beat') clearSampleDrag();
     const supported = Array.isArray(state.beat?.pads);
     const assignable = supported && state.beat.format === 'pattern';
-    const pad = assignable ? state.beat.pads.find(item => item.pad === selectedBeatPad) : null;
-    const presets = state.builtinBeatPatterns || [];
-    const pattern = [
-      presets.length ? el('div',{class:'panel'},el('h3',{},'Device Patterns'),
-        el('ul',{class:'file-list'},presets.map(({name,file})=>
-          el('li',{},el('span',{class:'name'},name),assignBeatPattern(file,name))))) : null,
-      el('div',{class:'panel'},el('h3',{},'Beat Files'),folderPanel('loops'),
-        filePanel('loops',false,{assignPattern:true})),
-      pad ? el('div',{class:'panel'},el('h3',{},'Audio from the Beat Folder'),
-        el('div',{class:'pad-grid compact beat-drag-pads'},
-          [...state.beat.pads].sort((a,b)=>a.pad-b.pad).map(item=>padCard(item,'beat'))),
-        el('p',{class:'assignment-current'},'Assign to Beat Pad ' + pad.label),
-        filePanel('loops','beat',{assignmentOnly:true})) : null
-    ];
+    const pattern = beatFilesPanel();
     const assignment = assignable
       ? [assignmentPanel('beat'), sampleLibrary('beat')]
       : el('p',{class:'panel'}, supported
@@ -1419,38 +1743,40 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     const current = activeFolder(kind);
     const isPreset = current === DEVICE_PRESET;
     const options = [];
+    if (kind === 'loops' && state.builtinBeatPatterns?.length) {
+      options.push(el('option',{value:DEVICE_PRESET,selected:isPreset?'':null},'Device'));
+    }
     if (kind === 'samples') options.push(el('option',{value:DEVICE_PRESET,selected:current===DEVICE_PRESET?'':null},'Device Preset'));
     options.push(el('option',{value:'',selected:current===''?'':null},folderLabel(kind,'')));
     for (const path of [...folders[kind]].sort((a,b) => a.localeCompare(b, undefined, {numeric:true}))) {
       options.push(el('option',{value:path,selected:current===path?'':null},folderLabel(kind,path)));
     }
-    const choose = el('select', {}, options);
-    choose.addEventListener('change', async () => { browseFolders[kind] = choose.value; await refresh(); });
+    const choose = el('select', {'aria-label':'Location'}, options);
+    choose.addEventListener('change', async () => {
+      if (choose.value === DEVICE_PRESET) {
+        if (kind === 'loops') managingFiles.pattern = false;
+        if (kind === 'samples') managingFiles.sample = managingFiles.beat = false;
+      }
+      browseFolders[kind] = choose.value;
+      await refresh();
+    });
     const create = el('button',{type:'button',onclick:async()=>{const name=prompt('Folder name');if(name) await createFolder(kind,current,name);}},'New folder');
     const upload = accept ? el('button',{type:'button',class:'primary folder-upload','aria-haspopup':'dialog',
       onclick:()=>openUploadDialog(kind,accept,isPreset?'':current,isPreset)},
       el('span',{'aria-hidden':'true'},'⤒'),'Upload') : null;
     return el('div',{class:'folder-panel'},el('div',{class:'row folder-picker'},el('label',{},'Location'),choose,isPreset?null:create,upload));
   }
-  function filePanel(kind, assignable = false, options = {}) {
-    const list = el('ul',{class:'file-list'});
+  function filePanel(kind) {
+    const fullLabels = kind === 'loops' || kind === 'samples';
+    const list = el('ul',{class:fullLabels ? 'file-list file-management' : 'file-list'});
     for (const file of files[kind]) {
       const isAudio = /\.(wav|mp3)$/i.test(file.name);
-      if (options.assignmentOnly && !isAudio) continue;
       const name = fileDisplayLabel(kind,file);
       const path = browserFilePath(kind,file.name);
-      const canAssign = assignable && (assignable !== 'beat' || isAudio);
-      let label = (kind === 'samples' || kind === 'loops') && isAudio
+      const label = kind === 'samples' && isAudio
         ? previewFileLabel(name,path)
         : el('span',{class:'name'},name);
-      if (canAssign) label = draggableSampleLabel(label,path,name,assignable);
-      const assign = canAssign ? assignButton(path,assignable)
-        : options.assignPattern && /\.(mid|midi)$/i.test(file.name) ? assignBeatPattern(path,name) : null;
-      if (options.assignmentOnly) {
-        list.append(el('li',{},label,assign));
-        continue;
-      }
-      const download = el('button',{onclick:()=>downloadFile(kind,file.name)},'↓');
+      const download = el('button',{onclick:()=>downloadFile(kind,file.name)},fullLabels?'Download':'↓');
       const rename = el('button',{onclick:async()=>{
         let next=prompt('New file name',file.name);
         if(kind==='projects'&&next!==null)next=cleanJsonName(next);
@@ -1459,10 +1785,9 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
         try { await renameFile(kind,file.name,next); status('Renamed to '+next); }
         catch(err) { status('Rename failed: '+err.message,true); }
       }},'Rename');
-      const remove = el('button',{class:'danger',onclick:async()=>{if(confirm('Delete '+file.name+'?')) await deleteFile(kind,file.name);}},'×');
-      list.append(el('li',{},label,el('small',{},Math.ceil(file.size/1024)+' KB'),assign,download,rename,remove));
+      const remove = el('button',{class:'danger',onclick:async()=>{if(confirm('Delete '+file.name+'?')) await deleteFile(kind,file.name);}},fullLabels?'Delete':'×');
+      list.append(el('li',{},label,el('small',{},Math.ceil(file.size/1024)+' KB'),download,rename,remove));
     }
-    if (options.assignmentOnly) return list.childElementCount ? list : el('p',{},'No WAV or MP3 files in this folder.');
     return list;
   }
   function openUploadDialog(kind, accept, uploadFolder, fromPreset) {
@@ -1476,7 +1801,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     dialog.addEventListener('cancel',event=>{if(uploading)event.preventDefault();});
     dialog.addEventListener('close',()=>dialog.remove(),{once:true});
     // Android can filter out WAV files when the picker and storage report different MIME types.
-    const pickerAccept = kind === 'samples' && /Android/i.test(navigator.userAgent) ? null : accept;
+    const pickerAccept = (kind === 'samples' || kind === 'loops') && /Android/i.test(navigator.userAgent) ? null : accept;
     const input = el('input',{type:'file',accept:pickerAccept,multiple:'',class:'upload-input'});
     const dropTitle = el('strong',{},'Drop files here');
     const dropDetail = el('span',{},'or click to choose multiple files');
@@ -1496,6 +1821,12 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       progressFill.style.width=Math.max(2,Math.min(100,percent))+'%';
     };
     const upload = el('button',{class:'primary'},'Upload files');
+    const range = el('button',{type:'button',hidden:'',onclick:()=>{
+      if(uploading || queuedFiles.length!==1) return;
+      const file=queuedFiles[0];
+      dialog.close();
+      openAudioBeatDialog(null,file.name,file,uploadFolder);
+    }},'Open Beat Settings');
     upload.disabled=true;
     const acceptsFile = file => {
       const name=file.name.toLowerCase();
@@ -1511,13 +1842,17 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
         seen.add(key); supported.push(file);
       }
       queuedFiles=supported;
-      upload.disabled=queuedFiles.length===0;
+      const audio = kind==='loops' && queuedFiles.length===1 && /\.(wav|mp3)$/i.test(queuedFiles[0].name);
+      range.hidden=!audio;
+      const oversized=audio && queuedFiles[0].size>beatRange.BEAT_TRANSFER_LIMIT;
+      upload.disabled=queuedFiles.length===0 || oversized;
       upload.textContent=queuedFiles.length ? 'Upload '+queuedFiles.length+(queuedFiles.length===1?' file':' files') : 'Upload files';
       dropZone.classList.toggle('has-files',queuedFiles.length>0);
       dropTitle.textContent=queuedFiles.length ? queuedFiles.length+(queuedFiles.length===1?' file selected':' files selected') : 'Drop files here';
       dropDetail.textContent=queuedFiles.length
         ? queuedFiles.slice(0,3).map(file=>file.name).join(', ')+(queuedFiles.length>3?' +'+(queuedFiles.length-3)+' more':'')
         : 'or click to choose multiple files';
+      if (oversized) { feedback.textContent='Open Beat Settings to save a shorter section.'; return; }
       feedback.textContent=skipped ? skipped+' unsupported or duplicate '+(skipped===1?'file was':'files were')+' skipped' : '';
     };
     dropZone.addEventListener('click',()=>{if(!uploading)input.click();});
@@ -1562,6 +1897,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       }
     });
     dialog.append(el('div',{class:'upload-area'},input,dropZone,upload),progress,feedback);
+    if(kind==='loops') dialog.append(el('small',{class:'range-upload-hint'},'For long loops, select one WAV or MP3 and open Beat Settings.'),range);
     document.body.append(dialog);
     dialog.showModal();
   }
@@ -1652,6 +1988,72 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     await refresh();
   }
   function render() { if(!state)return; renderSamples();renderBeat();renderKit();renderProject();renderMusic(); renderKitDialog(); }
-  function setupTabs() { for(const tab of document.querySelectorAll('.tab')) tab.addEventListener('click',()=>{if(!tab.classList.contains('active'))togglePreview(null,null);for(const t of document.querySelectorAll('.tab'))t.classList.toggle('active',t===tab);for(const v of document.querySelectorAll('.view'))v.classList.toggle('active',v.id===tab.dataset.view);}); }
+  function setupTabs() {
+    // Device firmware and the browser demo supply slightly different HTML shells.
+    const logo = el('img',{class:'editor-logo',alt:'KANTAN Sampler',
+      src:new URL('./kantan-sampler.png',import.meta.url),width:3000,height:397});
+    $('header h1').replaceChildren(logo,el('span',{class:'editor-title'},'File Editor'));
+    $('#status').setAttribute('role','status');
+    const root = el('section',{id:'library-view',class:'view'});
+    $('.tabs').append(el('button',{class:'tab','data-view':root.id},'Library'));
+    $('main').append(root);
+    document.head.append(el('link',{rel:'stylesheet',href:new URL('./library/view.css?v=131',import.meta.url)}));
+    const demoAssets = new Map();
+    const fileUrl = (kind,path)=>'/api/sampler/files/'+kind+'/'+encodeURIComponent(path);
+    const storage = {
+      async list(kind) {
+        if (PREVIEW) return {files:previewFiles[kind].filter(f=>!f.folder)};
+        return request('/api/sampler/files/'+kind+'?capacity=1').then(r=>r.json());
+      },
+      async read(kind,path) {
+        if (PREVIEW) return demoAssets.get(path);
+        const response = await fetch(API+fileUrl(kind,path),{cache:'no-store'});
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error('Could not check ' + path);
+        return new Uint8Array(await response.arrayBuffer());
+      },
+      async mkdir(name) {
+        if (PREVIEW) return;
+        const response = await fetch(API+'/api/sampler/folders/projects?name='+encodeURIComponent(name),{method:'POST'});
+        if (!response.ok && response.status !== 409) throw new Error('Could not create the Project folder.');
+      },
+      async put(kind,{path,bytes,pads,kitType},onProgress) {
+        if (!PREVIEW) return uploadRequest(fileUrl(kind,path)+'?createOnly=1',new Blob([bytes]),onProgress);
+        if (path.includes('/')) { demoAssets.set(path,bytes); return; }
+        const entry = {name:path,folder:'',size:bytes.length};
+        if (kitType) entry.kitType = kitType;
+        if (pads) {
+          const target = kitType === 'beat' ? previewState.beat.pads : previewState.pads;
+          entry.pads = target.map(p=>previewPad(p.pad,pads[p.label-1]?.name));
+        }
+        previewFiles[kind].push(entry);
+      }
+    };
+    let library;
+    async function showLibrary() {
+      try {
+        if (!library) {
+          root.replaceChildren();
+          const {libraryView} = await import('./library/view.mjs?v=130');
+          if (library) return;
+          library = libraryView(root,{el,storage,demo:PREVIEW,state:()=>state,
+            refresh:kind=>{browseFolders[kind]='';return refresh();}});
+        }
+        await library.open();
+      } catch {
+        root.replaceChildren(el('button',{onclick:showLibrary},'Retry loading Library'));
+      }
+    }
+    for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click',()=>{
+      if (!tab.classList.contains('active')) {
+        togglePreview(null,null);
+        library?.stop();
+        sf2Player.stop(true);
+      }
+      for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active',t===tab);
+      for (const v of document.querySelectorAll('.view')) v.classList.toggle('active',v.id===tab.dataset.view);
+      if (tab.dataset.view === root.id) showLibrary();
+    });
+  }
   document.addEventListener('DOMContentLoaded',()=>{setupTabs();$('#refresh').addEventListener('click',refresh);refresh();});
 })();

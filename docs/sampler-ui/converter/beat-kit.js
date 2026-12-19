@@ -69,11 +69,17 @@ export function defaultPadSoundName(index) {
 }
 
 export function encodeBeatKit(samples, padIds) {
+  return encodePadKit(samples, padIds, 'beat');
+}
+
+export function encodePadKit(samples, padIds, kitType) {
+  if (!['sample','beat'].includes(kitType)) throw new Error('Unknown Kit type.');
+  const beat = kitType === 'beat';
   if (!samples.length || samples.length > KIT_PAD_COUNT || samples.length > padIds.length
       || new Set(padIds).size !== padIds.length
       || padIds.some(id => !Number.isInteger(id) || id < 0 || id >= KIT_PAD_COUNT)
       || samples.some(({pcm}) => pcm.length < 16 || pcm.length > MAX_FRAMES)) {
-    throw new Error('The split sounds do not fit the Beat Kit.');
+    throw new Error('The sounds do not fit the Kit.');
   }
   const encoder = new TextEncoder();
   const pads = samples.map((sample,index)=>{
@@ -86,8 +92,8 @@ export function encodeBeatKit(samples, padIds) {
   });
   const manifest = encoder.encode(JSON.stringify({
     formatVersion: 1,
-    kind: 'beat-kit',
-    pads,
+    kind: beat ? 'beat-kit' : 'sample-kit',
+    [beat ? 'pads' : 'samples']: pads,
   }));
   const headerSize = 36;
   const entrySize = 28;
@@ -98,7 +104,7 @@ export function encodeBeatKit(samples, padIds) {
   bytes.set([75, 84, 75, 73, 84, 13, 10, 26]);
   view.setUint16(8, 1, true);
   view.setUint16(10, headerSize, true);
-  bytes[12] = 2; // Beat Kit
+  bytes[12] = beat ? 2 : 1;
   view.setUint16(14, samples.length, true);
   view.setUint32(16, manifest.length, true);
   view.setUint32(20, tableSize, true);
