@@ -6,6 +6,28 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import {inspectMidiBeat,writeMidiBeat} from '../docs/sampler-ui/converter/midi-tracks.js';
+
+// One diagnostic hit in bar 2 followed by a long rest.
+const original = Uint8Array.from([77,84,104,100,0,0,0,6,0,0,0,1,0,96,
+  77,84,114,107,0,0,0,16,0,255,127,2,125,42,131,0,145,38,100,160,0,255,47,0]);
+const opts = {startNote:36,startBar:2,bars:1,drumTrack:0,drumChannel:1,bassChannel:-2};
+const tagged = writeMidiBeat(inspectMidiBeat(original.buffer),opts);
+test('MIDI settings replace only the private header, preserving other events',()=>{
+  const parsed = inspectMidiBeat(tagged.buffer);
+  assert.deepEqual(parsed.choices,inspectMidiBeat(original.buffer).choices);
+  assert.deepEqual(tagged.slice(48),original.slice(22));
+  assert.deepEqual(writeMidiBeat(parsed,opts),tagged);
+  const changed=writeMidiBeat(parsed,{...opts,bars:2});
+  assert.equal(changed.length,tagged.length);
+  assert.equal(inspectMidiBeat(changed.buffer).settings.bars,2);
+  assert.throws(()=>writeMidiBeat(parsed,{...opts,startBar:3}),/No notes/);
+  assert.throws(()=>writeMidiBeat(parsed,{...opts,drumTrack:1}),/Invalid/);
+  const future=tagged.slice();
+  future[31]=2;
+  assert.throws(()=>inspectMidiBeat(future.buffer),/Unsupported/);
+});
+
 const source = readFileSync(new URL('../main/sampler/sampler_app.cpp', import.meta.url), 'utf8')
   .replace('#include "sampler_beat_bank.inc"', readFileSync(new URL('../main/sampler/sampler_beat_bank.inc', import.meta.url), 'utf8'));
 function functionBody(signature) {
@@ -48,11 +70,13 @@ auto temp_alloc(size_t n) { return (uint8_t*)malloc(n); }
 uint8_t sanitize_beat_velocity(uint8_t v) { return v; }
 ${source.slice(start, end)}
 ${source.match(/struct midi_beat_selection_t \{[\s\S]*?\n\};/)[0]}
+${source.match(/static constexpr uint8_t midi_beat_start_notes.*;/)[0]}
+${readFileSync(new URL('../main/sampler/sampler_midi_settings.inl', import.meta.url), 'utf8')}
 ${functionBody('static void normalize_beat_pattern_events(')}
 ${functionBody('static uint8_t beat_order_for_midi_note(uint8_t note)\n{')}
 ${functionBody('static bool parse_midi_beat_data(')}
 ${functionBody('static bool parse_builtin_midi(const uint8_t* data, size_t size, parsed_beat_pattern_t* pattern)\n{')}
-${functionBody('static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,\n                                uint8_t start_note, bool* used_notes, bool* has_channel_10,')}
+${functionBody('static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,\n                                uint8_t start_note, bool* used_notes, bool* has_channel_10,').replace('settings_t* saved)', 'settings_t* saved = nullptr)')}
 enum class performance_page_t : uint8_t { sample, drum, bass, melody, chord };
 enum class loop_event_type_t : uint8_t { note_on, note_off };
 ${source.slice(source.indexOf('struct loop_event_t {'), source.indexOf('static_assert(sizeof(loop_event_t)'))}
@@ -663,6 +687,20 @@ int main() {
   clear_section_content(true);
   assert(!audio_beat.valid && !loop_length_fixed);
 
+  {
+    kp::file = {${tagged.join(',')}};
+    parsed_beat_pattern_t check;
+    midi_file_settings_t saved;
+    assert(parse_midi_beat_file("test",&check,0,nullptr,nullptr,-1,{},&saved));
+    assert(saved.selection.bars==1 && saved.selection.start_bar==2 && saved.bass_channel==-2);
+    assert(check.length_ms==2000 && check.events.size()==1 && check.events[0].order==2 && check.events[0].pos_ms==0);
+    assert(load_midi_beat_file("test","test",saved.start_note,nullptr,saved.bass_channel,0,saved.selection));
+    kp::file[31]=2;
+    assert(!parse_midi_beat_file("test",&check,0,nullptr,nullptr,-1,{},&saved));
+    kp::file = {${original.join(',')}};
+    assert(!parse_midi_beat_file("test",&check,0,nullptr,nullptr,-1,{},&saved));
+    assert(!saved.selection.bars && check.too_long);
+  }
 }`;
   const dir = mkdtempSync(join(tmpdir(), 'midi-beat-test-'));
   try {

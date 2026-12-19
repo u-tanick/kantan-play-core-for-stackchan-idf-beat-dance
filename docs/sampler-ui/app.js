@@ -3,7 +3,7 @@ import { parseSf2, listSoundPrograms, initialSoundProgramIndex, resolvePresetReg
 import { resamplePcm, trimLoopTail, PreviewPlayer } from './converter/audio.js?v=104-kts2-layer2';
 import { encodeKtSynth, parseKtSynth, estimateKtSynthBytes, gainPercentToQ8, attenuationCbToGainPercent, KTSYNTH_MAX_BYTES } from './converter/ktsynth.js?v=104-kts2-layer2';
 import { decodeAudioFile, midiNoteName } from './converter/audio-input.js?v=104-kts2-layer2';
-import { midiTrackChoices } from './converter/midi-tracks.js?v=127';
+import { inspectMidiBeat, writeMidiBeat } from './converter/midi-tracks.js?v=139';
 import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_COUNT, KIT_SAMPLE_RATE } from './converter/beat-kit.js?v=130-kit-types';
 
 (() => {
@@ -1194,7 +1194,14 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       renderBeat();
     }
   }
-  function openMidiBeatDialog(file,name) {
+  function openMidiBeatDialog(file,name,local=null) {
+    const relative = file.slice(rootFolder('loops').length + 1);
+    const folder = relative.slice(0,relative.length-name.length).replace(/\/$/,'');
+    const url = '/api/sampler/files/loops/' + encodeURIComponent(relative);
+    const demo = PREVIEW && previewFiles.loops.find(e=>e.name===name && (e.folder||'')===folder);
+    const canSave = PREVIEW || state.midiFileSettings === true;
+    let source, staged, busy=false, saved=false, finish;
+    const result = new Promise(resolve=>{finish=resolve;});
     const supported = PREVIEW || state.midiBeatMapping === true;
     const hasRange = PREVIEW || state.midiBeatRange === true;
     const hasArp = hasRange && (PREVIEW || state.midiArpPattern === true);
@@ -1216,7 +1223,26 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     const bars = el('select',{},[1,2,4].map(count=>
       el('option',{value:count,selected:count === 4 ? '' : null},String(count))));
     const feedback = el('p',{role:'status','aria-live':'polite'});
-    let inspecting = hasRange && !PREVIEW;
+    let inspecting = hasRange && Boolean(local || !PREVIEW || demo?.midi);
+    async function saveMidi(settings) {
+      const bytes = writeMidiBeat(source,settings);
+      if (new TextEncoder().encode(file).length>=96) throw new Error('Choose a shorter file or folder name.');
+      const blob = new File([bytes],name,{type:'audio/midi'});
+      stopPreview();
+      await previewQueue;
+      if (PREVIEW) {
+        if (demo && !confirm('Replace “'+name+'” on SD?')) return false;
+        await uploadFile('loops',blob,()=>{},false,folder);
+      } else {
+        if (local) {
+          try { await uploadRequest(url+'?createOnly=1',blob,()=>{}); return true; }
+          catch(err) { if (!/already exists/i.test(err.message)) throw err; }
+        }
+        if (!confirm('Replace “'+name+'” on SD?')) return false;
+        await uploadRequest(url,blob,()=>{});
+      }
+      return true;
+    }
     function midiSettings() {
       const options = {file,startNote:supported ? Number(mapping.value) : 0,
         bassChannel:supported ? Number(bass.value) : -2};
@@ -1252,10 +1278,23 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     const canPreview = PREVIEW || state.midiBeatPreview === true;
     const previewKey = 'midi-beat:' + file;
     const preview = el('button',{type:'button','data-preview-key':previewKey,
-      disabled:canPreview && !inspecting ? null : '',onclick:()=>{
+      disabled:canPreview && !inspecting ? null : '',onclick:async()=>{
         if ((hasRange && !startBar.reportValidity()) || !selectedPartsAreDistinct()) return;
         feedback.textContent = '';
-        togglePreview(previewKey,{action:'previewMidiBeat',...midiSettings()},2000,err=>{
+        if (local && !PREVIEW && !staged) {
+          busy = preview.disabled = apply.disabled = cancel.disabled = true;
+          feedback.textContent = 'Preparing preview…';
+          try {
+            const temp = 'preview-'+crypto.getRandomValues(new Uint32Array(2)).join('-')+'.mid';
+            const tempUrl = '/api/sampler/files/loops/'+temp;
+            await uploadRequest(tempUrl+'?createOnly=1',local,()=>{});
+            staged = {url:tempUrl,file:rootFolder('loops')+'/'+temp};
+            feedback.textContent = '';
+          } catch(err) { feedback.textContent=err.message; return; }
+          finally { busy = preview.disabled = apply.disabled = cancel.disabled = false; }
+          if (!selectedPartsAreDistinct() || !startBar.reportValidity()) return;
+        }
+        togglePreview(previewKey,{action:'previewMidiBeat',...midiSettings(),file:staged?.file || file},2000,err=>{
           feedback.textContent = err.message === 'Preview unavailable'
             ? 'Could not preview this MIDI Beat. Stop device playback and check the mapping and Pad sounds.'
             : err.message;
@@ -1269,22 +1308,31 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     bass.addEventListener('change',stopPreview);
     for (const control of [drum,startBar,bars]) control.addEventListener('change',stopPreview);
     const cancel = el('button',{type:'button',onclick:()=>dialog.close()},'Cancel');
-    const apply = el('button',{type:'submit',class:'primary',disabled:inspecting ? '' : null},'Assign');
+    const apply = el('button',{type:'submit',class:'primary',disabled:inspecting ? '' : null},local ? 'Save to SD' : 'Assign');
+    const save = !local && canSave && inspecting ? el('button',{type:'submit',disabled:''},'Save Settings') : null;
     const form = el('form',{onsubmit:async event=>{
       event.preventDefault();
-      if (assigningBeatPattern || inspecting || !selectedPartsAreDistinct()) return;
+      if (busy || assigningBeatPattern || inspecting || !selectedPartsAreDistinct()) return;
+      const saving = local || (save && event.submitter===save);
+      busy = true;
+      if (save) save.disabled=true;
       const settings = midiSettings();
       for (const {control} of arpParts) control.disabled = true;
       drum.disabled = startBar.disabled = bars.disabled = true;
       apply.disabled = cancel.disabled = mapping.disabled = bass.disabled = true;
       preview.disabled = true;
-      feedback.textContent = 'Assigning…';
+      feedback.textContent = saving ? 'Saving…' : 'Assigning…';
       try {
-        await applyBeatPattern({action:'loadBeat',...settings});
+        if (saving) {
+          saved = await saveMidi(settings);
+          if (!saved) { feedback.textContent=''; return; }
+        } else await applyBeatPattern({action:'loadBeat',...settings});
         dialog.close();
       } catch (err) {
         feedback.textContent = err.message;
       } finally {
+        busy=false;
+        if (save) save.disabled=false;
         apply.disabled = cancel.disabled = false;
         mapping.disabled = bass.disabled = !supported;
         preview.disabled = !canPreview;
@@ -1301,10 +1349,11 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     hasRange ? [el('label',{class:'kit-name'},'Start Bar',startBar),
       el('label',{class:'kit-name'},'Bars',bars),
       el('small',{},'2 or 4 bars recommended. Choose up to 20 seconds at a constant tempo.')] : null,
-    el('p',{},PREVIEW || state.midiBassPattern === true
+    el('p',{},local ? 'Save settings with the MIDI file. The current Beat stays unchanged.'
+      : PREVIEW || state.midiBassPattern === true
       ? 'This replaces the current Beat. A selected Bass track becomes the Bass pattern. Recorded performances are kept.'
       : 'This replaces the current Beat and clears the current section’s recorded loop.'),
-    feedback,el('div',{class:'actions'},preview,cancel,apply));
+    feedback,el('div',{class:'actions'},preview,cancel,save,apply));
     if (!supported) {
       mapping.disabled = bass.disabled = true;
       bass.value = '-2';
@@ -1312,32 +1361,52 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
     } else if (!canPreview) {
       feedback.textContent = 'Update the device firmware to preview a MIDI Beat.';
     }
-    dialog.append(el('h2',{id:'midi-beat-title'},'Assign MIDI Beat'),el('p',{},name),form);
-    dialog.addEventListener('cancel',event=>{if (assigningBeatPattern) event.preventDefault();});
-    dialog.addEventListener('close',()=>{stopPreview();dialog.remove();},{once:true});
+    dialog.append(el('h2',{id:'midi-beat-title'},'MIDI Beat Settings'),el('p',{},name),form);
+    dialog.addEventListener('cancel',event=>{if (busy || assigningBeatPattern) event.preventDefault();});
+    dialog.addEventListener('close',async()=>{
+      stopPreview();
+      dialog.remove();
+      try {
+        if (staged) { await previewQueue; await request(staged.url,{method:'DELETE'}); }
+        if (saved && !local) { await refresh(); status('Settings saved'); }
+      } catch(err) { status(err.message,true); }
+      finally { finish(saved); }
+    },{once:true});
     document.body.append(dialog);
     dialog.showModal();
     if (inspecting) {
       feedback.textContent = 'Reading MIDI tracks…';
-      const relative = file.slice(rootFolder('loops').length + 1);
-      request('/api/sampler/files/loops/' + encodeURIComponent(relative))
-        .then(response=>response.arrayBuffer())
+      const input = local || demo?.midi;
+      const data = input ? (input.size>512*1024 ? Promise.reject(new Error('Maximum MIDI size is 512 KB.')) : input.arrayBuffer())
+                         : request(url,{cache:'no-store'}).then(response=>response.arrayBuffer());
+      data
         .then(buffer=>{
-          for (const {track,channel,label} of midiTrackChoices(buffer)) {
+          source = inspectMidiBeat(buffer);
+          for (const {track,channel,label} of source.choices) {
             const value = track + ':' + channel;
             drum.append(el('option',{value},label));
             bass.append(el('option',{value},label));
             if (hasArp) for (const {control} of arpParts) control.append(el('option',{value},label));
           }
-          feedback.textContent = '';
-        })
-        .catch(err=>{feedback.textContent = err.message;})
-        .finally(()=>{
+          const opts = source.settings;
+          if (opts) {
+            const pair = key=>opts[key+'Track']+':'+opts[key+'Channel'];
+            drum.value = pair('drum');
+            mapping.value = String(opts.startNote);
+            bass.value = opts.bassTrack<0 ? String(opts.bassChannel) : pair('bass');
+            for (const {key,control} of arpParts) if (opts[key+'Track']>=0) control.value=pair(key);
+            startBar.value = opts.startBar;
+            bars.value = String(opts.bars);
+          }
+          feedback.textContent = canSave ? '' : 'Update firmware to load saved settings on the device.';
           inspecting = false;
+          if (save) save.disabled=false;
           apply.disabled = false;
           preview.disabled = !canPreview;
-        });
+        })
+        .catch(err=>{feedback.textContent = err.message;});
     }
+    return result;
   }
   function beatFilesPanel() {
     const device = activeFolder('loops') === DEVICE_PRESET;
@@ -1847,6 +1916,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       const oversized=audio && queuedFiles[0].size>beatRange.BEAT_TRANSFER_LIMIT;
       upload.disabled=queuedFiles.length===0 || oversized;
       upload.textContent=queuedFiles.length ? 'Upload '+queuedFiles.length+(queuedFiles.length===1?' file':' files') : 'Upload files';
+      if (kind==='loops' && queuedFiles.length===1 && /\.midi?$/i.test(queuedFiles[0].name)) upload.textContent='MIDI Settings';
       dropZone.classList.toggle('has-files',queuedFiles.length>0);
       dropTitle.textContent=queuedFiles.length ? queuedFiles.length+(queuedFiles.length===1?' file selected':' files selected') : 'Drop files here';
       dropDetail.textContent=queuedFiles.length
@@ -1880,6 +1950,14 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       for(let index=0;index<batch.length;index++) {
         const file=batch[index]; const prefix=(index+1)+' / '+batch.length+' · ';
         try {
+          if (kind==='loops' && /\.midi?$/i.test(file.name)) {
+            if (!PREVIEW && !state.midiBeatRange) throw new Error('Update firmware for MIDI settings.');
+            const path=rootFolder(kind)+'/'+(uploadFolder ? uploadFolder+'/' : '')+file.name;
+            const saved=await openMidiBeatDialog(path,file.name,file);
+            if (saved) succeeded++;
+            completedBytes+=Math.max(1,file.size);
+            continue;
+          }
           await uploadFile(kind,file,(percent,saving)=>{
             const overall=(completedBytes+Math.max(1,file.size)*Math.max(0,Math.min(100,percent))/100)*100/totalBytes;
             showProgress(overall,saving,prefix+(saving?'Saving ':'Uploading ')+file.name+'…');
@@ -1958,6 +2036,7 @@ import { decodeKitWav, splitKitWav, encodeBeatKit, defaultPadSoundName, KIT_PAD_
       onProgress(35,false); await sleep(180); onProgress(78,false); await sleep(180); onProgress(100,true); await sleep(220);
       const existing = previewFiles[kind].findIndex(entry => entry.name === file.name && (entry.folder || '') === uploadFolder);
       const entry = {name:file.name, size:file.size, folder:uploadFolder};
+      if (kind==='loops' && /\.midi?$/i.test(file.name)) entry.midi=file;
       if (existing >= 0) previewFiles[kind][existing] = entry;
       else previewFiles[kind].push(entry);
       if(refreshAfter)await refresh();

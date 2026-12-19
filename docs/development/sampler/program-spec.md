@@ -73,7 +73,9 @@
 - 各Patternは64 tickで1小節。内部テンポは順に116 / 100 / 120 / 124 / 88 / 110 / 104 / 82 BPM相当で、通常演奏では固有Loop長として扱う
 - Pattern Beatの `Tempo`はTap Tempo専用画面で調整する。ユーザーがBPMを知りたい場合に限り、推定値を `~***.* BPM`で表示する
 - `New Pattern` は組み込みBeat音源だけを読み込み、最初の演奏からLoop長を決める
-- SDの `.mid/.midi` は軽量なStandard MIDI File読込でPatternへ変換する。CH10を優先し、CH10がなければ全チャンネルのNote OnをGM Drum配列へ割り当てる
+- SDの `.mid/.midi` は軽量なStandard MIDI File読込でPatternへ変換する。ドラムの自動選択ではCH10を優先し、CH10がなければ全チャンネルのNote OnをGM Drum配列へ割り当てる
+- ファイルエディタで保存するMIDI設定は先頭のMTrk冒頭にデルタ0のメタイベント `FF 7F 16 7D KTBT 01` を置く。続けて開始ノート（0はGM）、小節数、開始小節（16ビット）、Drum・Bass・Melody・Chordの順にトラック番号+1（16ビット）とチャンネル+2を記録する。番号は0起点、多バイト値はビッグエンディアン。再保存時は同イベントを置換する。
+- 設定済みMIDIは本体の試聴と選択時に保存値を適用し、選択時は新しいビートのテンポに合わせて録音を維持する。Webでの試聴とAssignは画面上の編集値を優先する。
 - Pattern BeatのNote OnはVelocity `1〜127`を保持し、Beat Pad音量、Beat音量、Mixer音量へ乗算する。値がない旧データと本体Pad入力は110を使用し、127をAccent用に残す
 - 内蔵Patternはキック・スネアの主拍を120〜127、ハット・シェイカーの表拍を84〜106、裏拍やゴーストを56〜80を目安に強弱を持たせる。終端Fillは後ろへ向かってVelocityを上げる
 - MIDI読込み、内蔵Pattern、Beat Patternイベント、Project保存・復元、Pattern Previewで同じVelocity値を使用する。同一Pad・同一時刻の重複Noteは最大Velocityの1イベントへ統合する

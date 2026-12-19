@@ -2313,10 +2313,12 @@ struct midi_beat_selection_t {
   int chord_track = -1, chord_channel = -1;
   bool has_arp() const { return melody_track >= 0 || chord_track >= 0; }
 };
+#include "sampler_midi_settings.inl"
 static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,
                                 uint8_t start_note = 0, bool* used_notes = nullptr,
                                 bool* has_channel_10 = nullptr, int bass_channel = -1,
-                                const midi_beat_selection_t& selection = {});
+                                const midi_beat_selection_t& selection = {},
+                                midi_file_settings_t* saved = nullptr);
 static bool load_midi_beat_file(const char* path, const char* display_name,
                                 uint8_t start_note = 0, bool* skipped_notes = nullptr,
                                 int bass_channel = -1, size_t retained_events = 0,
@@ -9674,6 +9676,7 @@ static pending_beat_source_t pending_beat_source = pending_beat_source_t::none;
 static char pending_beat_path[96] = {};
 static char pending_beat_name[40] = {};
 static bool pending_midi_beat_notes[128] = {};
+static midi_file_settings_t pending_midi_settings;
 static uint8_t pending_midi_beat_mapping = 0;
 static uint8_t pending_midi_beat_file_cursor = 0;
 
@@ -15772,7 +15775,8 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
   beat_rec_snapshot_t snapshot;
   const bool keep_rec = mode != beat_rec_load_mode_t::clear_rec;
   if (keep_rec) {
-    capture_beat_rec(snapshot, source == pending_beat_source_t::sd_midi, {},
+    capture_beat_rec(snapshot, source == pending_beat_source_t::sd_midi,
+                     source == pending_beat_source_t::sd_midi ? pending_midi_settings.selection : midi_beat_selection_t{},
                      source == pending_beat_source_t::builtin_pattern);
   }
 
@@ -15797,8 +15801,10 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
   case pending_beat_source_t::sd_midi:
     midi_pattern = true;
     ok = load_midi_beat_file(pending_beat_path, pending_beat_name,
-                            midi_beat_start_notes[pending_midi_beat_mapping],
-                            &midi_skipped_notes, -1, snapshot.events.size());
+                            pending_midi_settings.selection.bars ? pending_midi_settings.start_note
+                              : midi_beat_start_notes[pending_midi_beat_mapping],
+                            &midi_skipped_notes, pending_midi_settings.bass_channel,
+                            snapshot.events.size(), pending_midi_settings.selection);
     break;
   case pending_beat_source_t::sd_audio:
     ok = load_audio_beat_file(pending_beat_path, pending_beat_name, true, true);
@@ -15919,11 +15925,15 @@ static void select_background_wav(void)
     parsed_beat_pattern_t pattern;
     bool has_channel_10 = false;
     if (!parse_midi_beat_file(pending_beat_path, &pattern, 0, pending_midi_beat_notes,
-                             &has_channel_10)) {
+                             &has_channel_10, -1, {}, &pending_midi_settings)) {
       pending_beat_source = pending_beat_source_t::none;
       show_status_message(pattern.too_long
         ? (sampler_menu_is_japanese() ? "パターンは20秒まで" : "Pattern max 20 sec")
         : "Bad MIDI pattern", 2000, true);
+      return;
+    }
+    if (pending_midi_settings.selection.bars) {
+      execute_pending_beat_load(beat_rec_load_mode_t::follow_new_beat);
       return;
     }
     pending_midi_beat_file_cursor = menu_cursor;
@@ -34641,7 +34651,8 @@ static bool parse_builtin_midi(const uint8_t* data, size_t size, parsed_beat_pat
 
 static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,
                                 uint8_t start_note, bool* used_notes, bool* has_channel_10,
-                                int bass_channel, const midi_beat_selection_t& selection)
+                                int bass_channel, const midi_beat_selection_t& selection,
+                                midi_file_settings_t* saved)
 {
   if (!path || !pattern || !kp::storage_sd.beginStorage()) { return false; }
   const int file_size = kp::storage_sd.getFileSize(path);
@@ -34649,8 +34660,11 @@ static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* patter
   uint8_t* data = temp_alloc((size_t)file_size);
   if (!data) { return false; }
   const int loaded = kp::storage_sd.loadFromFileToMemory(path, data, (size_t)file_size);
-  const bool ok = loaded == file_size && parse_midi_beat_data(data, file_size, pattern,
-    start_note, used_notes, has_channel_10, bass_channel, selection);
+  const bool valid = loaded == file_size && (!saved || read_midi_settings(data, file_size, *saved));
+  const bool configured = valid && saved && saved->selection.bars;
+  const bool ok = valid && parse_midi_beat_data(data, file_size, pattern,
+    configured ? saved->start_note : start_note, used_notes, has_channel_10,
+    configured ? saved->bass_channel : bass_channel, configured ? saved->selection : selection);
   free(data);
   return ok;
 }
@@ -34722,9 +34736,11 @@ static bool play_menu_pattern_preview(const char* source, uint8_t start_note,
 
   parsed_beat_pattern_t pattern;
   const bool builtin_pattern = strncmp(source, "pattern:", 8) == 0;
+  midi_file_settings_t saved;
   const bool parsed = builtin_pattern
     ? parse_builtin_beat_pattern(builtin_beat_pattern_index(source + 8), &pattern)
-    : parse_midi_beat_file(source, &pattern, start_note, nullptr, nullptr, bass_channel, selection);
+    : parse_midi_beat_file(source, &pattern, start_note, nullptr, nullptr, bass_channel, selection,
+                           web ? nullptr : &saved);
   if (!parsed || pattern.length_ms == 0 || (web && loop_playing)) { return false; }
   std::stable_sort(pattern.events.begin(), pattern.events.end(),
     [](const beat_pattern_event_t& a, const beat_pattern_event_t& b) {
@@ -34733,7 +34749,7 @@ static bool play_menu_pattern_preview(const char* source, uint8_t start_note,
 
   clear_menu_preview();
   if (!web) { stop_all_audio(); }
-  if (selection.bars && (pattern.drum_overflow || pattern.bass_overflow ||
+  if ((selection.bars || saved.selection.bars) && (pattern.drum_overflow || pattern.bass_overflow ||
       pattern.event_count() > loop_event_max)) { return false; }
   const uint32_t duration_ms = pattern.length_ms;
   // Preview the full cycle at a lower rate for long patterns.
@@ -37858,6 +37874,7 @@ bool sampler_web_export_state(sampler_web_json_t& out)
 {
   JsonDocument doc(&sampler_json_allocator);
   doc["version"] = 1;
+  doc["midiFileSettings"] = true;
   doc["midiBeatMapping"] = true;
   doc["midiBeatPreview"] = true;
   doc["audioBeatPreview"] = true;
