@@ -44,9 +44,9 @@ void enqueueTick(uint8_t step_phase, uint16_t bpm_x10, uint8_t key_mood,
 
 void enqueueStop(uint8_t flags, uint8_t target_id = 0);
 
-// Phase 2 reserved enqueue hooks (FX: Scratch / Gater, Loop Section: S1-S4)
+// Phase 2 enqueue hooks (FX: Scratch / Gater, Loop Section: S1-S4)
 void enqueueFx(uint8_t fx_kind, bool active, uint8_t value,
-               uint16_t duration_ms, uint8_t flags, uint8_t target_id = 0);
+               uint16_t bpm_x10, uint8_t flags, uint8_t target_id = 0);
 
 void enqueueSection(uint8_t section_idx, bool pending, uint8_t key_mood,
                     uint16_t bpm_x10, uint8_t flags, uint8_t target_id = 0);

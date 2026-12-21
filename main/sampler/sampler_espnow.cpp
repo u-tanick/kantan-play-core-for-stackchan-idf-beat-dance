@@ -34,6 +34,11 @@ static uint16_t s_seq_num = 0;
 static uint32_t s_last_env_ms = 0;
 static uint32_t s_last_heartbeat_ms = 0;
 static uint32_t s_last_tx_log_ms = 0;
+static uint32_t s_last_scratch_tx_ms = 0;
+static bool s_last_scratch_active = false;
+static uint8_t s_last_scratch_val = 128;
+static uint32_t s_last_gater_param_tx_ms = 0;
+static bool s_last_gater_active = false;
 static uint32_t s_tx_ok_count = 0;
 static uint32_t s_tx_fail_count = 0;
 
@@ -406,16 +411,38 @@ void enqueueStop(uint8_t flags, uint8_t target_id)
 }
 
 void enqueueFx(uint8_t fx_kind, bool active, uint8_t value,
-               uint16_t duration_ms, uint8_t flags, uint8_t target_id)
+               uint16_t bpm_x10, uint8_t flags, uint8_t target_id)
 {
   if (!s_ready) return;
+#if !defined(M5UNIFIED_PC_BUILD)
+  const uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+  if (fx_kind == BEAT_FX_SCRATCH) {
+    const bool state_edge = (active != s_last_scratch_active);
+    const bool dir_flip = active && s_last_scratch_active &&
+                          ((value >= 128) != (s_last_scratch_val >= 128));
+    // Rate-limit continuous scratch motion to ~28 Hz (35ms), always passing state edges & flips
+    if (!state_edge && !dir_flip && (uint32_t)(now - s_last_scratch_tx_ms) < 35u) {
+      return;
+    }
+    s_last_scratch_tx_ms = now;
+    s_last_scratch_active = active;
+    s_last_scratch_val = value;
+  } else if (fx_kind == BEAT_FX_GATER) {
+    const bool state_edge = (active != s_last_gater_active);
+    if (!state_edge && (uint32_t)(now - s_last_gater_param_tx_ms) < 60u) {
+      return;
+    }
+    s_last_gater_param_tx_ms = now;
+    s_last_gater_active = active;
+  }
+#endif
   beat_dance_packet_t pkt = {};
   pkt.target_id = target_id;
   pkt.event_type = BEAT_EVENT_FX;
   pkt.part_id = fx_kind;
   pkt.note_number = active ? 1 : 0;
   pkt.velocity = value;
-  pkt.bpm_x10 = duration_ms;
+  pkt.bpm_x10 = bpm_x10;
   pkt.flags = flags;
   enqueue_raw(pkt);
 }

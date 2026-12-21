@@ -1819,6 +1819,7 @@ static constexpr uint32_t background_resync_tolerance_ms = 8;
 // Master Scratch reads a short dry final-mix history. Every transport and
 // voice keeps advancing underneath, so release can crossfade straight home.
 static volatile bool master_scratch_active = false;
+static bool espnow_gater_active = false;
 enum class master_scratch_phase_t : uint8_t { idle, outward, returning, neutral };
 static master_scratch_phase_t master_scratch_phase = master_scratch_phase_t::idle;
 static uint32_t master_scratch_neutral_until_msec = 0;
@@ -26168,14 +26169,18 @@ static void update_loop_layer_sequence(void)
 
 static void reset_loop_sections_to_one(void)
 {
-  loop_events_guard_t guard;
-  for (auto& section : loop_sections) { section = loop_section_data_t{}; }
-  current_loop_section = 0;
-  loop_section_count = 1;
-  pending_loop_section = -1;
-  pending_loop_section_delete = -1;
-  loop_section_delete_confirm = -1;
-  loop_section_delete_confirm_until_msec = 0;
+  {
+    loop_events_guard_t guard;
+    for (auto& section : loop_sections) { section = loop_section_data_t{}; }
+    current_loop_section = 0;
+    loop_section_count = 1;
+    pending_loop_section = -1;
+    pending_loop_section_delete = -1;
+    loop_section_delete_confirm = -1;
+    loop_section_delete_confirm_until_msec = 0;
+  }
+  espnow::enqueueSection(0u, false, beat_dance_key_mood(), beat_dance_bpm_x10(),
+                         beat_dance_flags(false));
 }
 
 static void start_pattern_tail(pattern_play_state_t& pattern, uint32_t now)
@@ -26331,6 +26336,8 @@ static void activate_loop_section(uint8_t target)
   request_header_draw();
   request_wave_draw();
   request_fn_draw(2);
+  espnow::enqueueSection(current_loop_section, false, beat_dance_key_mood(),
+                         beat_dance_bpm_x10(), beat_dance_flags(false));
 }
 
 static void request_loop_section(int direction)
@@ -26348,6 +26355,8 @@ static void request_loop_section(int direction)
     pending_loop_section = -1;
   } else if (loop_playing && loop_length_fixed) {
     pending_loop_section = (int8_t)target;
+    espnow::enqueueSection((uint8_t)target, true, beat_dance_key_mood(),
+                           beat_dance_bpm_x10(), beat_dance_flags(false));
   } else {
     activate_loop_section((uint8_t)target);
   }
@@ -26402,8 +26411,13 @@ static bool add_loop_section(loop_section_add_mode_t mode)
     ++loop_section_count;
   }
   for (auto& history : loop_undo_history) { history.clear(); }
-  if (loop_playing && loop_length_fixed) { pending_loop_section = (int8_t)insert; }
-  else { activate_loop_section(insert); }
+  if (loop_playing && loop_length_fixed) {
+    pending_loop_section = (int8_t)insert;
+    espnow::enqueueSection(insert, true, beat_dance_key_mood(),
+                           beat_dance_bpm_x10(), beat_dance_flags(false));
+  } else {
+    activate_loop_section(insert);
+  }
   request_header_draw();
   return true;
 }
@@ -26448,6 +26462,8 @@ static void delete_active_loop_section_now(void)
   request_header_draw();
   request_wave_draw();
   request_fn_draw(2);
+  espnow::enqueueSection(current_loop_section, false, beat_dance_key_mood(),
+                         beat_dance_bpm_x10(), beat_dance_flags(false));
 }
 
 static bool request_delete_loop_section(void)
@@ -29861,16 +29877,25 @@ static void begin_master_scratch_motion(int8_t direction,
   master_scratch_phase = phase;
   master_scratch_neutral_until_msec = 0;
   sampler_audio_t::setMasterScratchTargetDirection(direction);
+  const int intensity = (phase == master_scratch_phase_t::outward) ? 100 : 65;
+  const uint8_t enc = (uint8_t)(128 + (int)direction * intensity);
+  espnow::enqueueFx(BEAT_FX_SCRATCH, true, enc, beat_dance_bpm_x10(),
+                    beat_dance_flags(true));
 }
 
 static void reset_master_scratch_control(bool release_audio)
 {
+  const bool was_active = master_scratch_active;
   if (release_audio) { sampler_audio_t::setMasterScratch(false); }
   sampler_audio_t::setMasterScratchTargetDirection(0);
   master_scratch_active = false;
   master_scratch_phase = master_scratch_phase_t::idle;
   master_scratch_neutral_until_msec = 0;
   master_scratch_outward_direction = 0;
+  if (was_active) {
+    espnow::enqueueFx(BEAT_FX_SCRATCH, false, 128u, beat_dance_bpm_x10(),
+                      beat_dance_flags(false));
+  }
 }
 
 static void begin_master_scratch_outward(int8_t direction)
@@ -29974,6 +29999,11 @@ static void set_mode(sampler_mode_t mode) {
     for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
       sampler_audio_t::setFxActive(i, false);
     }
+    if (espnow_gater_active) {
+      espnow_gater_active = false;
+      espnow::enqueueFx(BEAT_FX_GATER, false, 0u, beat_dance_bpm_x10(),
+                        beat_dance_flags(false));
+    }
     loop_repeat_set_active(false);
     sampler_audio_t::setMasterDelay(false);
     reset_master_scratch_control(true);
@@ -30067,13 +30097,21 @@ static void fx_set_active(uint8_t index, bool active)
     loop_repeat_set_active(active);
   } else {
     sampler_audio_t::setFx(index, active, fx_param[index]);
-    if (index == fx_gater_index && active) {
-      // Period alone is not enough for a musical gate: anchor its phase to
-      // the current Beat/Rec Loop position instead of the pad press time.
-      const uint32_t phase_ms = loop_playing && loop_length_fixed
-                             && loop_length_msec != 0
-        ? loop_pos_ms(M5.millis()) : 0;
-      sampler_audio_t::setFxGaterTransportPhaseMs(phase_ms);
+    if (index == fx_gater_index) {
+      if (active) {
+        // Period alone is not enough for a musical gate: anchor its phase to
+        // the current Beat/Rec Loop position instead of the pad press time.
+        const uint32_t phase_ms = loop_playing && loop_length_fixed
+                               && loop_length_msec != 0
+          ? loop_pos_ms(M5.millis()) : 0;
+        sampler_audio_t::setFxGaterTransportPhaseMs(phase_ms);
+      }
+      if (active != espnow_gater_active) {
+        espnow_gater_active = active;
+        const uint8_t val = (uint8_t)std::clamp<int>(fx_param[fx_gater_index], 0, 100);
+        espnow::enqueueFx(BEAT_FX_GATER, active, val, beat_dance_bpm_x10(),
+                          beat_dance_flags(active));
+      }
     }
   }
   // Fn labels do not depend on momentary FX state. Redrawing all three here
@@ -30296,6 +30334,11 @@ static void fx_param_add(int diff)
     sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
   } else {
     sampler_audio_t::setFxParam((uint8_t)index, fx_param[index]);
+    if (index == fx_gater_index && espnow_gater_active) {
+      const uint8_t val = (uint8_t)std::clamp<int>(fx_param[fx_gater_index], 0, 100);
+      espnow::enqueueFx(BEAT_FX_GATER, true, val, beat_dance_bpm_x10(),
+                        beat_dance_flags(true));
+    }
   }
   request_wave_draw();
 }
