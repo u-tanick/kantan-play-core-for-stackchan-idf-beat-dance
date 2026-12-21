@@ -1,0 +1,9 @@
+.library-list article { padding:6px 0; border-top:1px solid var(--line); }
+.library-list .library-info { min-width:0; flex:1; overflow-wrap:anywhere; }
+.library-list small { display:block; color:var(--muted); }
+.library-list summary { cursor:pointer; color:var(--accent); width:fit-content; }
+.library-list details .row { justify-content:space-between; padding-left:12px; }
+.library-list button { flex:none; min-height:38px; }
+.library-notice:empty { display:none; }
+#library-view select { flex:0 0 auto; width:auto; }
+.kit-dialog progress { width:100%; accent-color:var(--accent); }

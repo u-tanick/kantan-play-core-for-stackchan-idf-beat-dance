@@ -3,6 +3,7 @@
 
 #if defined(KANPLAY_SAMPLER) && defined(ARDUINO)
 
+#include <ArduinoJson.h>
 #include <M5Unified.h>
 
 #include <esp_heap_caps.h>
@@ -16,6 +17,7 @@
 #include "../file_manage.hpp"
 #include "sampler_web.hpp"
 #include "sampler_web_api.hpp"
+#include "sampler_ktkit.hpp"
 #include "sampler_ktsynth.hpp"
 
 namespace sampler_ns {
@@ -36,6 +38,11 @@ static constexpr const web_dir_t web_dirs[] = {
   { "music",   "/sampler/music",   nullptr, 128 * 1024 * 1024, nullptr, true },
   { "kits",    "/sampler/kits",    nullptr, 7 * 1024 * 1024, "application/vnd.instachord.ktkit", false },
   { "projects", "/sampler/projects", ".json", 128 * 1024, "application/json", false },
+};
+
+// Only the Library importer can add missing audio to a Project bundle.
+static constexpr web_dir_t project_audio = {
+  "projects", "/sampler/projects", nullptr, 4 * 1024 * 1024, nullptr, true
 };
 
 static bool web_sd_mounted = false;
@@ -132,6 +139,16 @@ static const web_dir_t* parse_dir_and_name(httpd_req_t* req, std::string* name)
     }
     if (path[token_len] != '/') { continue; }
     std::string decoded = url_decode(path + token_len + 1, path_len - token_len - 1);
+    if (strcmp(dir.token, "projects") == 0 && valid_relative_path(decoded, nullptr)) {
+      const auto slash = decoded.find('/');
+      if (slash != std::string::npos && is_asset_directory(dir, decoded.substr(0, slash))
+       && decoded.find('/', slash + 1) == std::string::npos
+       && (has_suffix(decoded, ".wav") || is_ktsynth_name(decoded))
+       && (req->method == HTTP_GET || req->method == HTTP_PUT)) {
+        if (name) { *name = decoded; }
+        return &project_audio;
+      }
+    }
     if (!valid_web_file_name(dir, decoded)) { return nullptr; }
     if (name) { *name = decoded; }
     return &dir;
@@ -266,15 +283,32 @@ static esp_err_t list_files(httpd_req_t* req, const web_dir_t& dir)
   std::vector<kanplay_ns::file_info_string_t> files;
   kanplay_ns::storage_sd.getFileList(files, current.c_str(), "");
   httpd_resp_set_type(req, "application/json");
-  char header[180];
-  snprintf(header, sizeof(header), "{\"path\":\"%s\",\"files\":[", relative.c_str());
-  httpd_resp_sendstr_chunk(req, header);
+  JsonDocument path;
+  path.set(relative);
+  std::string header;
+  serializeJson(path, header);
+  header.insert(0, "{\"path\":");
+  if (query_is_one(req, "capacity")) {
+    header += ",\"freeBytes\":" + std::to_string(kanplay_ns::storage_sd.availableBytes());
+  }
+  header += ",\"files\":[";
+  httpd_resp_send_chunk(req, header.c_str(), header.size());
   bool first = true;
   for (const auto& file : files) {
     if (!valid_web_file_name(dir, file.filename)) { continue; }
-    char item[180];
-    snprintf(item, sizeof(item), "%s{\"name\":\"%s\",\"size\":%u}", first ? "" : ",", file.filename.c_str(), (unsigned)file.filesize);
-    httpd_resp_sendstr_chunk(req, item);
+    JsonDocument entry;
+    entry["name"] = file.filename;
+    entry["size"] = file.filesize;
+    if (strcmp(dir.token, "kits") == 0 && is_ktkit_name(file.filename)) {
+      ktkit_kind_t kind;
+      if (ktkit_read_kind((current + "/" + file.filename).c_str(), kind)) {
+        entry["kitType"] = kind == ktkit_kind_t::beat ? "beat" : "sample";
+      }
+    }
+    std::string item;
+    serializeJson(entry, item);
+    if (!first) { item.insert(item.begin(), ','); }
+    httpd_resp_send_chunk(req, item.c_str(), item.size());
     first = false;
   }
   httpd_resp_sendstr_chunk(req, "]}");
@@ -389,6 +423,10 @@ static esp_err_t put_file(httpd_req_t* req, const web_dir_t& dir, const std::str
   }
   if (req->content_len == 0 || (size_t)req->content_len > dir.max_bytes) { return send_error(req, "413 Payload Too Large", "file too large"); }
   std::string path = full_path(dir, name);
+  const bool create_only = &dir == &project_audio || query_is_one(req, "createOnly");
+  if (create_only && kanplay_ns::storage_sd.getFileSize(path.c_str()) >= 0) {
+    return send_error(req, "409 Conflict", "This filename already exists. Choose a new name.");
+  }
   if (is_ktsynth_name(name) && !query_is_one(req, "overwrite")
    && kanplay_ns::storage_sd.getFileSize(path.c_str()) >= 0) {
     return send_error(req, "409 Conflict", "a KANTAN Synth tone with the same name already exists");
@@ -494,6 +532,10 @@ static esp_err_t put_file(httpd_req_t* req, const web_dir_t& dir, const std::str
   }
 
   const bool replacing = kanplay_ns::storage_sd.getFileSize(path.c_str()) >= 0;
+  if (create_only && replacing) {
+    kanplay_ns::storage_sd.removeFile(temporary.c_str());
+    return send_error(req, "409 Conflict", "This filename already exists. Choose a new name.");
+  }
   if (replacing && !kanplay_ns::storage_sd.renameFile(path.c_str(), backup.c_str())) {
     kanplay_ns::storage_sd.removeFile(temporary.c_str());
     return send_error(req, "500 Internal Server Error", "replace failed");
@@ -588,10 +630,38 @@ static esp_err_t response_ktsynth_preview(httpd_req_t* req)
 static esp_err_t response_state(httpd_req_t* req)
 {
   sampler_web_note_client_access();
-  std::string json;
-  if (!sampler_web_export_state(json)) { return send_error(req, "500 Internal Server Error", "state unavailable"); }
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json.c_str(), json.size());
+  char query[64], token[12];
+  if (httpd_req_get_url_query_str(req,query,sizeof(query)) == ESP_OK
+   && httpd_query_key_value(query,"beatPreview",token,sizeof(token)) == ESP_OK) {
+    char json[112];
+    sampler_web_beat_status(strtoul(token,nullptr,10),json,sizeof(json));
+    return httpd_resp_sendstr(req,json);
+  }
+  if (query_is_one(req, "beatRequest")) {
+    char status[40];
+    snprintf(status,sizeof(status),"{\"id\":%u}",unsigned(sampler_web_beat_request()));
+    return httpd_resp_sendstr(req,status);
+  }
+  if (query_is_one(req, "kit")) {
+    char status[40];
+    snprintf(status, sizeof(status), "{\"revision\":%u}", unsigned(sampler_web_kit_status()));
+    return httpd_resp_sendstr(req, status);
+  }
+  if (query_is_one(req, "preview")) {
+    std::string json;
+    if (!sampler_web_export_preview_state(json)) {
+      return send_error(req, "500 Internal Server Error", "preview unavailable");
+    }
+    return httpd_resp_send(req, json.c_str(), json.size());
+  }
+  // Also protect older editors which poll the full state during Kit I/O.
+  for (int i = 0; i < 200 && sampler_web_kit_in_progress(); ++i) { M5.delay(20); }
+  if (sampler_web_kit_in_progress()) { return send_error(req, "503 Service Unavailable", "Kit busy"); }
+  sampler_web_json_t json(nullptr, &std::free);
+  if (!sampler_web_export_state(json)) { return send_error(req, "503 Service Unavailable", "state unavailable"); }
+  return httpd_resp_sendstr(req, json.get());
 }
 
 static esp_err_t response_audio(httpd_req_t* req)

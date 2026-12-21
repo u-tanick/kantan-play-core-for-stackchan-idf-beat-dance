@@ -468,6 +468,39 @@ public:
   }
 };
 
+struct menu_drawer_capture_t : public menu_drawer_t
+{
+  using menu_drawer_t::menu_drawer_t;
+  uint32_t _refresh_msec = 0;
+
+  void update(ui_base_t* ui, draw_param_t *param, int offset_x, int offset_y) override
+  {
+    if (uint32_t(M5.millis() - _refresh_msec) >= 100) {
+      _refresh_msec = M5.millis();
+      param->addInvalidatedRect({offset_x, offset_y, ui->getClientRect().w, ui->getClientRect().h});
+    }
+  }
+
+  void draw(ui_base_t* ui, draw_param_t *param, M5Canvas *canvas, int32_t offset_x,
+            int32_t offset_y, const rect_t *clip_rect) override
+  {
+    menu_drawer_t::draw(ui, param, canvas, offset_x, offset_y, clip_rect);
+    canvas->setTextSize(1, 1);
+    canvas->setTextDatum(m5gfx::textdatum_t::middle_center);
+    for (size_t i = 0; i < _menu_item->getSelectorCount(); ++i) {
+      canvas->setTextColor(i == 0 ? TFT_YELLOW : TFT_WHITE);
+      const char* text = _menu_item->getSelectorText(i);
+      canvas->setTextSize(1, 1);
+      const int width = canvas->textWidth(text);
+      const int available = ui->getClientRect().w - 12;
+      if (width > available) { canvas->setTextSize(float(available) / width); }
+      canvas->drawString(text,
+                         offset_x + ui->getClientRect().w / 2, offset_y + 24 + i * 30);
+    }
+    canvas->setTextSize(1, 1);
+  }
+};
+
 struct ui_menu_body_t : public ui_base_t
 {
   ui_menu_body_t(bool odd_even) : _odd_even { odd_even } {
@@ -532,6 +565,10 @@ protected:
 
         case menu_item_type_t::show_progress:
           _drawer.reset(new menu_drawer_progress_t(current_index, menu_item));
+          break;
+
+        case menu_item_type_t::capture_control:
+          _drawer.reset(new menu_drawer_capture_t(current_index, menu_item));
           break;
 
         // case menu_item_type_t::show_qrcode:

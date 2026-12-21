@@ -24,9 +24,14 @@ struct sample_asset_t {
   int16_t* pcm = nullptr;
   uint32_t frames = 0;
   uint16_t references = 0;
+  uint16_t chop_session_id = 0;
+  // Disposable playback data. File exports and editor coordinates use pcm.
+  int16_t* stretched = nullptr;
+  uint32_t stretched_frames = 0;
+  uint32_t stretch_position = 0;
 
   bool isValid(void) const { return pcm != nullptr && frames != 0; }
-  size_t bytes(void) const { return (size_t)frames * sizeof(int16_t); }
+  size_t bytes(void) const { return ((size_t)frames + stretched_frames) * sizeof(int16_t); }
 };
 
 // PSRAM上のサンプルプール管理
@@ -37,10 +42,28 @@ struct sample_asset_t {
 //     通常ピッチ時の再生補間を省略する。録音など他レートは元レートを維持する。
 //   - プール上限 5MB。Audio Beat・Wi-Fi/TLS・Webサーバー用にPSRAMの余白を残す
 
+// Choose the half/double-time interpretation closest to the original file.
+// Keep the fraction exact until frame counts or voice rates are rounded.
+struct sample_tempo_ratio_t {
+  uint32_t target;
+  uint32_t source;
+
+  static sample_tempo_ratio_t closest(uint32_t target, uint32_t source) {
+    if (!target || !source) { return {1, 1}; }
+    // BPM values are in hundredths. The boundary is sqrt(2) in either direction.
+    while ((uint64_t)target * target > 2ull * source * source) { source *= 2; }
+    while ((uint64_t)source * source > 2ull * target * target) { target *= 2; }
+    return {target, source};
+  }
+  uint16_t q8() const { return (uint16_t)((target * 256u + source / 2u) / source); }
+};
+
 struct sample_slot_t {
   static constexpr const uint8_t waveform_bins = 96;
-  char name[24] = { 0 };
-  char file_path[80] = { 0 };  // Kit保存用のSD上WAVパス。録音直後など未保存PCMは空。
+  char name[96] = { 0 };  // Preserve the source filename through Kit/Project saves.
+  char file_path[96] = { 0 };  // Kit保存用のSD上WAVパス。録音直後など未保存PCMは空。
+  bool builtin_beat_name = false;  // A Project can bundle a WAV from a built-in sound.
+  bool beat_library_sample = false;  // Explicit assignment bypasses legacy Kit remapping.
   int16_t* pcm = nullptr;   // PSRAM上のモノラルPCM (未使用時 nullptr)
   sample_asset_t* asset = nullptr;  // pcmの所有者。Chop Sliceでは複数Padで共有する。
   uint32_t frames = 0;
@@ -49,6 +72,7 @@ struct sample_slot_t {
   uint32_t end_frame = 0;    // 0ならサンプル末尾
   uint16_t volume_q8 = 256;  // 256 = 100%
   uint16_t pitch_q8 = 256;   // 256 = 100%, 128 = 50%, 512 = 200%
+  uint8_t speed_percent = 100; // Time, applied after automatic half/double-time matching
   uint8_t base_note = 60;    // C4。外部MIDI Pad音源の基準ノート
   bool base_note_auto = true;
   bool synth_sustain_auto = false;
@@ -87,6 +111,23 @@ struct sample_slot_t {
   uint8_t chop_slice_count = 0;
   uint32_t chop_native_loop_msec = 0;
   uint16_t chop_tempo_q8 = 256;
+  // PCM duration / original duration. FIT may already have resampled the asset.
+  uint32_t chop_fit_q16 = 65536;
+  uint32_t chop_boundary_frame = UINT32_MAX; // Logical cut, relative to this Slot's PCM.
+  // Only the output is owned. pcm/frames identify a borrowed Slice range in
+  // the shared source; this cache moves with its Pad and is never serialized.
+  mutable sample_asset_t slice_render;
+  bool privateRender() const {
+    return isChopSlice() ? (pitch_q8 != 256 || speed_percent != 100)
+                         : (speed_percent != 100 && asset && asset->references > 1);
+  }
+  sample_asset_t* renderAsset() const { return privateRender() ? &slice_render : asset; }
+  uint32_t renderSourceFrames() const { return privateRender() ? frames : asset->frames; }
+  bool renderRangeMatches() const {
+    return !privateRender() || (slice_render.pcm == pcm && slice_render.frames == frames);
+  }
+  uint16_t source_bpm_x100 = 0;
+  bool beat_sync_enabled = false;
   // 登録時に作る縮小波形。Pad再描画時のPCM全走査を避ける。
   // PCMアドレスは削除後の読み込みで再利用されるため、描画キャッシュは
   // この世代番号で別の音声であることを判定する。保存データには含めない。
@@ -107,9 +148,34 @@ struct sample_slot_t {
   bool isChopSlice(void) const {
     return chop_group_id != 0 && chop_slice_count != 0 && chop_native_loop_msec != 0;
   }
-  uint16_t samplerPlaybackPitchQ8(void) const {
-    const uint32_t tempo = isChopSlice() ? chop_tempo_q8 : 256u;
-    const uint32_t combined = ((uint32_t)pitch_q8 * tempo + 128u) >> 8;
+  void setSourceTempo(uint16_t bpm) {
+    source_bpm_x100 = bpm;
+    beat_sync_enabled = bpm != 0;
+  }
+  bool awaitsSyncTempo() const {
+    return beat_sync_enabled && !source_bpm_x100 && !isChopSlice();
+  }
+  // Untagged PCM is at its original speed when Sync is first enabled.
+  // Retain that reference across OFF/ON, just as with a file tempo tag.
+  bool bindSyncTempo(uint32_t bpm) {
+    if (!awaitsSyncTempo() || !bpm) { return false; }
+    while (bpm < 2000) { bpm *= 2; }
+    while (bpm > 48000) { bpm = bpm / 2 + bpm % 2; }
+    source_bpm_x100 = (uint16_t)bpm;
+    return true;
+  }
+  bool beatSyncAvailable(void) const { return source_bpm_x100 != 0 && !isChopSlice(); }
+  sample_tempo_ratio_t playbackRatio(uint32_t bpm) const {
+    auto ratio = isChopSlice() ? sample_tempo_ratio_t{chop_tempo_q8, 256u}
+      : sample_tempo_ratio_t::closest(beat_sync_enabled ? bpm : 0, source_bpm_x100);
+    // Folding again after this step would undo the user's explicit choice.
+    if (speed_percent == 50) { ratio.source *= 2; }
+    if (speed_percent == 200) { ratio.target *= 2; }
+    return ratio;
+  }
+  uint16_t playbackTempoQ8(uint32_t bpm) const { return playbackRatio(bpm).q8(); }
+  uint16_t samplerPlaybackPitchQ8(uint32_t transport_bpm_x100 = 0) const {
+    const uint32_t combined = ((uint32_t)pitch_q8 * playbackTempoQ8(transport_bpm_x100) + 128u) >> 8;
     return (uint16_t)(combined < 32u ? 32u : combined > 2048u ? 2048u : combined);
   }
 };
@@ -163,6 +229,8 @@ public:
 
   static size_t usedBytes(void);
   static size_t freeBytes(void);
+  // Audio Beat and Sampler assets share the 5 MiB resident PCM budget.
+  static void setAudioBeatBytes(size_t bytes);
 
   // Shared Chop Assets can become sparse after their source Pad or some
   // slices are deleted. Compact the remaining Pad ranges into one smaller
@@ -211,16 +279,21 @@ public:
   // PSRAM上に確保済みのPCM16 monoをスロットへ登録し、所有権を引き取る。
   // 成功時のみ pcm_data をプールが解放する。失敗時は呼び出し元が解放すること。
   static bool loadPcmOwned(uint8_t index, const char* display_name, int16_t* pcm_data, uint32_t frames, uint32_t sample_rate);
+  // Reserve the replacement before releasing either input.
+  static bool loadMixedPcm(uint8_t from, uint8_t to, int16_t* pcm, uint32_t frames, uint32_t rate);
   static bool loadPcmOwnedPreserved(uint8_t index, const char* display_name,
                                     int16_t* pcm_data, uint32_t frames, uint32_t sample_rate);
   static bool loadRecordedPcmOwned(uint8_t index, const char* display_name,
                                    int16_t* pcm_data, uint32_t frames, uint32_t sample_rate);
 
+  // Reserve a prepared phrase immediately before assigning the first shared slice.
+  static sample_asset_t* adoptChopPcm(int16_t* pcm, uint32_t frames, const bool* targets);
   // Chop確定用。既存Assetの一部分を新しいPadへ割り当てる。PCMはコピーせず、
   // Assetの参照数で寿命を管理するため、複数のLong素材を安全に共存できる。
   static bool loadSharedSlice(uint8_t index, const char* display_name,
                               sample_asset_t* asset, uint32_t asset_offset,
                               uint32_t frames, uint32_t sample_rate);
+  static void refreshWaveform(uint8_t index);
 
   // PCMとPad設定をそのまま複製する。移動後の「もう一度タップして複写」に使う。
   // シーケンスイベントは呼び出し側で扱うため、ここでは複製しない。

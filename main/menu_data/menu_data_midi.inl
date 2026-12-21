@@ -135,34 +135,6 @@ protected:
   }
 };
 
-struct mi_ctrl_assign_t : public mi_normal_t {
-  constexpr mi_ctrl_assign_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, const def::ctrl_assign::control_assignment_t table[], uint16_t size, def::mapping::target_t map_target)
-  : mi_normal_t { cate, menu_id, level, title }
-  , _table { table }
-  , _size { size }
-  , _map_target { map_target }
-  {}
-
-  const char* getSelectorText(size_t index) const override { return _table[index].text.get(); }
-  size_t getSelectorCount(void) const override { return _size; }
-
-  const char* getValueText(void) const override
-  {
-    return _table[getValue() - getMinValue()].text.get();
-  }
-
-  bool exit(void) const override
-  {
-    system_registry->updateControlMapping();
-    return mi_normal_t::exit();
-  }
-
-protected:
-  const def::ctrl_assign::control_assignment_t* _table;
-  const uint16_t _size;
-  const def::mapping::target_t _map_target;
-};
-
 struct mi_cmap_copy_t : public mi_cancel_exec_t {
 protected:
   static constexpr const localize_text_array_t name_array = { 2, (const localize_text_t[]){
@@ -263,126 +235,346 @@ protected:
   const def::mapping::target_t _map_target;
 };
 
-// control assignment for internal
-struct mi_ca_internal_t : public mi_ctrl_assign_t {
-public:
-  constexpr mi_ca_internal_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, uint8_t button_index, def::mapping::target_t map_target)
-  : mi_ctrl_assign_t { cate, menu_id, level, title, def::ctrl_assign::playbutton_table, def::ctrl_assign::playbutton_play_size, map_target }
-  , _button_index { button_index } {}
+// Keep legacy names in the storage catalog. The menu uses only elementary
+// actions, first musical functions, then individual hardware controls.
+struct mapping_choice_list_t {
+  uint16_t indices[sizeof(def::ctrl_assign::external_table) / sizeof(def::ctrl_assign::external_table[0])]{};
+  int direct_count = 0;
+  int count = 0;
 
-  virtual system_registry_t::reg_command_mapping_t* target(void) const { return &system_registry->control_mapping[(int)_map_target].internal; }
-
-  int getValue(void) const override
-  {
-    auto cmd = target()->getCommandParamArray(_button_index);
-    int index = def::ctrl_assign::get_index_from_command(_table, cmd);
-    if (index < 0) {
-      index = 0;
+  constexpr mapping_choice_list_t() {
+    using namespace def::ctrl_assign;
+    const auto* direct = directFunctionTable();
+    for (auto p = direct; p->jsonname != nullptr; ++p) { append(*p); }
+    direct_count = count;
+    for (auto p = external_table; p != direct; ++p) { append(*p); }
+  }
+private:
+  constexpr void append(const def::ctrl_assign::control_assignment_t& entry) {
+    const auto& actions = entry.command.array;
+    for (size_t i = 1; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+      if (actions[i].command != def::command::none) { return; }
     }
-    return getMinValue() + index;
-  }
-  bool setValue(int value) const override
-  {
-    if (mi_ctrl_assign_t::setValue(value) == false) { return false; }
-    value -= getMinValue();
-    target()->setCommandParamArray(_button_index, _table[value].command);
-    return true;
-  }
-
-protected:
-  const uint8_t _button_index;
-};
-
-struct mi_ca_slotbutton_t : public mi_ca_internal_t {
-public:
-  constexpr mi_ca_slotbutton_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, uint8_t button_index, def::mapping::target_t map_target)
-  : mi_ca_internal_t { cate, menu_id, level, title, button_index, map_target } {}
-
-  // スロットボタン専用レジスタを参照
-  system_registry_t::reg_command_mapping_t* target(void) const override {
-    return &system_registry->control_mapping[(int)_map_target].slot;
-  }
-
-  // コード系 + Slot±1/--- + Jump Slot 1〜numSlot の全エントリを表示
-  size_t getSelectorCount(void) const override {
-    return (size_t)def::ctrl_assign::playbutton_slot_start_index + 3
-         + system_registry->song_data.song_info.getNumSlot();
-  }
-  int getMinValue(void) const override { return 0; }
-  int getMaxValue(void) const override { return (int)getSelectorCount() - 1; }
-
-  const char* getSelectorText(size_t index) const override { return _table[index].text.get(); }
-  const char* getValueText(void) const override { return _table[getValue()].text.get(); }
-
-  // getValue/setValue はテーブルの絶対インデックスで動作する
-  int getValue(void) const override {
-    auto cmd = target()->getCommandParamArray(_button_index);
-    int index = def::ctrl_assign::get_index_from_command(_table, cmd);
-    if (index < 0) { index = (int)def::ctrl_assign::playbutton_slot_ud_index; }  // デフォルト: Slot -1
-    return index;
-  }
-  bool setValue(int value) const override {
-    target()->setCommandParamArray(_button_index, _table[value].command);
-    return mi_normal_t::setValue(value);
+    // A degree can encode Swap and/or an accidental in a single command.
+    if (actions[0].command == def::command::chord_degree && actions[0].getParam() > 7) { return; }
+    indices[count++] = &entry - def::ctrl_assign::external_table;
   }
 };
+static constexpr mapping_choice_list_t mapping_choices{};
 
-struct mi_ca_external_t : public mi_ctrl_assign_t {
-public:
-  constexpr mi_ca_external_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, uint8_t button_index, def::mapping::target_t map_target)
-  : mi_ctrl_assign_t { cate, menu_id, level, title, def::ctrl_assign::external_table, sizeof(def::ctrl_assign::external_table) / sizeof(def::ctrl_assign::external_table[0])-1, map_target }
-  , _button_index { button_index } {}
+struct mi_input_learn_t : public menu_item_t {
+  using source_t = input_learn_source_t;
+  using command_t = def::command::command_param_array_t;
+  using entry_t = def::ctrl_assign::control_assignment_t;
+  using phase_t = input_learn_session_t::phase_t;
+  using chord_t = def::ctrl_assign::chord_assignment_t;
+  using edit_t = chord_t::edit_t;
+  enum class page_t : uint8_t { source, options, physical, functions, compose, reset, done };
 
-  system_registry_t::reg_command_mapping_t* target(void) const { return &system_registry->control_mapping[(int)_map_target].external; }
+  constexpr mi_input_learn_t(def::menu_category_t cate, uint16_t id, uint8_t level,
+                             const localize_text_t& title, source_t source, def::mapping::target_t layer)
+    : menu_item_t{cate, id, level, title}, _source(source), _layer(layer) {}
 
-  int getValue(void) const override
-  {
-    auto cmd = target()->getCommandParamArray(_button_index);
-    int index = def::ctrl_assign::get_index_from_command(_table, cmd);
-    if (index < 0) {
-      index = 0;
-    }
-    return getMinValue() + index;
-  }
-  bool setValue(int value) const override
-  {
-    if (mi_ctrl_assign_t::setValue(value) == false) { return false; }
-    value -= getMinValue();
-    target()->setCommandParamArray(_button_index, _table[value].command);
+  menu_item_type_t getType() const override { return menu_item_type_t::capture_control; }
+  bool isDynamic() const override { return true; }
+  const char* getValueText() const override { return localize_text_t{"Learn", "操作して割り当て"}.get(); }
+
+  bool enter() const override {
+    menu_item_t::enter();
+    _index = 0;
+    _page = page_t::source;
+    _session.begin(phase_t::waiting_external, M5.millis());
+    _notice_until = 0;
+    _control_capture_item = this;
+    _mapping_editor_open = true;
+    _control_capture_active = true;
     return true;
   }
-
-protected:
-  const uint8_t _button_index;
-};
-
-struct mi_ca_midinote_t : public mi_ctrl_assign_t {
-public:
-  constexpr mi_ca_midinote_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, uint8_t button_index, def::mapping::target_t map_target)
-  : mi_ctrl_assign_t { cate, menu_id, level, title, def::ctrl_assign::external_table, sizeof(def::ctrl_assign::external_table) / sizeof(def::ctrl_assign::external_table[0])-1, map_target }
-  , _button_index { button_index } {}
-
-  system_registry_t::reg_command_mapping_t* target(void) const { return &system_registry->control_mapping[(int)_map_target].midinote; }
-
-  int getValue(void) const override
-  {
-    auto cmd = target()->getCommandParamArray(_button_index);
-    int index = def::ctrl_assign::get_index_from_command(_table, cmd);
-    if (index < 0) {
-      index = 0;
+  bool exit() const override {
+    if (_page == page_t::compose) {
+      _cursor = _function_index.load();
+      _input_number_result = 0;
+      _page = page_t::functions;
+      return true;
     }
-    return getMinValue() + index;
+    if (_page == page_t::functions || _page == page_t::reset || _page == page_t::physical) {
+      options();
+      return true;
+    }
+    _control_capture_active = false;
+    _mapping_editor_open = false;
+    _control_capture_item = nullptr;
+    _session.cancel();
+    return menu_item_t::exit();
   }
-  bool setValue(int value) const override
-  {
-    if (mi_ctrl_assign_t::setValue(value) == false) { return false; }
-    value -= getMinValue();
-    target()->setCommandParamArray(_button_index, _table[value].command);
+  bool inputUpDown(int delta) const override {
+    const int count = choiceCount();
+    if (!count) { return false; }
+    _input_number_result = 0;
+    _cursor = std::max(0, std::min(count - 1, int(_cursor) + delta));
     return true;
   }
+  bool inputNumber(uint8_t number) const override {
+    const int count = choiceCount();
+    if (!count) { return false; }
+    int next = _input_number_result * 10 + number;
+    if (next > count) { next = number; }
+    _input_number_result = next;
+    if (next < 1 || next > count) { return false; }
+    _cursor = next - 1;
+    return true;
+  }
+  bool execute() const override {
+    const int selected = _cursor;
+    _input_number_result = 0;
+    switch (_page.load()) {
+    case page_t::options:
+      if (selected == 0) {
+        _page = page_t::physical;
+        _session.begin(phase_t::waiting_target, M5.millis());
+        _control_capture_active = true;
+      } else if (selected == 1) {
+        const auto current = effective();
+        int pos = 0;
+        while (pos < functionCount() && !(function(pos).command == current)) { ++pos; }
+        _cursor = pos < functionCount() ? pos : 0;
+        _page = page_t::functions;
+      } else {
+        _cursor = 0; // Cancel is the first choice.
+        _page = page_t::reset;
+      }
+      return true;
+    case page_t::functions: {
+      if (selected >= functionCount()) { return false; }
+      const auto choice = function(selected).command;
+      chord_t chord;
+      if (chord.combine(effective(), choice) == edit_t::replace) { save(choice); }
+      else {
+        _function_index = selected;
+        _cursor = 0;
+        _page = page_t::compose;
+      }
+      return true;
+    }
+    case page_t::compose: {
+      const auto choice = function(_function_index).command;
+      chord_t chord;
+      const auto edit = chord.combine(effective(), choice);
+      if (selected) { save(choice); }
+      else if (edit == edit_t::add || edit == edit_t::change) { save(chord.commands()); }
+      else { exit(); }
+      return true;
+    }
+    case page_t::reset:
+      if (selected) { save(isSong() ? command_t{} : factory()); }
+      else { options(); }
+      return true;
+    default: return false;
+    }
+  }
+  void captureInput(source_t source, uint8_t index) const override {
+    if (_page != page_t::source || source != _source || index >= mapping(layer()).getButtonCount()
+        || !_session.selectSource(M5.millis())) { return; }
+    _index = index;
+    options();
+  }
+  bool captureInternalControl(uint8_t control) const override {
+    if (!control || control > def::hw::max_button_mask) { return false; }
+    const int button = control - 1;
+    if (_page == page_t::source) {
+      if (control == 20) { exit(); }
+      else if (button < def::hw::max_main_button) { captureInput(source_t::play_button, button); }
+      else if (button < def::hw::max_main_button + def::hw::max_slot_button) {
+        captureInput(source_t::section_button, button - def::hw::max_main_button);
+      }
+      return true;
+    }
+    if (_page != page_t::physical || _session.expire(M5.millis()) || _session.phase() != phase_t::waiting_target) { return false; }
+    if (!local()) { save({def::command::internal_button, control}); }
+    else if (button < def::hw::max_main_button) {
+      save(system_registry->command_mapping_internal.getCommandParamArray(button));
+    } else if (button < def::hw::max_main_button + def::hw::max_slot_button) {
+      save(system_registry->command_mapping_slot.getCommandParamArray(button - def::hw::max_main_button));
+    } else { return false; }
+    return true;
+  }
+  void serviceControlCapture() const override {
+    const uint32_t now = M5.millis();
+    _session.expire(now);
+    if (_page != page_t::done && _session.phase() != phase_t::timed_out) { return; }
+    if (!_notice_until) { _notice_until = now + 700; }
+    if (int32_t(now - _notice_until) >= 0 && !system_registry->internal_input.getButtonBitmask()) {
+      exit();
+    }
+  }
+  size_t getSelectorCount() const override { return 4; }
+  const char* getSelectorText(size_t row) const override {
+    const auto page = _page.load();
+    if (_session.phase() == phase_t::timed_out) { return row == 0 ? "TIME OUT" : ""; }
+    if (page == page_t::source) {
+      if (row == 1) { return localize_text_t{"Waiting for input","入力待ち"}.get(); }
+      if (row == 2) { return localize_text_t{"Side L: Cancel","左サイドでキャンセル"}.get(); }
+      if (row == 3) { return localize_text_t{"5 sec timeout","5秒でキャンセル"}.get(); }
+      return sourcePrompt();
+    }
+    if (page == page_t::done || page == page_t::physical) {
+      if (!row) { return page == page_t::done ? localize_text_t{"Assigned","設定しました"}.get()
+                                              : localize_text_t{"Operate the unit","本体を操作してください"}.get(); }
+      if (row == 1) { return sourceName(); }
+      if (row == 2) {
+        if (page == page_t::done) { return effectiveName(); }
+        return local() ? localize_text_t{"Play / Section button","プレイ／セクションボタン"}.get()
+                       : localize_text_t{"Button / Lever / Dial","ボタン・レバー・ダイヤル"}.get();
+      }
+      return page == page_t::done ? localize_text_t{"Release to return","手を離すと戻ります"}.get()
+                                  : localize_text_t{"5 sec to go back","5秒で戻ります"}.get();
+    }
+    if (page == page_t::compose) { return composeRow(row); }
+    if (!row) {
+      if (page == page_t::reset) { return resetLabel(); }
+      snprintf(_line, sizeof(_line), "%s  %s%s", sourceName(),
+               isSong() && mapping(layer()).getCommandParamArray(_index).empty()
+                 ? localize_text_t{"Device: ","本体: "}.get() : "", effectiveName());
+      return _line;
+    }
+    const int cursor = _cursor;
+    const int item = cursor / 3 * 3 + int(row) - 1;
+    if (item >= countFor(page)) { return ""; }
+    const char* label;
+    if (page == page_t::functions) { label = function(item).text.get(); }
+    else if (page == page_t::reset) {
+      label = item ? resetLabel() : localize_text_t{"Cancel","キャンセル"}.get();
+    } else {
+      static constexpr localize_text_t labels[] = {{"Use a control","本体操作から選ぶ"},
+                                                   {"Choose a function","機能一覧から選ぶ"}};
+      label = item == 2 ? resetLabel() : labels[item].get();
+    }
+    snprintf(_line, sizeof(_line), "%s%d  %s", item == cursor ? "> " : "  ", item + 1, label);
+    return _line;
+  }
 
-protected:
-  const uint8_t _button_index;
+private:
+  const source_t _source;
+  const def::mapping::target_t _layer;
+  mutable input_learn_session_t _session;
+  mutable std::atomic<page_t> _page{page_t::source};
+  mutable std::atomic<int> _cursor{0}, _function_index{0};
+  mutable std::atomic<uint8_t> _index{0};
+  mutable uint32_t _notice_until = 0;
+  mutable char _line[128]{}, _source_name[32]{};
+
+  bool local() const { return _source == source_t::play_button || _source == source_t::section_button; }
+  bool isSong() const { return _layer == def::mapping::target_t::song; }
+  int layer() const { return static_cast<int>(_layer); }
+  system_registry_t::reg_command_mapping_t& mapping(int n) const {
+    auto& maps = system_registry->control_mapping[n];
+    switch (_source) {
+    case source_t::play_button: return maps.internal;
+    case source_t::section_button: return maps.slot;
+    case source_t::external: return maps.external;
+    default: return maps.midinote;
+    }
+  }
+  command_t effective() const {
+    auto cmd = mapping(layer()).getCommandParamArray(_index);
+    if (isSong() && cmd.empty()) { return mapping(0).getCommandParamArray(_index); }
+    return cmd;
+  }
+  command_t factory() const {
+    switch (_source) {
+    case source_t::play_button: return def::command::command_mapping_chord_play_table[_index];
+    case source_t::section_button: return {def::command::slot_select, int(_index) + 1};
+    case source_t::external: return def::command::command_mapping_external_table[_index];
+    default: return system_registry_t::defaultMidiMapping(_index);
+    }
+  }
+  const char* resetLabel() const {
+    return isSong() ? localize_text_t{"Use device setting","本体設定に戻す"}.get()
+                    : localize_text_t{"Restore default","初期値に戻す"}.get();
+  }
+  const char* effectiveName() const {
+    const auto cmd = effective();
+    if (cmd.empty()) { return localize_text_t{"Unassigned","未割り当て"}.get(); }
+    for (auto catalog : {+def::ctrl_assign::external_table, +def::ctrl_assign::playbutton_table}) {
+      const int pos = def::ctrl_assign::get_index_from_command(catalog, cmd);
+      if (pos >= 0) { return catalog[pos].text.get(); }
+    }
+    chord_t chord;
+    if (chord.decode(cmd)) {
+      snprintf(_chord_name, sizeof(_chord_name), "%s", chord.label().c_str());
+      return _chord_name;
+    }
+    return localize_text_t{"Custom","カスタム"}.get();
+  }
+  mutable char _chord_name[48]{};
+  const char* composeRow(size_t row) const {
+    const auto choice = function(_function_index).command;
+    chord_t merged, incoming;
+    const auto edit = merged.combine(effective(), choice);
+    incoming.decode(choice);
+    if (row == 0) {
+      snprintf(_line, sizeof(_line), "%s  %s", sourceName(), effectiveName());
+      return _line;
+    }
+    if (row == 3) { return localize_text_t{"Back: function list", "戻る：機能一覧"}.get(); }
+    std::string label;
+    if (row == 2) { label = localize_text_t{"Replace", "全体を置き換える"}.get(); label += "  " + incoming.label(); }
+    else if (edit == edit_t::duplicate) { label = localize_text_t{"Already included (back)", "追加済み（戻る）"}.get(); }
+    else if (edit == edit_t::full) { label = localize_text_t{"3 elements max (back)", "3要素まで（戻る）"}.get(); }
+    else {
+      label = edit == edit_t::change ? localize_text_t{"Change element", "要素を変更"}.get()
+                                     : localize_text_t{"Combine", "重ねる"}.get();
+      label += "  " + merged.label();
+    }
+    snprintf(_line, sizeof(_line), "%s%u  %s", int(row) == _cursor + 1 ? "> " : "  ", unsigned(row), label.c_str());
+    return _line;
+  }
+  const char* sourceName() const {
+    snprintf(_source_name, sizeof(_source_name), "%s %d", getTitleText(), int(_index) + (_source != source_t::midi_note));
+    return _source_name;
+  }
+  const char* sourcePrompt() const {
+    switch (_source) {
+    case source_t::play_button: return localize_text_t{"Press a play button","プレイボタンを押してください"}.get();
+    case source_t::section_button: return localize_text_t{"Press a section button","セクションボタンを押してください"}.get();
+    case source_t::external: return localize_text_t{"Press external button","外部ボタンを押してください"}.get();
+    default: return localize_text_t{"Play a MIDI note","MIDIノートを入力してください"}.get();
+    }
+  }
+  int functionCount() const {
+    return local() ? mapping_choices.direct_count + system_registry->song_data.song_info.getNumSlot()
+                   : mapping_choices.count;
+  }
+  const entry_t& function(int n) const {
+    if (local() && n >= mapping_choices.direct_count) {
+      return def::ctrl_assign::playbutton_table[def::ctrl_assign::playbutton_slot_start_index + n - mapping_choices.direct_count];
+    }
+    return def::ctrl_assign::external_table[mapping_choices.indices[n]];
+  }
+  int countFor(page_t page) const {
+    if (page == page_t::functions) { return functionCount(); }
+    if (page == page_t::options) { return 3; }
+    return page == page_t::reset || page == page_t::compose ? 2 : 0;
+  }
+  int choiceCount() const { return countFor(_page.load()); }
+  void options() const {
+    _session.cancel();
+    _notice_until = 0;
+    _control_capture_active = false;
+    _cursor = 0;
+    _input_number_result = 0;
+    _page = page_t::options;
+  }
+  void save(command_t cmd) const {
+    mapping(layer()).setCommandParamArray(_index, cmd);
+    system_registry->updateControlMapping();
+    system_registry->checkSongModified();
+    _session.cancel();
+    _page = page_t::done;
+    _notice_until = M5.millis() + 700;
+    _control_capture_active = true;
+    queueExecuteSound(54);
+  }
 };
 
 struct mi_midi_selector_t : public mi_selector_t {
@@ -404,90 +596,57 @@ public:
 // Device or BLE while another role still owns controller resources.
 struct mi_external_input_source_t : public mi_selector_t {
 protected:
-  static constexpr const localize_text_array_t name_array = { 4, (const localize_text_t[]){
+  static constexpr const localize_text_array_t name_array = { 5, (const localize_text_t[]){
     { "Off",                 "オフ" },
-    { "USB MIDI Controller", "USB MIDIコントローラー" },
-    { "USB MIDI Computer",   "USB MIDIコンピューター" },
+    { "USB MIDI Device", "USB MIDI機器" },
+    { "USB MIDI PC",     "USB MIDI PC" },
     { "BLE MIDI",            nullptr },
+    { "UART MIDI (Port C)",  "UART MIDI (ポートC)" },
   }};
-  mutable restart_confirmation_state_t _confirmation;
-
-  const char* pendingText(void) const {
-    switch (static_cast<def::command::external_input_source_t>(_confirmation.pending)) {
-    case def::command::external_input_usb_midi_host: return localize_text_t{"USB MIDI Controller", "USB MIDIコントローラー"}.get();
-    case def::command::external_input_usb_midi_device: return localize_text_t{"USB MIDI Computer", "USB MIDIコンピューター"}.get();
-    case def::command::external_input_ble_midi: return "BLE MIDI";
-    default: return localize_text_t{"Off", "オフ"}.get();
-    }
-  }
 
 public:
   constexpr mi_external_input_source_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title )
   : mi_selector_t { cate, menu_id, level, title, &name_array } {}
 
   int getValue(void) const override {
-    if (_confirmation.stage == restart_confirmation_state_t::stage_t::confirm) { return getMinValue() - 1; }
     return getMinValue() + system_registry->midi_port_setting.getExternalInputSource();
-  }
-  size_t getSelectorCount(void) const override {
-    return _confirmation.stage == restart_confirmation_state_t::stage_t::confirm ? 3 : name_array.size();
-  }
-  const char* getTitleText(void) const override {
-    return _confirmation.stage == restart_confirmation_state_t::stage_t::confirm
-        ? localize_text_t{"Restart Required", "再起動が必要です"}.get()
-        : mi_selector_t::getTitleText();
   }
   bool isDynamic(void) const override { return true; }
   const char* getSelectorText(size_t index) const override {
-    if (_confirmation.stage == restart_confirmation_state_t::stage_t::confirm) {
-      if (index == 0) {
-        _title_text_buffer = std::string(localize_text_t{"Change to: ", "変更先: "}.get()) + pendingText();
-        return _title_text_buffer.c_str();
-      }
-      if (index == 1) { return localize_text_t{"Cancel", "キャンセル"}.get(); }
-      return localize_text_t{"Apply & Restart", "適用して再起動"}.get();
-    }
     if (_save_failed && index == size_t(_selecting_value - getMinValue())) {
       return localize_text_t{"Save failed / Retry", "保存失敗 / 再試行"}.get();
     }
     return mi_selector_t::getSelectorText(index);
   }
   bool enter(void) const override {
-    _confirmation.cancel();
     _save_failed = false;
     return mi_selector_t::enter();
   }
   mutable bool _save_failed = false;
 
   bool execute(void) const override {
-    if (_confirmation.stage == restart_confirmation_state_t::stage_t::source) {
-      const auto next = static_cast<def::command::external_input_source_t>(_selecting_value - getMinValue());
-      if (!_confirmation.request(
-            uint8_t(system_registry->midi_port_setting.getExternalInputSource()), uint8_t(next),
-            task_midi_t::isBLESuspendedForWiFi())) { return true; }
-      _selecting_value = getMinValue() + restart_confirmation_state_t::safe_default_row;
-      return false;
-    }
-    const int action = _selecting_value - getMinValue();
-    const auto decision = _confirmation.decide(action);
-    if (decision == restart_confirmation_state_t::decision_t::none) { return false; }
-    if (decision == restart_confirmation_state_t::decision_t::cancelled) {
-      _selecting_value = getMinValue() + system_registry->midi_port_setting.getExternalInputSource();
-      return false;
-    }
-    _save_failed = !sequencer_external::changeSource(
-        static_cast<def::command::external_input_source_t>(_confirmation.pending));
-    if (_save_failed) { _confirmation.cancel(); }
-    return false;
-  }
-  bool exit(void) const override {
-    if (_confirmation.stage == restart_confirmation_state_t::stage_t::confirm) {
-      _confirmation.cancel();
-      _selecting_value = getMinValue() + system_registry->midi_port_setting.getExternalInputSource();
+    const auto next = static_cast<def::command::external_input_source_t>(
+        _selecting_value - getMinValue());
+    if (next == system_registry->midi_port_setting.getExternalInputSource()
+     && !task_midi_t::isBLESuspendedForWiFi()) {
       return true;
     }
-    return mi_selector_t::exit();
+    // Sampler と同じく、選択の確定をそのまま適用操作とする。再起動中は
+    // 全画面の進行表示が入力を遮断し、安全な保存とUSBロール切替を案内する。
+    _save_failed = !sequencer_external::changeSource(next);
+    return false;
   }
+};
+
+struct mi_input_status_t : public mi_tree_t {
+  using mi_tree_t::mi_tree_t;
+  bool isDynamic(void) const override { return true; }
+  size_t getSelectorCount(void) const override { return 0; }
+  const char* getValueText(void) const override {
+    _title_text_buffer = sequencer_external::inputStatusText();
+    return _title_text_buffer.c_str();
+  }
+  bool enter(void) const override { return false; }
 };
 
 struct mi_ble_connection_t : public mi_tree_t {
@@ -582,18 +741,26 @@ struct mi_input_assign_link_t : public mi_normal_t {
   }
 };
 
-struct mi_portc_midi_t : public mi_midi_selector_t {
+struct mi_portc_midi_t : public mi_selector_t {
+protected:
+  static constexpr const localize_text_array_t name_array = { 2, (const localize_text_t[]){
+    { "Off", "オフ" }, { "On", "オン" },
+  }};
+public:
   constexpr mi_portc_midi_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title )
-  : mi_midi_selector_t { cate, menu_id, level, title } {}
+  : mi_selector_t { cate, menu_id, level, title, &name_array } {}
   int getValue(void) const override
   {
-    return getMinValue() + system_registry->midi_port_setting.getPortCMIDI();
+    return getMinValue() + bool(system_registry->midi_port_setting.getPortCMIDI() & def::command::midi_output);
   }
   bool setValue(int value) const override
   {
     if (mi_selector_t::setValue(value) == false) { return false; }
-    value -= getMinValue();
-    system_registry->midi_port_setting.setPortCMIDI( static_cast<def::command::ex_midi_mode_t>(value));
+    const bool output = value != getMinValue();
+    const bool input = system_registry->midi_port_setting.getExternalInputSource()
+                    == def::command::external_input_uart_midi;
+    system_registry->midi_port_setting.setPortCMIDI(static_cast<def::command::ex_midi_mode_t>(
+        (output ? def::command::midi_output : 0) | (input ? def::command::midi_input : 0)));
     return true;
   }
 };
@@ -704,7 +871,7 @@ public:
       return localize_text_t{"Restart to use BLE", "BLEを使うには再起動して下さい"}.get();
     }
     if (index == 2 && source != def::command::external_input_usb_midi_host) {
-      return localize_text_t{"Select USB MIDI Controller first", "入力ソースをUSBコントローラーにして下さい"}.get();
+      return localize_text_t{"Select USB MIDI Device first", "入力ソースをUSB MIDI機器にして下さい"}.get();
     }
     return mi_selector_t::getSelectorText(index);
   }

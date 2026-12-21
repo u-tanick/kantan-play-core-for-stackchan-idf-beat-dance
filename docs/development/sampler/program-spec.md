@@ -63,17 +63,19 @@
 - `Audio Beat`: WAV/MP3を専用PCMへ読み込み、その長さをLoop基準にする
 - `Pattern Beat`: 12個の短いBeat音源と、どのPadをいつ鳴らすかを示すBeat Patternを組み合わせる
 - Audio BeatとPattern Beatは排他的。新しいBeatを選ぶと、以前の形式の音源とBeatイベントを停止・解放する
-- 組み込みPatternは `DISCO / POP / ROCK / HOUSE / HIP HOP / BREAK / FUNK / REGGAE`。同じ内蔵Beatサンプルを共有し、イベントとLoop長だけを切り替える
+- 組み込みPatternは `FOUR ON FLOOR / DISCO / POP / ROCK / HOUSE / HIP HOP / BREAK / FUNK / REGGAE`。各プリセットに専用Bassパターンを収録。FOUR ON FLOORはキックのみの4つ打ち
 - Pattern Beatの `Select Kit` は `Acoustic` / `Dance` / `Chiptune` を選べる。Pattern、テンポ、Loop長は維持したままBeat専用の12 Pad音色だけを切り替える
 - Acoustic Kitは、Kick / Snare / Rim / Clap / Low-Mid-High Tom / Closed Hat / Shaker / Crash / Ride / Open Hatを用いる。Crash/Rideは内蔵用に短尺mono化し、Pattern Beatの2秒上限内で扱う
-- Dance Kitは同じ12 Pad配列の48kHz / 16bit / monoワンショットを用い、選択中のKitだけをBeat Poolへ展開する
+- Dance KitはKANTAN_01の12音を32 kHzの4ビットIMA ADPCMで内蔵し、読み込み時に16ビットmono PCMへ展開する。Pad 5はExplosion、Pad 9はParc_Electro01。SamplerのRep_HatとFX 4音も同方式で48 kHz・元BPM 120を保持する
 - 内蔵Audio Beatは持たず、WAV/MP3はFile EditorでSDへ保存し、本体のBeatメニューから読み込む。内蔵Flashは演奏できる短尺Kit音源を優先する
-- Resumeが存在しない初回起動と`Reset All`は、保存済み`Start_Project`を基準に、内蔵音源のSampler 10音、Dance Kit、DISCO Pattern、二周分のRec、C Major / Pentatonic、MelodyのSteel Guitar、BassのPick Bass、および指定のFX設定を持つ内蔵Project `DISCO Beat` を構成する。SD assetには依存しない。`Clear Project`は空Projectを作る
-- Projectメニューは `Load` / `Save` / `File Editor` / `Clear Project` の順とする。`Load`の先頭に内蔵Project `DISCO Beat` を常設し、SDがなくても呼び出せる。読込後は`NEW PROJECT`扱いとし、内蔵Projectを上書きしない
+- Resumeが存在しない初回起動と`Reset All`は、20261206_2155を基準に、Sampler 10音、Dance Kit 12音、120 BPMのKANTAN_01パターン、演奏記録、ChordのSaw Lead、および保存済みのMixer・Groove・FX設定を持つ内蔵Project `KANTAN_01` を構成する。SD assetには依存しない。`Clear Project`は空Projectを作る
+- Projectメニューは `Load` / `Save` / `File Editor` / `Clear Project` の順とする。`Load`の先頭に内蔵Project `KANTAN_01` を常設し、SDがなくても呼び出せる。読込後は`NEW PROJECT`扱いとし、内蔵Projectを上書きしない
 - 各Patternは64 tickで1小節。内部テンポは順に116 / 100 / 120 / 124 / 88 / 110 / 104 / 82 BPM相当で、通常演奏では固有Loop長として扱う
 - Pattern Beatの `Tempo`はTap Tempo専用画面で調整する。ユーザーがBPMを知りたい場合に限り、推定値を `~***.* BPM`で表示する
 - `New Pattern` は組み込みBeat音源だけを読み込み、最初の演奏からLoop長を決める
-- SDの `.mid/.midi` は軽量なStandard MIDI File読込でPatternへ変換する。CH10を優先し、CH10がなければ全チャンネルのNote OnをGM Drum配列へ割り当てる
+- SDの `.mid/.midi` は軽量なStandard MIDI File読込でPatternへ変換する。ドラムの自動選択ではCH10を優先し、CH10がなければ全チャンネルのNote OnをGM Drum配列へ割り当てる
+- ファイルエディタで保存するMIDI設定は先頭のMTrk冒頭にデルタ0のメタイベント `FF 7F 16 7D KTBT 01` を置く。続けて開始ノート（0はGM）、小節数、開始小節（16ビット）、Drum・Bass・Melody・Chordの順にトラック番号+1（16ビット）とチャンネル+2を記録する。番号は0起点、多バイト値はビッグエンディアン。再保存時は同イベントを置換する。
+- 設定済みMIDIは本体の試聴と選択時に保存値を適用し、選択時は新しいビートのテンポに合わせて録音を維持する。Webでの試聴とAssignは画面上の編集値を優先する。
 - Pattern BeatのNote OnはVelocity `1〜127`を保持し、Beat Pad音量、Beat音量、Mixer音量へ乗算する。値がない旧データと本体Pad入力は110を使用し、127をAccent用に残す
 - 内蔵Patternはキック・スネアの主拍を120〜127、ハット・シェイカーの表拍を84〜106、裏拍やゴーストを56〜80を目安に強弱を持たせる。終端Fillは後ろへ向かってVelocityを上げる
 - MIDI読込み、内蔵Pattern、Beat Patternイベント、Project保存・復元、Pattern Previewで同じVelocity値を使用する。同一Pad・同一時刻の重複Noteは最大Velocityの1イベントへ統合する
@@ -106,7 +108,7 @@ SOUNDモードはSamplerパートへの強制移動ではなく、現在のパ�
 
 ## サンプルプール
 
-- プール予算: 5MB（Beat Pool、WiFi/TLS、画面Cache用のPSRAM余白は別に確保）
+- プール予算: Audio BeatとSampler音源の常駐PCM合計で5MiB（Pattern Beat Pool、WiFi/TLS、画面Cache用のPSRAM余白は別に確保）
 - 内部形式: PCM16 mono
 - 最大サンプル長: 20秒。Long素材はChop用として扱い、通常の短いPad素材と同じ総量予算を共有する
 - PCM Asset: 通常Import/録音はPadごとの独立Asset、Chop後のSliceは1本のLong Assetの範囲参照として保持する。Sliceを追加してもPCMは複製しないため、複数のLong素材を予算内で安全に共存できる
@@ -261,7 +263,7 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
 - 12 Pad
 - 右列3 Fn
 - 上段4モードボタン
-- ENC1/ENC2
+- ENC1/ENC2/ENC3
 - タッチパネル
 
 主な操作:
@@ -272,7 +274,11 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
 - ENC2:
   - EDIT中: 現在パラメータ編集
   - FX中: Fnを押しながら選択中FXのパラメータ編集
+  - 通常演奏中: Performance Part（BEAT / SAMPLER / BASS / MELODY / CHORD）選択
   - エンコーダー回転は内部カウンタの差分をまとめて反映する。描画が追いつかない場合でも、読み取った差分ぶん値を進めて最終値を描画する
+- ENC3:
+  - 通常演奏中: Loop Section選択。EDIT、メニュー、FX/Mixer値操作中はENC2と同じ文脈値を編集する
+  - 物理方向がENC2と逆のため、入力差分を反転してユーザーから見た選択方向を揃える
 
 ## メニュー
 
@@ -303,10 +309,13 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
 
 構成:
 
-- Sample Kit: `Load Sample Kit` / `Save Sample Kit` / `Import Sample` / `New Kit` / `Reset Kit`
+- トップメニュー8番目の `WEB Manual` は `https://kantan-play.com/sampler/manual/` をQRコードで表示する。URLは可読性を保つためドメインとパスの2行に分け、本体のいずれかのボタンまたは画面タップでトップメニューへ戻る
+
+- Sample Kit: `Load Sample Kit` / `Save Sample Kit` / `Import Sample` / `Clear Kit` / `Reset Kit`
   - Sample Kitは12個のSampler Padの波形と編集設定だけを自己完結型`.ktkit`として `/sampler/kits/` に保存する。Beat、Recシーケンス、FX、各シンセパートの設定は変更しない。
   - Pattern Beatの`Select Kit`は内蔵Kitに加え、`Load Beat Kit` / `Save Beat Kit`で種類付き`.ktkit`を扱う。Sample Kitとの相互誤読込は拒否する。
   - `.ktkit`の詳細は[KTKIT file format](ktkit-format.md)を参照。旧JSON Kitは読込専用で維持し、次回保存時に`.ktkit`へ移行する。
+  - `Clear Kit`は12個のSampler Padを空にする。`Reset Kit`は内蔵Project `KANTAN_01`のSampler Kit（10音とPad編集設定）を読み込む。どちらもBeat、Rec、FX、各シンセパートの設定は変更しない。
   - Sample Kitを読み込むと、演奏途中のRecデータを残したまま音色セットだけを入れ替えられる。
 - Project: `Load` / `Save` / `File Editor` / `Clear Project`
   - トップメニューの現在パート直後に常時表示し、Recだけに属さない楽曲全体のファイル操作として扱う
@@ -321,25 +330,34 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
   - デコードタスクはCore 0で動かし、I2Sタスク側はロックなしでリングから1フレームを取得する
   - 再生開始前に約1/3秒を先読みする。WAVのシークはサンプル位置、MP3は推定ビットレートによる近似位置を使う
   - File Editor開始前はプレイヤーとSDストリームを終了し、ファイル管理と再生が同じハンドルを競合しないようにする
-- Rec: `Quantize` / `Note Grid` / `Swing` / `Save as Beat` / `Clear Rec`
+- ループ・伴奏パターンの消去、サンプルの重ね合わせ、テンポやピッチ変更に伴うSD保存の確認画面では、下ダイヤルの押し込みでもOKを選べる。Backと同時に押した場合はBackを優先する
+- Loop: `Quantize` / `Clear Rec` / `Clear Loop` / `Add Loop Section` / `Delete Loop Section` / `Save as Beat`
   - Note Off Gridは独立したUIを持たず、Note Gridの2倍の分割数へ自動追随する。内部値は16 / 32 / 64 / 128 / 256としてProject/Resumeへ保持する
-  - `Clear Rec` はユーザーが記録したSampler / Bass / Melody / Chord / Beatの演奏レイヤーだけを消去する。Audio Beat、Patternのプリセットレイヤー、Beat Kit、Tempo、Beat Repeatは維持する
+  - `Clear Rec` は現在のセクションで録音したSampler / Bass / Melody / Chordの演奏を消去する。Beatは手打ち・重ね録りを含めて全て残し、Audio Beat、登録済みシンセ伴奏パターン、音源も維持する。演奏記録も伴奏もなくなった場合はループ長を未確定に戻す
+  - `Clear Loop`（ループを空にする）は現在のセクションの演奏記録と伴奏パターンを消去する。セクション自体、各キット、シンセ音色、キー、スケールは残す。Audio Beatは単一セクションでは割り当てを解除し、複数セクションでは現在のセクションだけ再生を解除し、他のセクションの共有音源とループ長を維持する。解除状態は `loop.sections[].audioBeatRemoved` に保存し、Audio Beatを新しく読み込むと全セクションで有効になる。SDのファイルは削除しない
+  - `Clear Loop`と`Clear Patterns`は対象セクションと消去内容を確認し、OKで実行、Backで中止。確認中に対象や記録が変わった場合は実行しない
+  - `Add Loop Section`の下に`Duplicate Current Loop`と`Add Blank Loop`を置く。前者は現在Section全体、後者は現在のPattern Beatだけを引き継いだユーザー演奏なしのSectionを、どちらも現在位置の直後へ挿入する。最大4 Section
+  - 追加結果は`S1 DUPLICATED AS S2`、`S1 PATTERN > BLANK S2`などコピー元と追加先が分かるメッセージで通知する。`Delete Loop Section`は2回押しで確定し、最低1 Sectionを残す
   - Projectは `/sampler/projects/` に保存する完全な楽曲状態。Sampler波形、Beat、Recシーケンス、Key/Scale/Fine Tuning、各パート設定、FX、Mixer状態を1セットとして保存する。
   - `Performance`は最終ミックスをWAVとして保存する機能、`Sample`はマイクからPadへ録音する機能、`Rec`は演奏イベントをループへ記録する機能として用語を使い分ける。
   - SD上のWAVパスがあるサンプルを復元対象とする。録音直後の未保存PCMをWAVとして書き出す処理は未実装
   - `Import Sample`: `/sampler/samples/` のWAV/MP3をファイル名順に一覧表示する。試聴可能な行ではFn1をスピーカーアイコンへ切り替え、最大2秒のプレビューを再生／停止する。OKは試聴せず割り当て先Padの選択へ進む
   - 割り当て先Pad選択中は全Padボタンを演奏画面と同じ波形付きPad表示にし、Fn3位置をBackとして使う
-- Beat: `Select Beat` / `Select Kit` / `Tempo` / `Clear Pattern` / `Beat Volume` / `Beat Repeat` / `File Editor`
+- Beat Setting: `Select Beat` / `Select Kit` / `Pattern` / `Beat Volume` / `Beat Repeat` / `File Editor` / `Pad Label`
+  - `Pattern` → `Clear Patterns`（伴奏パターンを消去）は現在のセクションのBeat・Bass・Melody・Chordのパターンをまとめて消す。自分で演奏記録したドラムやシンセの操作は残す。記録が残る場合は長さとテンポを維持し、全体を1周としてRepeatを1にする。空のシンセパートはFREE ONになる
   - `Select Beat` は `Built-in`、`SD Card`、`Sampler Pad` の3経路に分ける。内蔵は組み込みPattern、SDは`/sampler/loops/` のWAV/MP3/MID/MIDIを表示する
   - Select BeatのPattern/MIDI行でFn1を押すと、候補を本来のTempoで1周だけ試聴する。MIDIにTempo情報がない場合は120 BPMとする。現在のTempo / Beat Repeatは適用しない
-  - Pattern試聴は現在のLoopと生演奏を停止し、最大8秒の32kHz / mono一時PCMへオフライン合成して専用Voiceで再生する。現在のBeat Pool、Kit、Recイベントは書き換えない
+  - Pattern試聴は現在のLoopと生演奏を停止し、最大20秒のモノラル一時PCM（8秒以下は32kHz、8秒超は16kHz）へオフライン合成して専用Voiceで再生する。現在のBeat Pool、Kit、Recイベントは書き換えない
   - 現在のPattern KitがRAMにある場合はそのPCMを読み取り専用で利用し、不足Padだけ内蔵WAVを直接参照する。試聴停止、カーソル移動、Back / Exit、自然終了で一時PCMを解放する
-  - Audio Beat（WAV/MP3）と`Sampler Pad`の選択行ではFn1で最大2秒を試聴／停止する。Pattern/MIDIは専用の一時PCMで試聴する。いずれもカーソル移動、Back、OKで必ず停止する
+  - SDのAudio Beat（WAV/MP3）はFn1で先頭から順次再生し、全体（最大20秒）をループする。Fn1の再押下、カーソル移動、Back、Exit、OKで停止する。`Sampler Pad`と通常のサンプル試聴は最大2秒のまま
+  - 本体のMP3試聴はファイルエディタと同じく再生前に長さを調べ、原則2秒分のPCMを先読みする。短い音源は全体の変換が終わり次第再生する。供給が途切れた場合は1秒分の補充または変換完了を待って再開する。メモリ不足時は循環バッファの容量に応じて先読み量を減らす
+  - Audio Beatの試聴中にOKで選択した場合、テンポ選択中もPCMを保持し、確定時は未変換の残りだけを処理する。全体を保持できる場合は試聴中に自動トリムを適用し、確定時に同じ範囲とPCMを引き継ぐ。メモリ不足時は64〜256 KiBの循環バッファでSDから元の範囲を繰り返し、確定時に通常の読み込みと自動トリムを行う
   - `Select Kit` はPattern Beat表示時だけ現れ、`Acoustic` / `Dance` / `Chiptune` のドラム音色セットを選ぶ。Audio Beatには適用しない
   - `Sampler Pad` はPadをプレビューしてから確認し、現在のStart/End/Reverseを反映した独立Audio Beatを作る。元Padは変更・削除しない。作成したBeatは`/sampler/session/beat_from_pad.wav`へ保存し、以後のPad編集や削除からも独立する
   - Beat選択中のプレビューはSamplerの記録済みシーケンスだけを一時Muteし、Beat単体を確認できるようにする。停止、タイムアウト、選択変更、メニュー離脱、再生失敗の全経路で一時Muteを解除し、ユーザーのMixer/Play Mute設定は変更しない
-  - SDのAudio BeatとSampler Pad由来のAudio Beatは、読込後に楽曲向けのキー推定を行う。十分な和声・低音の手がかりがある場合だけMelody/Bass/Chordの共通Keyを更新し、ドラムのみなど曖昧な素材は現在のKeyを維持する。組み込みBeatとPattern Beatは自動変更しない
+  - SDのAudio BeatとSampler Pad由来のAudio Beatは、読込後に楽曲向けのキー推定を行う。SDファイル名に独立した音名があればそのKeyを優先し、末尾の小文字`m`でマイナーが明示された場合は共通ScaleをMinorに、音名のみの場合はMajorにする。ファイル名からKeyを読めない場合は、十分な和声・低音の手がかりがあるときだけMelody/Bass/Chordの共通KeyとScaleを更新し、ドラムのみなど曖昧な素材は現在のKey/Scaleを維持する。組み込みBeatとPattern Beatは自動変更しない
 - Recデータがある状態でBeatを差し替えると、`Follow New Beat` / `Keep Current Tempo` / `Clear Rec` を選ぶ。`Follow New Beat` はSampler/Bass/Melody/Chordの記録位置を新しいLoop長へ比例配置し、Chopグループの再生倍率も新しいBeatへ合わせる。`Keep Current Tempo` はRec位置と現在のLoop長を保ち、読み込むAudio/Pattern Beat側を現在の速さへ合わせる。`Clear Rec` は記録を消して新しいBeatを基準にし、残っているChop素材は新しい速さへ追随する
+- Pattern Beatの読込み、Beat Repeat変更、通常のTempo変更は現在Sectionだけを更新し、他Sectionのイベント、Loop長、Beat Repeat、Tempo、Swingを変更しない。既存SectionでPatternを差し替える場合はそのSectionのBeat Repeatを維持し、空の新規Projectへ最初に読み込む場合だけRepeat 2を初期値にする
 - Beat読込み成功時の通知は、Audio/Pattern、テンポ追随方式、キー判定結果を区別せず `Beat Loaded` に統一する。内部形式を意識させず、失敗時だけ原因別メッセージを表示する
 - ChopグループのTempo FitはPCMを複製・再変換せず、Sampler再生専用の固定小数倍率で行う。`Follow New Beat`では新旧Loop長の比をそのまま再生倍率に反映し、Rec位置の縮小時に次のChokeがSliceを途中で切らないようにする。倍率による半音変化はBass/Melody/Chordの共通Keyにも追随させる。ユーザーのPitch値や各パートの音程計算とは独立させ、Project/KIT/Resumeへグループ情報と倍率を保存する。元のLong素材が削除・圧縮済みでも、現在のSlice PCMだけで追随できる
 - Chop SliceはChokeグループで直前のSliceを止めるため、テンポ追随時も不要な長尺ボイスが積み重ならない。Tempo Fit済みPCMを別途保存せず、共有PCMと再生倍率を使うことでPSRAM、SD書込み、変換待ちを抑える
@@ -352,18 +370,22 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
   - Tap TempoのFn1はスピーカーアイコンのプレビュー。押すたびにPatternを先頭から再生/停止し、再生開始時は4ドットも1番目から同期させる
   - TapまたはエンコーダーでTempoが変わった時点でプレビューを停止する。再生中のリアルタイム伸縮は行わない
   - 4回目のTapで直近3間隔、5回目以降は直近4間隔の移動平均を反映する。Enc2/Enc3は1カウント=0.5 BPMで微調整し、入力差分を1回で反映する
-  - Tempoは読み込み時のPattern基準に対し50〜200%へ制限する。Backは画面進入時の値へ戻し、OKはKit/再開データに保存する
-  - Tempo変更ではRecイベントを新しいLoop長へ比例変換する。Note Gridと各イベントのグリッド位置は変えない
-  - 新しいLoop長が確定した時は、1 Gridが約125msになるよう `8 / 16 / 32 / 64 / 128` からNote Gridを自動選択する。Note Offは常にその半分の間隔（分割数は2倍）とし、Note Grid 128の場合は内部で256分割を使う
+  - Tempoは読み込み時のPattern基準に対し50〜200%へ制限する。Backは画面進入時の値へ戻す。複数Sectionがある場合、OKの直後に`Apply Tempo Change`を表示し、`All Sections`、`This Section`の順で適用範囲を選ぶ
+  - `This Section`は現在Sectionだけ、`All Sections`は変更前後の時間比率を全Sectionへ適用する。全Sectionを同じBPMまたは同じLoop長にはせず、SectionごとのBeat RepeatとLoop長の比率を維持する。BackはTempo変更自体を取り消す
+  - Tempo変更では対象SectionのRecイベントを新しいLoop長へ比例変換する。Note Gridと各イベントのグリッド位置は変えない。`Tempo Half` / `Tempo Double`も同じ適用範囲選択を使う
+  - 空のループや長さ未確定のセクションでは、選択済みのNote GridとSwingを維持する。初回RECのEND操作またはPattern Beatの20秒自動確定時に、QuantizeがONならその設定で演奏を補正する。事前にBeat Repeatを設定した場合も分割数を維持する
+  - Beat読み込み時は、1 Gridが約250msになるよう `8 / 16 / 32 / 64 / 128` からNote Gridを自動選択する。Note Offは常にその半分の間隔（分割数は2倍）とし、Note Grid 128の場合は内部で256分割を使う
   - Audio Beatの実ファイル長とBeat Repeatを掛けた全体長を基準にし、Repeat変更時もNote GridとNote Off Gridを再計算する。QuantizeのOn/Offは自動変更しない
   - Loop停止やRecデータの削除はメインUIで行うため、Recメニューには重複配置しない
 - Input Assign: `Learn` / `Assign List` / `Clear All`
-  - Learnは、まず割り当て先のPad、モードボタン、またはSTOP ALLを押し、次に外部MIDIノートを入力する
+  - Learnは、まず割り当て先のPad、Fn、モードボタン、左右側面ボタン、上／下ダイヤルの回転・押し込み、ジョグダイヤルの回転、レバー上下、またはSTOP ALLを操作し、次に外部入力を操作する
+  - ダイヤルと側面ボタンはメニュー表示中も本体操作と同じ役割で動作する。レバーは現在のPart／Modeに応じてRepeat、Pitch Bend、Scratchを操作する
   - BLE MIDI / USB MIDI / Port C MIDIのNote On / Offと、Port A I2C拡張ボタン入力を共通に受ける。Padは押下で発音、離すとHold発音を停止する
   - Port AはM5ByteButton / M5ExtIO2を最大4台（各8入力、合計32ボタン）まで自動検出する
-  - 割り当てはKitデータおよび終了時の復元データに保存する
+  - 割り当てはProject／Kitへ含めず、終了時の復元データに保存する
 - Connections: `MIDI Input` / `USB Mode` / `USB Host Power`
 - Wi-Fi: `Wi-Fi Setup` / `WPS` / `File Server` / `Wi-Fi Info`
+  - Wi-Fi Setup、File Editor、WEB ManualのQR表示中は、本体のいずれかのボタンまたは画面タップで戻る。Wi-Fi SetupとFile Editorは既存の終了処理を通し、通信とWebサーバーを安全に停止してから通常UIへ戻す
   - File Editorは複数選択とドラッグ＆ドロップを受け付ける。複数ファイルはブラウザ側のキューから1件ずつ送信し、SDへの並行書込みを行わない。全体進捗と処理中ファイルを表示する
   - File Editorの各アップロードは32KBずつSDの一時ファイルへストリーム保存し、完了後に置き換える。受信中断時は元ファイルを維持する
   - `Wi-Fi Setup` はかんぷれappと同じ設定用AP `kanplay-ap`（PASS: `01234567`）を起動する。スマートフォンを接続し、ブラウザで `192.168.4.1` を開いてSSIDとパスワードを登録する
@@ -376,6 +398,7 @@ LEDは `system_registry->rgbled_control.setColor()` で制御します。
 - Audio: `Input Source`
   - `Auto` / `Internal` / `External`
 - System: `Recording Input` / `Menu Sound` / `SD Card` / `Display` / `LED` / `Language` / `Info` / `Reset All`
+  - `Language`は`English` / `日本語`を切り替える。日本語選択時は、固定メニュー項目、階層タイトル、選択値、決定・戻る表示を日本語化する。ファイル名、ユーザーが付けた名前、MIDI / USB / Wi-Fiなどの規格名は原文を維持する
   - `SD Card`は`Status`と状態依存の主操作（`Eject SD Card` / `Load SD Card`）を持つ
   - 状態は`uninitialized` / `mounted` / `ejecting` / `safe_to_remove` / `missing` / `error`として`storage_sd_t`へ集約する。`_is_begin`だけで物理媒体の利用可否を判断しない
   - `SAFE TO REMOVE`、`MISSING`、`ERROR`からの再マウントは明示的な`loadStorage()`だけが行う。ファイル選択、Resume、自動保存、Web UI更新は再マウントしない
@@ -585,7 +608,9 @@ SOUNDモードで中身のあるSampler Padを押すと選択し、停止中は�
 空Padは誤操作防止の長押しメーター完了後、`TAP: LOAD SAMPLE / HOLD: RECORD`を表示する。2回目の操作ではメーターを再表示せず、短く離せばImport、そのまま押し続ければ録音画面へ移る。録音後は通常のSOUND表示に戻り、自動でEDITには入らない。
 
 EDITの`Start`・`End`は通常タップで選択し、プレビュー中は現在の再生位置を設定する。約480ms長押しすると個別にトリムを解除し、`Start`は元PCMの先頭、`End`は元PCMの末尾へ戻す。
-Reverse有効時は、SAMPLE/EDITのサンプル波形表示も左右反転し、Start/Endマーカーは反転後の見た目に合わせて表示します。
+`Beat Anchor`は実際の再生開始位置とは独立した音楽上の拍頭である。子音などStartからAnchorまでの音はプリロールとして先行再生し、Anchor位置をRec LoopのNote Gridへ一致させる。
+Sample Editへ入る時はRec Loop再生を停止する。Music再生は維持し、編集PreviewとSynth設定の確認を独立して行えるようにする。
+Reverse有効時は、SAMPLE/EDITのサンプル波形表示も左右反転し、Start/Endマーカーは反転後の見た目に合わせて表示します。Previewカーソルは反転済み波形上の再生順を示すため、Reverse時も左から右へ進みます。
 
 Fn:
 
@@ -596,15 +621,20 @@ Fn:
 
 機能Pad:
 
-- Pad 1 `Mel`: 2回押してMelodyのPad Soundへ割り当て
-- Pad 2 `Chord`: 2回押してChordのPad Soundへ割り当て
-- Pad 3 `Bass`: 2回押してBassのPad Soundへ割り当て
+- Pad 1 `Chop`: Chopページを開く
+- Pad 2 `Synth`: Attackを残し、波形途中をSustain LoopしてReleaseさせる音作りページへ移動
+- Pad 3 `Time`: Beat Point、再生速度、Beat Sync、Chop Sliceの境界を編集するページを開く。Pad 1〜3には、各ページを開けるときだけラベル右下に二重矢印を表示する
+  - TimeのPad 5（50%）で半速、Pad 6（200%）で倍速にする。選択中のPadを再度押すと100%に戻る。Fn1で試聴できる。変換用の空き容量が足りない場合は「NO MEM」を表示して変更前の設定を維持する
+  - 倍率はSync OFFでは原速、ONではテンポ追従後の速度を基準に適用する。Chopの場合はグループの追従速度を基準に選択したSliceだけに適用する。元音源とBeat Pointの保存位置を保ち、Pitchで指定した音程を維持する。倍率はキットとプロジェクトの各Padに `speedPercent` として保存し、省略時は100%とする
+  - TimeのPad 7（Sync）で通常サンプルのテンポ追従を切り替える。BPM付きは初期ON、BPMなしの音源・本体録音は初期OFF。Chop Sliceはグループで追従するため個別切り替え不可
+  - 元BPMがない場合、初回ON時のテンポを基準にする。テンポ未確定時はWAIT BPMと表示し、最初に確定したテンポを採用する。OFFでテンポ追従だけを解除し、再度ONにすると同じ基準を使用する。基準BPMと設定はキット・プロジェクトに保存する
 - Pad 4（ゴミ箱アイコン）: 2回押して削除し、EDIT終了
 - Pad 5 `Hold`: 1回目は選択のみ。選択中にENC2を正方向へ回すとOn、逆方向へ回すとOff。同じPadをもう一度押してもOn/Offを切り替えられる
 - Pad 6 `Rep`: Repeat方式を選択。`None / Whole Sample / 8 / 4 / 2 / 1 / 0.5`。Whole SampleはBeatやNote Gridに同期せず、編集済みのStart/End範囲をオーディオボイス内で連続再生する
 - Pad 7 `Rev`: 1回目は選択のみ。選択中にENC2を正方向へ回すとOn、逆方向へ回すとOff。同じPadをもう一度押してもOn/Offを切り替えられる
+- Pad 8 `Choke`: Sample Pad間のChokeを選択／切り替え
 - Pad 9〜12: `Start / End / Vol / Pitch` を選択
-- Pad 8 `Synth`: Attackを残し、波形途中をSustain LoopしてReleaseさせる音作りページへ移動
+- Beat Anchorは黄系の縦線と上向きマーカーで表示する。Reverse中は位置を暗色で残すが同期には使わず、ReverseをOffにすると再び有効になる
 
 Chopページ:
 
@@ -624,7 +654,7 @@ Chopページ:
 - `CHOP`確定時、KEEPは元のPCM AssetをSlice群で共有する。FITは変換後PCMを1本だけAsset化してSlice群で共有する。元素材をPadから削除しても、Sliceが残る限りAssetは解放されない
 - Chop数が4〜6なら先頭4 Slice、7〜12なら先頭8 SliceをMake Loopの1周とする。DONEでも既存Recの長さは同じ75%/150%の倍率判定を使い、素材全体の長さはLoop長の基準にしない
 - Sample Copyは元PadのPCM、Start/End、Volume/Pitch/Reverse、Hold/Repeat、Sustain Loop、Releaseなどを一切変更せず復元し、コピー先だけに現在のStart/End範囲を独立AssetとしてBakeする。実効範囲が3秒以下なら編集設定も座標を補正して複写する。3秒を超えるコピーは長い素材を安全に切り出す用途として、複写先のHold/Repeat/Sustain設定を初期化する。コピー確定時は一時的なMoveで付け替えたRecイベントも元Padへ戻す
-- CHOP実行時は、実際に配置する変換後PCMの複数区間から12音のクロマと低域のベース分布を解析する。コード構成音が現在のScaleに収まり、低域の中心とも整合するKeyを選ぶ。Scaleは維持し、判定に十分な確信がある場合だけMelody / Bass / Chord共通のKeyを自動設定する。打楽器や判定の曖昧な素材ではKeyを変更しない
+- CHOP実行時は、実際に配置する変換後PCMの複数区間から12音のクロマと低域のベース分布を解析する。判定に十分な確信がある場合だけMelody / Bass / Chord共通のKeyを自動設定し、ScaleをMajorにする。現在の音声解析はメジャー向けであり、マイナーを音声だけから区別しない。打楽器や判定の曖昧な素材ではKey/Scaleを変更しない
 - BPM値はUIに出さない。ユーザーはBeatのテンポを数値設定せず、耳で素材を選ぶ
 - `FIT`成功後は基準にしたBeatを維持する。`KEEP`成功後はAudio Beatを消去するが、Beatが作ったRec Loop長と64グリッドは残す。上書きするPadの既存Recイベントのみ削除する
 - FIT用の変換PCMは一時確保し、変換後はSlice群で共有する。変換に失敗した場合はBeatや既存Padを変更しない
@@ -632,13 +662,13 @@ Chopページ:
 Synthページ:
 
 - Pad 1 / 2 / 3 `Mel / Chord / Bass`: 現在Sampleを各パートへ割り当て、割り当て済みの場合は解除する。3.2秒以内の2回押しで確定
-- Pad 4 `Atk`: 発音時の音量Attackを `0 / 5 / 10 / 20 / 50 / 100 / 200 / 500 / 1000 / 2000ms` から選択
-- Pad 5 `Tune`: Sample固有の微調律を-100〜+100 cent、1 cent単位で設定。Music / Beat解析由来の全体調律とPitch Bendに加算される
+- Pad 5 `Atk`: 発音時の音量Attackを `0 / 5 / 10 / 20 / 50 / 100 / 200 / 500 / 1000 / 2000ms` から選択
+- Pad 6 `Rel`: Releaseを `10 / 50 / 100 / 200 / 500 / 750 / 1000 / 1250 / 1500ms` から選択
+- Pad 7 `Tune`: Sample固有の微調律を-100〜+100 cent、1 cent単位で設定。Music / Beat解析由来の全体調律とPitch Bendに加算される
 - Pad 8 `Back`: 通常のSample Editへ戻る
-- Pad 9 `Sustain`: `Off / Auto / On` を選択。Autoは波形の安定区間を解析し、OnはIn / Outを直接使用する（内部保存上はManual）
+- Pad 9 `Sus`: Sustainの `Off / Auto / On` を選択。Autoは波形の安定区間を解析し、OnはIn / Outを直接使用する（内部保存上はManual）
 - Pad 10 `In`: Sustain Loopの開始位置を選択
 - Pad 11 `Out`: Sustain Loopの終了位置を選択
-- Pad 12 `Rel`: Releaseを `10 / 50 / 100 / 200 / 500 / 750 / 1000 / 1250 / 1500ms` から選択
 - 波形上ではSustain区間を薄い縦線群とIN/OUTマーカーで表示する
 - One ShotではAttackとSustain Loopを鳴らした後に自動Release、Holdではボタンを離した時にReleaseへ移る
 - SynthページのFn1プレビューはPadのHold設定にかかわらず、押している間Sustainを継続し、離した時にReleaseへ移る。通常Edit／通常演奏ではPadのHold設定を反映する
@@ -681,11 +711,16 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
 - Audio対応形式: PCM16 WAVまたはMP3、mono/stereo
 - Pattern対応形式: Standard MIDI File `.mid/.midi`、または本体Pad演奏
 - MP3はHelixで取り込み時に48kHz / mono / PCM16へ変換し、演奏中はデコードしない
+- LAME/Xingのgapless情報があるMP3は、エンコーダ遅延と末尾パディングを除いてPCM化し、ループ境界に余分な無音を残さない
+- Audio Beatのファイル名に独立した音名トークン（例: `_F_`、`_Eb_`）があれば作者の指定キーとして優先し、無い場合は音声解析を使う。`_Am_`、`_Ebm_`、`_F#m_` のように末尾の小文字 `m` でマイナーが明示された場合は共通ScaleをMinorへ変更する。音名のみの表記はMajorにする。判定できない場合はKey/Scaleとも維持する
+  - 音声解析では全体に分散した17区間で隣接音より際立つ成分を集計し、全12音の長三和音と短三和音を評価する。和音主体の音源では平行調をまとめてMajorで設定する
+  - 4拍子で2小節以上を想定できる場合、最大16拍の後半で低音の強さと倍音を調べる。繰り返すキックが明瞭なら解析位置だけを補正する。少数の低音が支配的な場合、出現頻度・冒頭・小節頭・全体の音程分布から主音を判断する。短3度が長3度より明確に強く、短3度または短7度のベースも繰り返し検出された場合は主音を保ってMinorにする。短7度だけではMinorにしない
 - 内部形式: PCM16 mono
 - 推奨長: 3〜8秒程度の2小節/4小節リズムトラック
-- 読込上限: 最大8秒
-  - 48kHz / PCM16 / stereo / 8秒のWAVを安全圏の一時読込上限とする
-  - 常駐データはmono変換後のPCMのみ保持するため、48kHz / 8秒で約768KB
+- 読込上限: 最大20秒。新規読み込み時のBeat Repeatは1回
+  - WAV/MP3はSDから逐次読み込み、ファイル全体の一時バッファを作らない
+  - 常駐データはmono変換後のPCMのみ保持し、Sampler音源との合計を5MiB以内に制限する。48kHz / 20秒で約1.83MiB
+  - 録音時間は共有PCMの空き容量とPSRAMの連続空き領域に応じて短縮する
 - Audio Beat用にSampler Padとは別の専用ボイスを1つ使う
 - 読み込んだAudio Beatの長さとBeat RepeatからLoop長を決める
 - Loop再生開始時、Audio BeatはLoop再生位置に同期してループ再生する
@@ -696,8 +731,8 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
 メモリ目安:
 
 - 44.1kHz / PCM16 / mono: 約88KB/秒
-- 8秒BGM: 約706KB
-- stereo WAVは取り込み時にmonoへ変換するため、常駐メモリはmono相当。ただし読込中はWAVファイル全体の一時バッファも必要
+- 20秒Audio Beat（48kHz / PCM16 / mono）: 1,920,000バイト
+- stereo WAVは取り込み時にmonoへ変換するため、常駐メモリはmono相当。SDからの読み込みにも小さな逐次バッファを使う
 
 読込エラー:
 
@@ -710,16 +745,29 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
 
 現状の実装:
 
+- Loop Section:
+  - 1〜4 Section。Loop SectionはRecイベント、Pattern Beatの内容／Tempo参照メタデータ、Loop長、Beat Repeat、Swingを所有する
+  - Sample/Beat Kit、各Synth音色、Key/Scale、Quantize/Note Grid、FX/Mixer、Audio Beat PCM、MusicはProject全体で共有する。Audio Beat PCMとそのTransportはSectionごとに複製しない
+  - 停止中のENC3選択は即時、再生中は次のLoop境界で切り替える。ヘッダーは現在Sectionと予約先を`S1 > S3`形式で表示し、現在Sectionへ戻す選択で予約を解除する
+  - 境界では旧Sectionの記録済みNoteを安全に閉じ、物理的に押下中のライブ発音は維持する。Section確定後に再生スナップショットを更新してから先頭イベントを走査し、0msイベントを欠落／二重発火させない
+  - Duplicateは現在Section全体、Blankはドラムのlayer 0と各シンセのパターンを引き継ぎ、現在Sectionの直後へ挿入する。Deleteは2.5秒以内の2回押しで確定する。再生中の追加先選択と削除はLoop境界で確定する
+  - Undo履歴は現在Loop Section専用で、Section切替時に破棄する。`Clear Rec`は現在SectionのBeat以外の演奏記録を消し、ドラムの全レイヤーと各シンセのパターンを残す
 - ループ長:
   - 新規ループ記録時は最初のPad押下から `END` Fn押下までの長さで確定
+  - Pattern Beatは2小節または4小節を推奨。新規作成・MIDI取り込み時は1パターン最大20秒。本体の新規パターン記録は20秒で長さが確定し、ループ記録を継続する。ビートなしの自由演奏にはこの上限を適用しない
+  - Repeatは1・2・4回。元のテンポでは最長80秒。テンポ変更後の長さや既存プロジェクトの復元には20秒制限を適用しない
   - 未確定時の表示基準は4000ms
   - 最短長は250ms
-- 最大イベント数: 96
+- 最大イベント数: 各Loop Section 512、最大4 Section。再生タスクの固定スナップショット／索引は現在Section 512イベント分だけを保持する
+  - `loop_event_t`は対象ABIで12 bytes、4 Section最大イベント本体は24,576 bytes（従来1 Section比+18,432 bytes）。`std::vector`は使用数だけ確保する
+  - `sampler_check_s3`確認値は内部RAM 155,808 / 327,680 bytes（47.5%）、Flash 6,195,138 / 6,553,600 bytes（94.5%）。Section追加で固定再生負荷は増やさない
 - クオンタイズ: 初期値はON / Note Onは32分割 / Note Offは64分割
   - 内部選択肢: 8 / 16 / 32 / 64 / 128分割
   - Note Onは2段階の重み付き量子化。選択中の最小グリッドをすべて残し、その2倍間隔となる偶数位置だけ吸着範囲を約18%広げる
+  - Quantize / Note Grid / Swingのメニュー変更は、操作が止まった後またはメニュー終了時に小さなGroove再開データへ保存し、ループ再生中のハードウェアリセットでも直前値を復元する。通常のProject/Resume保存時は同じ値へ同期する
   - 将来メニューからON/OFF、Note On分解能、Note Off分解能を変更できる設計
   - OFF時は記録イベントの位置を吸着せず、早押し補正も無効
+  - 短いGateのNote Onが次の拍へ移動し、Note Offがその手前へ量子化された場合は、Note OffをNote On直後の最小Note Off Gridへ補正する。意図的に周回をまたいで保持した長音は補正しない
   - Repeatの基準幅は、クオンタイズON/OFFとは独立して選択中の分解能値を参照
 - RECモードから他モードへ移動しても、ループ再生は継続する
 - 再生イベントはUI描画とは別の1ms周期タスクで発火し、画面更新によるタイミングの揺れを避ける
@@ -750,6 +798,7 @@ EDITは非破壊です。PCMデータ自体は書き換えず、スロットの�
   - 微妙に遅い入力は演奏感を優先し、押した瞬間に発音する
   - ライブ発音のSoft Snap対象は通常Sample、Drum、Bass、Chord。Melodyは常に即時発音し、カオシレーター操作とPitch BendにもSnapを適用しない
   - Bass/ChordのSoft SnapはNote Onだけを短い早押し範囲で予約する。Note Offは即時反映し、発音前に離した場合のみ最小Gateを保証する
+  - レバーRepeatは、Padを押した後にレバーを倒す順序と、レバーを保持してからPadを押す順序の両方で継続Repeatを開始する
 - 停止中に最初のPadを叩くと自動で再生開始
   - Beat Anchor付きSampleで開始した場合も、前周回のない初回だけはAnchor位置から即時発音し、開始音を欠落させない
 - 上Fn:
@@ -791,15 +840,28 @@ Loop再生中に別モードへ移動しても再生は継続します。停止�
 - 再生順は同一時刻の `Note Off → Pitch Bend → Note On` とし、音の切替時に古いNoteが残らないようにする
 - ページMute時はPitch Bendを中央へ戻し、Mute中のPitch Bendイベントは発音へ適用しない
 - ピアノロール下端にPitch Bend専用ドットを表示する。上段がRange上限、中央が原音、下段がRange下限を示し、現在ページの色を使う
-- KIT／Resumeには `bendUp / bendDown / bendCenter` のイベント名で保存する。旧KITの `on / off` イベントとの互換性を維持する
+- Project／Resumeには `bendUp / bendDown / bendCenter` のイベント名で保存する。旧Projectの `on / off` イベントとの互換性を維持する
 - RangeはProject／Resumeの`synth.melody.pitchBendRange`と`synth.bass.pitchBendRange`へ保存する。項目のない旧データは`1 Semitone`として読み込む
+
+#### Sectionごとのミキサー
+
+- MIXERの見出しに現在のSection番号を表示する。Beat、Sample、Bass、Melody、Chord、Musicのミキサー音量とミュートをSectionごとに保持し、停止しても維持する。各パート設定の音量はProject共通。
+- セクションの追加時はDuplicate、Blankともに現在のミックスを引き継ぐ。再生中に予約したSectionはループ終端で切り替え、先頭イベントの発音前にミックスを反映する。
+- Pad 9〜12はProject共通のMIX A〜D。420ms未満で離すと即座に現在のSectionへコピーし、420ms以上で離すと現在のミックスを保存する。選択中の文字を点灯し、音量やミュートの変更で解除する。MIXを再保存しても、以前に呼び出した他のSectionの音量・ミュートは変えない。
+- Pad 8は固定の2行表示「APPLY / S1-S4」。Sectionが1つのときはグレーアウトし、2つ以上のときは420ms以上長押しして離すと現在のミックスを全既存Sectionにコピーする。操作中にSectionが切り替わった場合は長押しを取り消す。
+
+Project／Resume永続化:
+
+- Project形式v11は`loop.activeSection`と最大4件の`loop.sections[]`を保存する。各要素は`timing`（`lengthMs` / `lengthFixed` / `beatRepeat` / `swingAmount`）、`pattern`メタデータ、`events[]`を持ち、イベントのPerformance Partは`part`キーへ保存する
+- Project直下のLoop長／Swingは旧データ互換と初期値として残し、各Sectionの実値は`sections[].timing`を優先する。Quantize/Grid、Audio Beat `background`、Synth/Key、FX、MusicはProject共有で1回だけ保存する。各Sectionのミックスを `loop.sections[].mixer` に保存し、旧データではProject直下の `mixer` を初期値に使う。直下には互換用の現在のミックスと共通の `scenes` を保存する
+- v10の`loop.events[]`とイベント内`page`キーは旧Performance Part表現として読み、S1へ移行する。各Sectionは読込時も512イベントで打ち切る
+- 最大4 SectionのオブジェクトJSONを安全に読むためProject／Resume JSON上限は512KiBとする
 
 未実装:
 
 - BPM連動
 - ループ長変更
 - UndoのUI再配置
-- 永続保存
 
 ## FXモード
 
@@ -821,11 +883,10 @@ Pad:
 - Pad 7: Crusher
 - Pad 8: Delay
 - Pad 9〜10: MusicなしはFX Target `BEAT / PARTS`、Music読み込み済みは `LIVE / MUSIC`
-- Pad 11: Tempo（従来のPitch/Speed FX）
 - Pad 12: Tape Stop
 - FX Padの同時適用はせず、後から押したPadを有効にする
-- FX Padは待機中を濃灰色の面と機能色の文字／枠で表示し、押下中だけ機能色の面・白枠・黒文字へ反転する。役割色はRepeat=黄、Filter=水色、Gater=緑、Crusher=ピンク、Tempo=赤、Delay=緑、Tape Stop=紫とする
-- Pad表示は幅に合わせて `REP / FIL / GATE / CRUSH / DLY / TEMPO / TAPE STOP` を使う
+- FX Padは待機中を濃灰色の面と機能色の文字／枠で表示し、押下中だけ機能色の面・白枠・黒文字へ反転する。役割色はRepeat=黄、Filter=水色、Gater=緑、Crusher=ピンク、Delay=緑、Tape Stop=紫とする
+- Pad表示は幅に合わせて `REP / FIL / GATE / CRUSH / DLY / TAPE STOP` を使う
 - 内部FX Targetは `BEAT=1 / PARTS=2 / MUSIC=4` の3bitで保持する。`LIVE`は`BEAT | PARTS`とし、選択されたバスだけを既存の1本のFX / Deck Bufferへ送る
 - Music非選択時はstereo Musicバスをドライで後段へ戻し、LIVE非選択時はBeatとPartsをドライで戻す。FX処理器やDeck Bufferは複製しない
 - Music読み込み時に、旧Projectの`BEAT | PARTS`は`LIVE | MUSIC`へ、旧の単独BEATまたはPARTSは`LIVE`へ移行する。Music削除時はMUSIC bitを外し、空になる場合は`BEAT | PARTS`へ戻す
@@ -833,21 +894,18 @@ Pad:
 ENC2 / ENC3:
 
 - FX Padを押していない時: 他モードと共通のパート選択
-- Filter/Gater/Crusher/Delay/Tempo Padを押している間: そのFXパラメータを変更
+- Filter/Gater/Crusher/Delay Padを押している間: そのFXパラメータを変更
 - Padから指を離した後は値編集のフォーカスを残さず、次の回転をパート選択に使う
 - FX適用はPadを押している間だけ
 - Filter/Gater/Crusher/Delay Padの押下中は画面の上下位置、ENC2/3、筐体の上下傾斜で値を変更する。押下角を中央として上下±60度を全可動範囲とし、下へ傾けると値を下げ、上へ傾けると値を上げる。画面タッチ中は姿勢入力を無視し、押下中にENC2/3を操作した場合も次の押下まで姿勢入力を無効にする
-- 押下時はFilter=-25、Gater=50、Crusher=50、Delay=2 Gridへ戻す。Tempoは0へ戻し、専用画面の`TEMPO`、メーター、`TURN DIAL`を表示してENC2/3だけで操作する
+- 押下時はFilter=-25、Gater=50、Crusher=50、Delay=2 Gridへ戻す
 
 パラメータ:
 
-- 初期値: Tempo / Repeatは0、Filterは-25、Gater / Crusherは50、Delayは2 Grid
-- Pitch: UI表示/操作値は -50〜+50。内部では2倍感度で適用し、±50で従来の最大効果へ到達する。0で原音、マイナスで低く遅く、プラスで高く速くする。音長維持型のピッチシフトは処理負荷を考慮して実装しない
-- Tempoを押した瞬間のLoop位置を通常速度の基準時計として保持する。解除後はグリッドを待たず、位相差に応じた約240〜1000msの加速／減速演出で基準時計へ追従する。厳密な追従時間より短いテープ操作感を優先する
-- 復帰速度は0.5〜2倍の範囲に制限する。復帰終了時はLoop時計を基準位置へ揃え、BGMの残差だけ既存の2msフェード付きseekで補正する。SAM2695の内蔵シンセ音程は変更しない
+- 初期値: Repeatは0、Filterは-25、Gater / Crusherは50、Delayは2 Grid
 - Filter: UI表示/操作値は -50〜+50。内部では2倍感度で適用する。0で原音、マイナスは深いローパス、プラスは低中域を少し残しつつ高域を最大約2倍へ強調する演奏向けのHIキャラクター。Filter出力は64bit余裕を持って既存リミッターへ渡し、極端な設定でも先行する整数飽和を避ける
 - Filterのタッチ位置は、下端=-50、中央=-25、上から約30%の位置=0、上端=+50の非対称カーブとする。中央ですでに中程度のLow Passが聴こえ、上方向へ動かすと原音付近を経てHigh Passへ移行する
-- Gater: 0〜100。0は原音、中央は1 Grid周期、上ほど0.5 / 0.25 Grid相当へ細かくする。開閉境界には最大2msの短いフェードを入れてクリックを防ぐ
+- Gater: 0〜100。0は原音、中央は1 Grid周期、上ほど0.5 / 0.25 Grid相当へ細かくする。周期だけでなく位相もBeat / Rec LoopのNote Grid位置へ固定し、押した瞬間を新しい起点にしない。値を変更しても同じ拍位置を維持し、開閉境界には最大2msの短いフェードを入れてクリックを防ぐ
 - Crusher: 0〜100。0は原音、中央は約10bit＋短いSample Hold、上端は約4bit＋最大16 Frame Holdとし、追加バッファを確保しない
 - Repeat: ループクオンタイズ幅を基準に `8 / 4 / 2 / 1 / 0.5` ステップの5段階
 - Repeat開始位置は押下後の最寄りの量子化グリッドとし、その位置から選択幅ぶんを一度通常再生しながらDeck Bufferへ取り込む
@@ -863,6 +921,10 @@ ENC2 / ENC3:
 
 - FX画面中だけ、Tape Stop用PSRAMを共用してスクラッチ前の最終ステレオミックスを循環保存する
 - Beat、Sample、Padシンセ、SAM2695のMelody/Bass/Chord/Drumをまとめてスクラッチする
+- 最初のレバー操作時に直近72ms手前を中心として前後同じ長さの固定区間を作る。上側の逆方向、下側の順方向のどちらからでも開始できる
+- 順方向・逆方向とも速度0から最大約2倍、再び0となる固定小数点S字軌道で動かし、急加速・端点での急停止を避ける
+- 操作中は固定区間を上書きせず、各ストロークは区間端へ正確に収束させる。途中でレバーを反転した場合は、古い端点を待たず現在位置から即座に反対方向のS字軌道を開始する
+- 中央へ戻す動作が区間端へ達すると60msだけ再操作を待つ。待機中の操作は同じ固定区間を継続し、操作がなければ現在のミックスへ戻る
 - 操作中も本来のLoop、Beat、各ボイスは裏で進行する。解除時はseekせず、10msのクロスフェードで現在のミックスへ戻る
 - リングへ書くのは常に未加工のミックスで、スクラッチ出力を再度履歴へ入れない
 - 解除後もFX画面中は履歴書き込みを継続するため、即座に再スクラッチできる。FX画面へ入った直後は蓄積済みの範囲だけを使う
@@ -876,7 +938,7 @@ ENC2 / ENC3:
 ### パート別メニュー
 
 - Beatの読み込み、パターン、テンポ、音量、繰り返し設定はBeatページを開いている時だけ表示する
-- Sampler、Bass、Melody、Chordページでは、現在のパート設定、Rec、Key/Scale、External Device、Wi-Fi、Systemだけを表示する
+- Sampler、Bass、Melody、Chordページでは、現在のパート設定、Project、Music、Rec、External Device、Wi-Fi、System、WEB Manualを表示する
 
 ### パート音量
 

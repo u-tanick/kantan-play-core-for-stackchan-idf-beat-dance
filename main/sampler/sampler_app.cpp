@@ -29,12 +29,15 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <string>
 #include <vector>
 
 #include "../common_define.hpp"
+#include "../input_learn.hpp"
 #include "../system_registry.hpp"
 #include "../task_i2c.hpp"
 #include "../task_midi.hpp"
@@ -44,24 +47,38 @@
 #include "../file_manage.hpp"
 
 #include "sampler_define.hpp"
+#include "sampler_logo.hpp"
 #include "sampler_audio.hpp"
+#include "sampler_beat_preview.hpp"
+#include "sampler_beat_trim.hpp"
+#include "sampler_audio_beat_key.hpp"
+#include <new>
 #include "sampler_amy_engine.hpp"
 #include "sampler_amy_probe.hpp"
 #include "sampler_pool.hpp"
+#include "sampler_stretch.hpp"
 #include "sampler_mp3.hpp"
 #include "sampler_music_player.hpp"
 #include "sampler_ktkit.hpp"
 #include "sampler_ktsynth.hpp"
+#include "sampler_menu_locale.hpp"
 #include "sampler_performance_probe.hpp"
 #include "sampler_pitch.hpp"
+#include "sampler_espnow.hpp"
 
 #if defined(KANPLAY_RELEASE_SYNTH_SAM_PCM) && defined(KANPLAY_AMY_INTEGRATION)
 #error "The public SAM2695 + PCM backend and AMY integration are mutually exclusive"
 #endif
 #include "sampler_samples.hpp"
+#include "sampler_factory_ima.hpp"
 #include "sampler_text.hpp"
 #include "sampler_wav.hpp"
+#include "sampler_source_tempo.hpp"
 #include "sampler_web.hpp"
+
+#if !defined(M5UNIFIED_PC_BUILD)
+#include "sampler_reset.hpp"
+#endif
 
 namespace sampler_ns {
 namespace kp = kanplay_ns;
@@ -99,14 +116,26 @@ static kp::task_wifi_t task_wifi;
 
 static void send_sam_midi(uint8_t status, uint8_t data1, uint8_t data2 = 0)
 {
+  bool internal_sent = false;
 #if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
   if (sampler_amy_engine::handlesMidi(status)) {
-    (void)sampler_amy_engine::sendMidi(status, data1, data2);
-    return;
+    internal_sent = sampler_amy_engine::sendMidi(status, data1, data2);
   }
 #endif
-  if (!task_midi.sendInternalRealtime(status, data1, data2)) {
+  if (!internal_sent) {
+    internal_sent = task_midi.sendInternalRealtime(status, data1, data2);
+  }
+  if (!internal_sent) {
     kp::system_registry->midi_out_control.setMessage(status, data1, data2);
+    return;
+  }
+  const auto usb_setting = kp::system_registry->midi_port_setting.getUSBMIDI();
+  if (kp::system_registry->midi_port_setting.getUSBMode()
+          == kp::def::command::usb_mode_t::usb_device
+      && (usb_setting & kp::def::command::ex_midi_mode_t::midi_output)
+      && kp::system_registry->runtime_info.getMidiPortStateUSB()
+          == kp::def::command::midiport_info_t::mp_connected) {
+    (void)task_midi.sendUSBRealtime(status, data1, data2);
   }
 }
 
@@ -115,6 +144,13 @@ static SemaphoreHandle_t sampler_web_command_mutex = nullptr;
 #endif
 static std::string sampler_web_pending_command;
 static volatile uint32_t sampler_web_command_revision = 0;
+static std::atomic<uint32_t> completed_beat_request{0};
+static const char* sampler_web_beat_load_error = "";
+static volatile uint32_t sampler_web_beat_pad_revision = 0;
+static char sampler_web_beat_pad_error[40] = {};
+static std::atomic<uint32_t> sampler_web_kit_revision{0};
+static std::atomic<bool> sampler_web_kit_busy{false};
+static const char* sampler_web_kit_error = "";
 static volatile bool sampler_web_storage_stop_requested = false;
 static volatile bool sampler_web_storage_stop_done = false;
 static volatile bool sampler_web_storage_remount_requested = false;
@@ -134,7 +170,8 @@ enum class performance_page_t : uint8_t {
   max,
 };
 
-static constexpr uint8_t project_format_version = 10;
+static constexpr uint8_t project_format_version = 11;
+static constexpr uint8_t legacy_project_format_version = 10;
 static constexpr uint8_t sample_kit_format_version = 2;
 
 enum class synth_tone_source_t : uint8_t {
@@ -298,6 +335,7 @@ struct builtin_beat_pattern_t {
   uint16_t bpm;
 };
 enum builtin_beat_preset_t : uint8_t {
+  beat_preset_four_on_floor,
   beat_preset_disco,
   beat_preset_pop,
   beat_preset_rock,
@@ -313,6 +351,7 @@ enum builtin_beat_preset_t : uint8_t {
 // two bars as their minimum cycle so recording and live arrangement have
 // enough room even when Beat Repeat is 1.
 static constexpr builtin_beat_pattern_t builtin_beat_patterns[] = {
+  { "FOUR ON FLOOR", "FOUR ON FLOOR", 120 },
   { "DISCO",   "DISCO PATTERN",   116 },
   { "POP",     "POP PATTERN",     100 },
   { "ROCK",    "ROCK PATTERN",    120 },
@@ -345,9 +384,20 @@ struct beat_pattern_event_t {
   uint8_t velocity = beat_velocity_default;
 };
 struct parsed_beat_pattern_t {
+  struct bass_note_t {
+    uint32_t start_ms, end_ms;
+    uint8_t note, velocity;
+  };
   uint32_t length_ms = 0;
   uint16_t bpm_x2 = 240;
+  bool skipped_notes = false;
+  bool bass_overflow = false;
+  bool drum_overflow = false;
+  bool too_long = false;
   std::vector<beat_pattern_event_t> events;
+  std::vector<bass_note_t> bass_notes, melody_notes, chord_notes;
+  size_t synth_count() const { return bass_notes.size() + melody_notes.size() + chord_notes.size(); }
+  size_t event_count() const { return events.size() + 2 * synth_count(); }
 };
 
 static void normalize_beat_pattern_events(std::vector<beat_pattern_event_t>& events)
@@ -422,6 +472,38 @@ static constexpr beat_pattern_hit_t builtin_pattern_reggae[] = {
   {8,12,66},{8,28,62},{8,44,68},{8,60,64},
 };
 
+static constexpr beat_pattern_hit_t builtin_pattern_fouronfloor[] = {
+  {0,0,124},{0,16,116},{0,32,121},{0,48,116},
+};
+
+// One bar per preset, in enum order. Sixteen ticks per quarter note.
+// Each entry is onset, gate, MIDI pitch and velocity. Unused slots have zero gate.
+struct builtin_bass_hit_t { uint8_t tick, gate, note, velocity; };
+static constexpr builtin_bass_hit_t builtin_bass_phrases[][8] = {
+  // Four on floor: long/short eighths, a full beat of rest, then two pickups.
+  {{0,7,36,119},{8,3,36,91},{40,3,43,98},{52,11,36,110}},
+  // Disco: alternate low roots and clipped upper octaves.
+  {{0,6,36,116},{8,4,48,96},{16,6,36,108},{24,4,48,91},
+   {32,7,36,116},{40,4,48,99},{48,6,43,108},{56,5,48,94}},
+  // Pop: leave space for the backbeat, then answer the double kick.
+  {{0,22,36,111},{28,3,43,81},{32,7,36,113},{40,13,43,101},{56,6,38,88}},
+  // Rock: driving eighths with a pickup into beat three.
+  {{0,7,36,119},{8,6,36,99},{16,6,36,110},{24,7,43,109},
+   {32,7,36,120},{40,3,36,91},{44,9,43,111},{56,7,43,101}},
+  // House: offbeat pulses between the four kicks.
+  {{8,6,36,111},{24,5,36,100},{40,6,36,115},{56,4,43,105},{62,1,48,75}},
+  // Hip hop: long low notes with a quiet pickup into the last kick.
+  {{0,23,36,118},{28,6,34,93},{40,13,31,111},{56,6,34,95}},
+  // Break: short answers to the syncopated kick and snare.
+  {{0,11,36,116},{20,3,43,82},{24,6,36,103},{36,3,46,86},{40,9,43,112},{56,5,34,98}},
+  // Funk: accented root, ghost notes and octave pops.
+  {{0,6,36,121},{12,2,36,76},{20,3,48,106},{28,3,43,109},
+   {32,3,36,88},{40,6,36,117},{52,2,43,79},{56,4,48,110}},
+  // Reggae: leave the downbeat open and land on the one-drop kick.
+  {{8,14,36,105},{28,3,43,81},{32,17,36,118},{56,6,43,95}},
+};
+static_assert(std::size(builtin_bass_phrases) == beat_preset_count);
+
 // The second bar keeps each preset immediately recognisable, then adds only
 // a small turnaround in its final beat. Orders 4/5/6 are low/mid/high toms;
 // the other accents stay within that genre's existing drum vocabulary.
@@ -458,6 +540,7 @@ static void builtin_beat_pattern_hits(uint8_t preset,
   *hits = builtin_pattern_disco;
   *hit_count = std::size(builtin_pattern_disco);
   switch (preset) {
+  case beat_preset_four_on_floor: *hits = builtin_pattern_fouronfloor; *hit_count = std::size(builtin_pattern_fouronfloor); break;
   case beat_preset_pop:    *hits = builtin_pattern_pop;    *hit_count = std::size(builtin_pattern_pop); break;
   case beat_preset_rock:   *hits = builtin_pattern_rock;   *hit_count = std::size(builtin_pattern_rock); break;
   case beat_preset_house:  *hits = builtin_pattern_house;  *hit_count = std::size(builtin_pattern_house); break;
@@ -477,6 +560,7 @@ static void builtin_beat_pattern_fill_hits(uint8_t preset,
   *hits = builtin_fill_disco;
   *hit_count = std::size(builtin_fill_disco);
   switch (preset) {
+  case beat_preset_four_on_floor: *hits = nullptr; *hit_count = 0; break;
   case beat_preset_pop:    *hits = builtin_fill_pop;    *hit_count = std::size(builtin_fill_pop); break;
   case beat_preset_rock:   *hits = builtin_fill_rock;   *hit_count = std::size(builtin_fill_rock); break;
   case beat_preset_house:  *hits = builtin_fill_house;  *hit_count = std::size(builtin_fill_house); break;
@@ -488,10 +572,70 @@ static void builtin_beat_pattern_fill_hits(uint8_t preset,
   }
 }
 
-static bool parse_builtin_beat_pattern(uint8_t preset, parsed_beat_pattern_t* pattern)
+// Display order is independent of the original preset ids and saved tokens.
+// A name alone reserves a slot without advertising an unplayable preset.
+// For a supplied SMF use { "NAME", bytes } (GM drums ch10, bass ch1).
+struct beat_catalog_entry_t {
+  const char* name;
+  uint8_t legacy;
+  const uint8_t* midi;
+  size_t size;
+  constexpr beat_catalog_entry_t(const char* label, uint8_t id = beat_preset_count)
+    : name(label), legacy(id), midi(nullptr), size(0) {}
+  template<size_t N>
+  constexpr beat_catalog_entry_t(const char* label, const uint8_t (&data)[N])
+    : name(label), legacy(beat_preset_count), midi(data), size(N) {}
+  constexpr bool available() const { return legacy < beat_preset_count || midi; }
+};
+
+#include "sampler_beat_bank.inc"
+static constexpr beat_catalog_entry_t beat_catalog[] = {
+  // Dance
+  { "FOUR ON FLOOR", beat_preset_four_on_floor },
+  { "HOUSE", beat_preset_house },
+  { "DEEP HOUSE", smf_deep_house }, { "TECH HOUSE", smf_tech_house },
+  { "DISCO FEVER", beat_preset_disco },
+  { "EUROBEAT", smf_eurobeat }, { "TECHNO", smf_techno }, { "ACID", smf_acid }, { "TRANCE", smf_trance }, { "BIG ROOM", smf_big_room },
+  { "UK GARAGE", smf_uk_garage }, { "BREAKBEATS", beat_preset_break }, { "DRUM & BASS", smf_drum_bass },
+  // Urban
+  { "BOOM BAP", beat_preset_hiphop },
+  { "LO-FI", smf_lo_fi }, { "TRAP", smf_trap }, { "DUBSTEP", smf_dubstep }, { "JERSEY CLUB", smf_jersey_club }, { "PHONK", smf_phonk }, { "BAILE FUNK", smf_baile_funk },
+  // Pop and band
+  { "8 BEAT", beat_preset_rock }, { "CITY POP", smf_city_pop }, { "FUNK", beat_preset_funk },
+  { "SHUFFLE", smf_shuffle }, { "JAZZ SWING", smf_jazz_swing },
+  // World
+  { "REGGAE", beat_preset_reggae }, { "REGGAETON", smf_reggaeton }, { "BOSSA NOVA", smf_bossa_nova },
+  { "AMAPIANO", smf_amapiano }, { "ARABIAN", smf_arabian }, { "MATSURI", smf_matsuri },
+  // Keep the old POP accessible separately.
+  { "POP", beat_preset_pop },
+};
+static_assert(std::size(beat_catalog) == 31 + 1);
+static_assert(std::size(builtin_arp_ranges) == std::size(beat_catalog));
+static constexpr uint8_t beat_invalid = UINT8_MAX;
+
+static uint8_t beat_catalog_id(const beat_catalog_entry_t& entry)
+{
+  if (!entry.available()) { return beat_invalid; }
+  return entry.midi ? (uint8_t)(beat_preset_count + (&entry - beat_catalog)) : entry.legacy;
+}
+
+static const beat_catalog_entry_t* beat_catalog_lookup(uint8_t id)
+{
+  for (const auto& entry : beat_catalog) {
+    if (entry.available() && beat_catalog_id(entry) == id) { return &entry; }
+  }
+  return nullptr;
+}
+
+static bool parse_builtin_midi(const uint8_t* data, size_t size, parsed_beat_pattern_t* pattern);
+
+static bool decode_builtin_beat_pattern(uint8_t preset, parsed_beat_pattern_t* pattern)
 {
   if (!pattern) { return false; }
-  preset = std::min<uint8_t>(preset, (uint8_t)std::size(builtin_beat_patterns) - 1u);
+  if (preset >= beat_preset_count) {
+    const auto* entry = beat_catalog_lookup(preset);
+    return entry && parse_builtin_midi(entry->midi, entry->size, pattern);
+  }
   const beat_pattern_hit_t* hits = nullptr;
   size_t hit_count = 0;
   builtin_beat_pattern_hits(preset, &hits, &hit_count);
@@ -505,9 +649,19 @@ static bool parse_builtin_beat_pattern(uint8_t preset, parsed_beat_pattern_t* pa
   pattern->length_ms = bar_length_ms * builtin_pattern_bars;
   pattern->bpm_x2 = builtin_beat_patterns[preset].bpm * 2u;
   pattern->events.clear();
+  pattern->bass_notes.clear();
+  pattern->bass_notes.reserve(builtin_pattern_bars * std::size(builtin_bass_phrases[preset]));
   pattern->events.reserve(hit_count * builtin_pattern_bars + fill_hit_count);
   for (uint8_t bar = 0; bar < builtin_pattern_bars; ++bar) {
     const uint32_t bar_offset_ms = (uint32_t)bar * bar_length_ms;
+    for (const auto& hit : builtin_bass_phrases[preset]) {
+      if (!hit.gate) { break; }
+      pattern->bass_notes.push_back({
+        bar_offset_ms + hit.tick * bar_length_ms / 64u,
+        bar_offset_ms + (hit.tick + hit.gate) * bar_length_ms / 64u,
+        hit.note, hit.velocity
+      });
+    }
     for (size_t i = 0; i < hit_count; ++i) {
       pattern->events.push_back({
         bar_offset_ms + ((uint32_t)hits[i].tick * bar_length_ms) / 64u,
@@ -528,9 +682,38 @@ static bool parse_builtin_beat_pattern(uint8_t preset, parsed_beat_pattern_t* pa
   return !pattern->events.empty();
 }
 
+static bool parse_builtin_beat_pattern(uint8_t preset, parsed_beat_pattern_t* pattern)
+{
+  const auto* entry = beat_catalog_lookup(preset);
+  if (!entry || !decode_builtin_beat_pattern(preset, pattern)) { return false; }
+  // The menu preview and the sequencer use the same pitch-free gates.
+  const auto& range = builtin_arp_ranges[entry - beat_catalog];
+  const auto ms = [&](uint32_t tick) {
+    return tick * pattern->length_ms / builtin_arp_ticks;
+  };
+  size_t index = range.first;
+  const auto read_gates = [&](auto& notes, uint8_t count) {
+    notes.clear();
+    notes.reserve(count);
+    for (uint8_t i = 0; i < count; ++i) {
+      const auto& gate = builtin_arp_gates[index++];
+      notes.push_back({ms(gate.tick), ms(gate.tick + gate.gate), 0xFF, gate.velocity});
+    }
+  };
+  read_gates(pattern->melody_notes, range.melody);
+  read_gates(pattern->chord_notes, range.chord);
+  // All built-ins share one root in preview and playback. FREE OFF
+  // transposes it to the player's pad. External MIDI bypasses this step.
+  for (auto& note : pattern->bass_notes) { note.note = 36; }
+  return true;
+}
+
 static uint8_t builtin_beat_pattern_index(const char* token)
 {
   if (token) {
+    for (const auto& entry : beat_catalog) {
+      if (strcmp(token, entry.name) == 0) { return beat_catalog_id(entry); }
+    }
     for (uint8_t i = 0; i < std::size(builtin_beat_patterns); ++i) {
       if (strcmp(token, builtin_beat_patterns[i].token) == 0) { return i; }
     }
@@ -549,16 +732,16 @@ static constexpr uint8_t beat_midi_note_map[def::pad::pad_count] = {
   41, 43, 45, 42,  // Low/Mid/High Tom, Closed Hi-Hat
   70, 49, 51, 46,  // Shaker (Maracas), Crash, Ride, Open Hi-Hat
 };
-static constexpr const char* beat_pad_labels[def::pad::pad_count] = {
-  "KICK", "SNARE", "SIDE", "CLAP",
-  "TOM-L", "TOM-M", "TOM-H", "HH-C",
-  "SHAKER", "CRASH", "RIDE", "HH-O",
-};
 struct beat_sound_t {
   const char* source;
   uint16_t pitch_q8;
   uint8_t amy_pcm = 0xFF;
+  const char* variant = nullptr;
 };
+static const char* builtin_beat_sound_id(const beat_sound_t& sound)
+{
+  return sound.variant ? sound.variant : sound.source;
+}
 #if defined(KANPLAY_AMY_INTEGRATION)
 // AMY's tiny ROM bank supplies eleven short TR-808 one-shots. The acoustic
 // Kit keeps compact, sampled WAV one-shots; the electronic Kits select
@@ -566,40 +749,47 @@ struct beat_sound_t {
 // synth engine. Pad 9-12 stay Shaker/Crash/Ride/Open Hat across all Kits.
 static constexpr beat_sound_t acoustic_beat_sounds[def::pad::pad_count] = {
   { "KICK", 256 }, { "SNARE", 256 }, { "RIM", 256 }, { "CLAP", 256 },
-  { "TOM LOW", 256 }, { "TOM MID", 256 }, { "TOM HIGH", 256 }, { "HAT CLOSE", 256 },
-  { "SHAKER", 256 }, { "CRASH", 256 }, { "SYNTH RIDE", 256 }, { "HAT", 256 },
+  { "TOM LOW", 256 }, { "TOM MID", 256 }, { "TOM HIGH", 256 }, { "Hat-C_Ac", 256 },
+  { "SHAKER", 256 }, { "Crash_Ac", 256 }, { "Ride_Electro", 256 }, { "Hat-O_Ac", 256 },
 };
 static constexpr beat_sound_t chiptune_beat_sounds[def::pad::pad_count] = {
   { "AMY KICK TIGHT", 330, 1 }, { "AMY SNARE SNAP", 320, 4 },
   { "AMY SIDE", 330, 3 }, { "AMY CLAP", 320, 9 },
   { "AMY TOM LOW", 286, 8 }, { "AMY TOM MID", 360, 8 }, { "AMY TOM HIGH", 440, 8 },
   { "AMY HAT CLOSED", 360, 6 }, { "AMY SHAKER", 384, 0 },
-  { "SYNTH CRASH", 256 }, { "SYNTH RIDE", 256 }, { "AMY HAT OPEN", 384, 7 },
+  { "Crash_CHIP", 256 }, { "Ride_Electro", 256 }, { "AMY HAT OPEN", 384, 7 },
 };
-static constexpr beat_sound_t dance_beat_sounds[def::pad::pad_count] = {
-  { "AMY KICK PUNCH", 256, 1 }, { "AMY SNARE BRIGHT", 256, 5 },
-  { "AMY SIDE", 288, 3 }, { "AMY CLAP", 256, 9 },
-  { "AMY TOM LOW", 226, 8 }, { "AMY TOM MID", 270, 8 }, { "AMY TOM HIGH", 322, 8 },
-  { "AMY HAT CLOSED", 288, 6 }, { "AMY SHAKER", 288, 0 },
-  { "SYNTH CRASH", 256 }, { "SYNTH RIDE", 256 }, { "AMY HAT OPEN", 288, 7 },
-};
+
 #else
 static constexpr beat_sound_t acoustic_beat_sounds[def::pad::pad_count] = {
   { "KICK", 256 }, { "SNARE", 256 }, { "RIM", 256 }, { "CLAP", 256 },
-  { "TOM LOW", 256 }, { "TOM MID", 256 }, { "TOM HIGH", 256 }, { "HAT CLOSE", 256 },
-  { "SHAKER", 256 }, { "CRASH", 256 }, { "RIDE", 256 }, { "HAT", 256 },
+  { "TOM LOW", 256 }, { "TOM MID", 256 }, { "TOM HIGH", 256 }, { "Hat-C_Ac", 256 },
+  { "SHAKER", 256 }, { "Crash_Ac", 256 }, { "Ride_Ac", 256 }, { "Hat-O_Ac", 256 },
 };
 static constexpr beat_sound_t chiptune_beat_sounds[def::pad::pad_count] = {
   { "CHIP KICK", 256 }, { "CHIP SNARE", 256 }, { "CHIP RIM", 256 }, { "CHIP CLAP", 256 },
-  { "CHIP TOM", 220 }, { "CHIP TOM", 256 }, { "CHIP TOM", 304 }, { "CHIP HAT C", 256 },
-  { "SHAKER", 256 }, { "SYNTH CRASH", 256 }, { "SYNTH RIDE", 256 }, { "CHIP HAT O", 256 },
+  { "CHIP TOM", 220, 0xFF, "Tom Low Chip" },
+  { "CHIP TOM", 256, 0xFF, "Tom Mid Chip" },
+  { "CHIP TOM", 304, 0xFF, "Tom High Chip" }, { "Hat-C_CHIP", 256 },
+  { "SHAKER", 256 }, { "Crash_CHIP", 256 }, { "Ride_Electro", 256 }, { "Hat-O_CHIP", 256 },
 };
-static constexpr beat_sound_t dance_beat_sounds[def::pad::pad_count] = {
-  { "DANCE KICK", 256 }, { "DANCE SNARE", 256 }, { "DANCE RIM", 256 }, { "DANCE CLAP", 256 },
-  { "DANCE TOM L", 256 }, { "DANCE TOM M", 256 }, { "DANCE TOM H", 256 }, { "DANCE HAT C", 256 },
-  { "DANCE SHAKER", 256 }, { "DANCE CRASH", 256 }, { "DANCE RIDE", 256 }, { "DANCE HAT O", 256 },
-};
+
 #endif
+
+static constexpr beat_sound_t dance_beat_sounds[def::pad::pad_count] = {
+  { "Kick_Electro", 256 },
+  { "Snare_Electro", 256 },
+  { "Rim_Electro", 256 },
+  { "Clap_Electro", 256 },
+  { "Explosion", 256 },
+  { "Tom-M_Electro", 256 },
+  { "Tom-H_Electro", 256 },
+  { "Hat-C_Electro", 256 },
+  { "Parc_Electro01", 256 },
+  { "Crash_Electro", 256 },
+  { "Ride_Electro", 256 },
+  { "Hat-O_Electro", 256 },
+};
 
 static const beat_sound_t* selected_beat_sounds(void)
 {
@@ -779,9 +969,6 @@ static int pitched_page_octave_semitones(performance_page_t page,
   return octave * 12;
 }
 static pad_state_t pads[def::pad::pad_count];
-// 通常演奏中はFn列を更新せず、Padを意図して保持した時だけ操作ヒントを出す。
-static bool fn_modifier_hint_visible = false;
-static constexpr const uint32_t fn_modifier_hint_hold_ms = 240;
 static bool fn_pressed[3] = { false, false, false };
 static uint32_t fn_press_msec[3] = { 0, 0, 0 };
 // A modal Fn command can close its own surface on the press edge.  Keep the
@@ -793,6 +980,7 @@ static uint8_t fn_modal_release_mask = 0;
 // toggle when Fn2 is released.
 static bool mute_fn_pad_used = false;
 static int recording_pad = -1;
+static bool recording_via_fn1 = false;
 static performance_page_t recording_target_page = performance_page_t::sample;
 static int rec_wave_pad = -1;
 static int16_t* recording_buffer = nullptr;
@@ -831,9 +1019,71 @@ static uint32_t music_detected_beat_period_ms = 0;
 static uint32_t music_detected_cycle_output_frames = 0;
 static int edit_pad = -1;
 static performance_page_t edit_source_page = performance_page_t::sample;
-static uint8_t edit_param = 0;  // 0=Start, 1=End, 2=Volume, 3=Pitch, 4=Repeat
+static constexpr uint8_t edit_param_volume = 2;
+static uint8_t edit_param = edit_param_volume;  // 0=Start ... 13=Tune, 14=Beat Anchor
+static constexpr uint8_t edit_param_beat_sync = 15;
+static bool pending_sample_sync = false;
+static constexpr uint8_t edit_param_slice_start = 16;
+static constexpr uint8_t edit_param_slice_end = 17;
+static constexpr uint8_t edit_param_speed = 18;
+static constexpr uint32_t speed_color = 0xC098FFu;
+static constexpr uint8_t speed_button(uint8_t number) {
+  return number == 5 ? 50 : number == 6 ? 200 : 0;
+}
 static bool edit_synth_page = false;
 static bool edit_chop_page = false;
+static bool edit_timing_page = false;
+static bool edit_trim_zoom = false;
+static bool trim_wave_zoom_active()
+{
+  return edit_pad >= 0 && edit_trim_zoom && edit_param <= 1
+      && !edit_timing_page && !edit_synth_page && !edit_chop_page;
+}
+
+static uint16_t edit_slice_wave_dirty = 0;
+static uint32_t edit_slice_preview_start = UINT32_MAX;
+// Absolute source-frame range represented by the waveform currently on screen.
+struct slice_wave_view_t {
+  uint32_t first = 0;
+  uint32_t length = 0;
+
+  void fit(uint32_t start, uint32_t end, uint32_t frames)
+  {
+    const uint32_t span = std::max<uint32_t>(1, end - std::min(start, end));
+    const uint32_t margin = (span + 3u) / 4u;
+    length = std::min(frames, span + 2u * margin);
+    first = std::min(start - std::min(start, margin), frames - length);
+  }
+
+  void focus_point(uint32_t point, uint32_t span, uint32_t frames)
+  {
+    length = std::clamp<uint32_t>(span, 1, frames);
+    first = std::min(point - std::min(point, length / 2), frames - length);
+  }
+
+  void follow(uint32_t edge, uint32_t frames)
+  {
+    // Pan in small steps so each encoder tick need not rebuild the peaks.
+    const uint32_t margin = length / 12u;
+    if (edge < first + margin) {
+      first = edge - std::min(edge, 2u * margin);
+    } else if (edge >= first + length - margin) {
+      const uint32_t offset = length - std::max<uint32_t>(1u, 2u * margin);
+      first = std::min(edge - std::min(edge, offset), frames - length);
+    }
+  }
+};
+static slice_wave_view_t edit_slice_view;
+static const int16_t* edit_slice_wave_pcm = nullptr;
+static bool chop_edge_editable(uint8_t pad, bool start);
+static void adjust_chop_edit_edge(int steps);
+// Preserve hue separation even on the dimmed RGB565 pad backgrounds.
+static constexpr uint32_t button_red = 0xFF3838u;
+static constexpr uint32_t button_orange = 0xFFA828u;
+static constexpr uint32_t button_green = 0x30FF98u;
+static constexpr uint32_t button_green_label = 0x50E098u;
+static constexpr uint32_t edit_start_color = button_red;
+static constexpr uint32_t edit_end_color = 0x50A0FFu;
 // Start/End can be marked by ear while the EDIT preview is running. Keep the
 // range that launched the voice so changing Start does not move the coordinate
 // system used by a subsequent End mark in the same audition.
@@ -843,16 +1093,25 @@ static uint32_t edit_beat_preview_next_msec = 0;
 static uint32_t edit_preview_source_start = 0;
 static uint32_t edit_preview_source_end = 0;
 static bool edit_preview_source_reverse = false;
-enum class chop_fit_mode_t : uint8_t { fit_bgm, keep_speed };
+struct chop_prompt_t {
+  bool active = false;
+  bool opening = false;
+  bool fit = false;
+  uint8_t occupied = 0;
+  int8_t held = -1;
+  uint32_t started = 0;
+};
+static chop_prompt_t chop_prompt;
+static constexpr uint32_t chop_hold_ms = 500;
+static bool sampler_menu_is_japanese(void);
 enum class chop_count_mode_t : uint8_t { four, eight, twelve, manual, tap_cut };
-static chop_fit_mode_t edit_chop_fit_mode = chop_fit_mode_t::keep_speed;
+static constexpr uint32_t chop_tempo_color = 0x70D8FFu;
 static chop_count_mode_t edit_chop_count_mode = chop_count_mode_t::eight;
 static uint8_t edit_chop_manual_count = 8;
 static bool edit_chop_preview_plan_valid = false;
 static uint8_t edit_chop_preview_count = 0;
 static uint8_t edit_chop_preview_index = 0;
 static int8_t edit_chop_preview_last = -1;
-static uint16_t edit_chop_preview_pitch_q8 = 256;
 static uint32_t edit_chop_preview_source_start = 0;
 // Slice 1 may retain a short region before the user's Start. Start remains
 // the musical beat anchor; this is only the fade-in material before it.
@@ -903,7 +1162,6 @@ enum class edit_notice_t : uint8_t {
   stop_loop_to_edit_synth,
   stop_loop_to_change_sound,
   stop_loop_to_edit_sample,
-  chop_needs_bgm,
   chop_sampler_only,
   chop_timing_locked,
 };
@@ -937,10 +1195,10 @@ static constexpr const char* mixer_part_labels[mixer_part_count] = {
   "BEAT", "SAMPLER", "BASS", "MELODY", "CHORD", "MUSIC"
 };
 static constexpr uint32_t mixer_part_colors[mixer_part_count] = {
-  0xB060E0u, 0xE05050u, 0x4088D8u, 0x40C0A0u, 0xE0A040u, 0xE070C0u
+  0xB060E0u, button_red, 0x4088D8u, 0x40C0A0u, button_orange, 0xE070C0u
 };
 // Physical Mixer layout:
-//   P5 Melody / P6 Chord / P7 Music
+//   P5 Melody / P6 Chord / P7 Music / P8 Apply S1-S4
 //   P1 Beat   / P2 Sample / P3 Bass
 static constexpr uint8_t mixer_part_pad_numbers[mixer_part_count] = {
   1, 2, 3, 5, 6, 7
@@ -965,27 +1223,28 @@ static uint8_t mixer_pad_for_part(uint8_t part)
   if (part >= mixer_part_count) { return def::pad::pad_count; }
   return display_order_to_pad(mixer_part_pad_numbers[part] - 1);
 }
-struct mixer_snapshot_t {
-  bool valid = false;
+struct section_mix_t {
   uint8_t volume[mixer_part_count] = { 100, 100, 100, 100, 100, 100 };
   bool muted[mixer_part_count] = {};
+  int8_t scene = -1; // Indicator only. Re-saving a scene never changes a Section.
+};
+struct mixer_snapshot_t {
+  bool valid = false;
+  section_mix_t mix;
 };
 static bool mixer_active = false;
-static uint8_t mixer_part_volume[mixer_part_count] = { 100, 100, 100, 100, 100, 100 };
-static bool mixer_part_muted[mixer_part_count] = {};
 // Isolated menu previews temporarily gate only recorded Sampler events without
 // changing the user's Mixer/Play mute state. Beat and synth parts keep playing.
 static bool menu_beat_preview_sampler_muted = false;
 static mixer_snapshot_t mixer_snapshot[4];
-static int8_t mixer_pending_snapshot = -1;
-// A recalled Mix remains highlighted until a part gain or mute is edited.
-static int8_t mixer_applied_snapshot = -1;
 static int8_t mixer_held_part = -1;
 static bool mixer_pad_adjusted[def::pad::pad_count] = {};
 static bool mixer_pad_armed[def::pad::pad_count] = {};
 static char mixer_notice[24] = {};
 static uint32_t mixer_notice_until_msec = 0;
 static constexpr uint32_t mixer_snapshot_hold_msec = 420;
+static constexpr uint32_t mixer_apply_color = 0x70D8C0u;
+static constexpr uint32_t mixer_apply_bg = 0x10342Eu;
 
 enum class loop_event_type_t : uint8_t {
   note_on,
@@ -1036,6 +1295,7 @@ struct loop_event_t {
   // Pattern Beat Note On velocity. Non-Beat events keep the default so older
   // Project data and physical non-pressure-sensitive Pads remain unchanged.
   uint8_t velocity = beat_velocity_default;
+  uint8_t midi_note = 0xFF; // Imported Bass note. Recorded Pads follow the scale.
 
   loop_event_t() = default;
   loop_event_t(uint8_t pad_, loop_event_type_t type_, uint32_t pos_ms_, uint16_t layer_,
@@ -1048,6 +1308,72 @@ struct loop_event_t {
   : page(page_), pad(pad_), type(type_), pos_ms(pos_ms_), layer(layer_),
     chord_flags(chord_flags_), velocity(sanitize_beat_velocity(velocity_)) {}
 };
+// Imported Bass notes share the loop clock and paired note layers, but belong
+// to the source pattern. The flag travels with the events in saved Projects.
+static constexpr uint8_t bass_pattern_flag = 0x20;
+// Bit 4 on a pattern (not a root gesture or fill) denotes an imported rhythm.
+static constexpr uint8_t arp_rhythm_flags = bass_pattern_flag | 0x10;
+
+static bool is_part_pattern_event(const loop_event_t& event)
+{
+  return (event.page == performance_page_t::bass || event.page == performance_page_t::melody
+       || event.page == performance_page_t::chord) && (event.chord_flags & bass_pattern_flag);
+}
+
+static bool is_bass_pattern_event(const loop_event_t& event)
+{
+  return event.page == performance_page_t::bass && (event.chord_flags & bass_pattern_flag);
+}
+
+static void migrate_imported_bass_events(std::vector<loop_event_t>& events)
+{
+  for (auto& event : events) {
+    if (event.page != performance_page_t::bass || event.midi_note >= 128
+     || event.type != loop_event_type_t::note_on || is_bass_pattern_event(event)) { continue; }
+    event.chord_flags |= bass_pattern_flag;
+    for (auto& off : events) {
+      if (off.page == event.page && off.type == loop_event_type_t::note_off
+       && off.pad == event.pad && off.layer == event.layer) {
+        off.chord_flags |= bass_pattern_flag;
+      }
+    }
+  }
+}
+
+static_assert(sizeof(loop_event_t) <= 16,
+              "Loop Section event storage exceeds the documented RAM budget");
+
+// A Loop Section owns recorded performance data, its Pattern Beat description,
+// and its musical timing. Samples, instruments, harmony, FX/Mixer, Audio Beat
+// PCM and Music remain Project-wide. Keeping one vector per section makes the
+// 512-event limit explicit per section while the playback task still indexes
+// only the selected section.
+static constexpr uint8_t loop_section_max = 4;
+struct loop_section_data_t {
+  section_mix_t mix;
+  bool audio_beat_removed = false; // Shared PCM and clock, per-section assignment.
+  std::vector<loop_event_t> events;
+  char pattern_name[24] = {};
+  uint32_t pattern_base_length_msec = 0;
+  uint16_t pattern_tempo_bpm_x2 = 0;
+  uint16_t pattern_tempo_reference_bpm_x2 = 0;
+  uint32_t pattern_tempo_reference_base_length_msec = 0;
+  uint32_t length_msec = 0;
+  bool length_fixed = false;
+  uint8_t beat_repeats = 2;
+  uint8_t swing_amount = 0;
+};
+static loop_section_data_t loop_sections[loop_section_max];
+static volatile uint8_t current_loop_section = 0;
+static uint8_t loop_section_count = 1;
+static section_mix_t& active_mix() { return loop_sections[current_loop_section].mix; }
+static volatile int8_t pending_loop_section = -1;
+static volatile int8_t pending_loop_section_delete = -1;
+static int8_t bass_confirm_section = -1;
+static uint32_t bass_confirm_revision = 0;
+static uint32_t bass_confirm_until = 0;
+static int8_t loop_section_delete_confirm = -1;
+static uint32_t loop_section_delete_confirm_until_msec = 0;
 
 enum class recording_source_t : uint8_t {
   internal_mic,
@@ -1075,6 +1401,12 @@ static uint32_t recording_sample_rate_current = 16000;
 static recording_prepare_error_t recording_prepare_error = recording_prepare_error_t::none;
 
 static uint32_t prev_bitmask = 0;
+// External Input Assign can emulate the momentary controls on the unit. Keep
+// its held lever state separate from the physical I2C bitmap, then combine
+// both when release-sensitive effects (Repeat, Pitch Bend, Scratch) decide
+// whether the control has really returned to neutral.
+static uint32_t assigned_local_control_mask = 0;
+static uint32_t assigned_menu_consumed_release_mask = 0;
 // Physical input is sampled by the I2C task. Keep that edge time while the
 // main task drains its history so display transfers cannot move recorded notes.
 static uint32_t input_event_msec = 0;
@@ -1083,7 +1415,7 @@ static kp::registry_base_t::history_code_t external_input_history_code = 0;
 static uint32_t external_input_prev_bitmask = 0;
 static kp::registry_base_t::history_code_t opcmd_history_code = 0;
 static int touch_pad = -1;  // タッチ演奏中のPad番号 (-1=なし)
-// Fn3 Touch Play is a temporary full-screen live surface. It never enters
+// Fn2 Touch Play is a temporary full-screen live surface. It never enters
 // the loop recorder and owns no physical pad state while it is visible.
 static bool touch_play_active = false;
 static int touch_play_pad = -1;
@@ -1188,9 +1520,13 @@ static void advance_ui_surface_generation()
   const uint32_t next = ui_page_generation + 1u;
   ui_page_generation = next ? next : 1u;
 }
-static std::vector<loop_event_t> loop_events;
-// Undo is intentionally a short, page-local performance history. Events stay
-// in the loop when changing pages, but the former page's Undo entries do not.
+// Existing recording/playback code deliberately continues to use the short
+// `loop_events` name. It resolves to the selected Loop Section only; the
+// Performance Part is still carried by loop_event_t::page.
+#define loop_events (loop_sections[current_loop_section].events)
+// Undo is intentionally a short, section-local performance history. Events
+// stay in the loop when changing sections, but the former section's Undo
+// entries do not.
 static std::vector<uint16_t> loop_undo_history[(uint8_t)performance_page_t::max];
 static volatile bool loop_record_full_notice_pending = false;
 static uint32_t loop_record_full_notice_cooldown_msec = 0;
@@ -1212,6 +1548,61 @@ static uint32_t music_loop_sync_last_pos_ms = 0;
 static uint32_t loop_capture_zero_until_msec = 0;
 static uint16_t loop_layer_seq = 1;
 static bool loop_record_enabled = true;
+static bool bass_free = true, melody_free = true, chord_free = true;
+static constexpr performance_page_t pattern_parts[] = {
+  performance_page_t::bass, performance_page_t::melody, performance_page_t::chord
+};
+static bool has_pattern_play(performance_page_t page)
+{
+  return page == performance_page_t::bass || page == performance_page_t::melody || page == performance_page_t::chord;
+}
+static bool& free_play_for(performance_page_t page)
+{
+  if (page == performance_page_t::melody) { return melody_free; }
+  if (page == performance_page_t::chord) { return chord_free; }
+  return bass_free;
+}
+static constexpr uint8_t bass_root_flag = 0x80;
+static constexpr uint8_t bass_fill_flag = 0x40;
+// This fill is the audible part of a recorded root gesture (same layer).
+static constexpr uint8_t linked_fill_flag = 0x10;
+// On a Melody/Chord root this bit indicates a recorded, paired Note Off.
+static constexpr uint8_t paired_root_flag = 0x10;
+static bool uses_pattern_gate(performance_page_t page)
+{
+  return page == performance_page_t::melody || page == performance_page_t::chord;
+}
+static bool is_linked_pattern_fill(const loop_event_t& event)
+{
+  return has_pattern_play(event.page)
+      && (event.chord_flags & (bass_fill_flag | linked_fill_flag)) == (bass_fill_flag | linked_fill_flag);
+}
+struct pattern_play_state_t {
+  int8_t active_root = -1;
+  int8_t phrase_root = -1;
+  bool has_saved_phrase = false;
+  uint16_t root_layer = 0;
+  bool tail_active = false;
+  uint32_t tail_until = 0;
+  uint16_t held_layer[def::pad::pad_count] = {};
+  int8_t short_voice = -1;
+  uint32_t short_off = 0;
+  int8_t pending_fill = -1;
+  uint16_t pending_fill_layer = 0;
+  uint32_t fill_position = 0;
+  uint32_t last_hit_position = UINT32_MAX;
+  int8_t phrase_voice = -1;
+  bool gesture_gate = false; // A played note replaced the current pattern attack.
+  uint16_t phrase_layer = 0;
+  int8_t phrase_source = -1; // Open pattern gate, including a silent Melody/Chord step.
+  uint8_t chord_flags = 0;
+};
+static pattern_play_state_t part_pattern[(int)performance_page_t::max];
+static uint8_t bass_imported_root_note = 0xFF;
+static uint8_t pattern_section = UINT8_MAX;
+static uint16_t pattern_input_mask = 0;
+static void reset_part_pattern_inputs();
+static uint32_t bass_grid_steps();
 static bool loop_length_fixed = false;
 static uint32_t loop_length_msec = 4000;
 static bool loop_bgm_save_active = false;
@@ -1251,7 +1642,7 @@ static uint8_t loop_note_off_quantize_option_index = 3;  // 64分割
 // the two intervals are exactly 2:1 (triplet swing).
 static uint8_t loop_swing_amount = 0;
 static bool loop_pad_mute[(uint8_t)performance_page_t::max][def::pad::pad_count] = {};
-static bool loop_page_mute[(uint8_t)performance_page_t::max] = {};
+static bool loop_part_mute[(uint8_t)performance_page_t::max] = {};
 static uint16_t loop_active_layer[def::pad::pad_count] = { 0 };
 static uint16_t loop_deferred_note_on_layer[def::pad::pad_count] = { 0 };
 static uint32_t loop_live_min_gate_until[def::pad::pad_count] = {};
@@ -1261,6 +1652,7 @@ static uint16_t loop_live_release_pending_mask = 0;
 static bool loop_deferred_live_pad[def::pad::pad_count] = { false };
 static uint32_t loop_deferred_live_pos_ms[def::pad::pad_count] = { 0 };
 static uint32_t loop_deferred_live_start_frame[def::pad::pad_count] = { 0 };
+static uint32_t loop_deferred_live_due_ms[def::pad::pad_count] = {};
 static uint16_t loop_deferred_live_layer[def::pad::pad_count] = { 0 };
 static bool soft_snap_pending[(uint8_t)performance_page_t::max][def::pad::pad_count] = {};
 static bool soft_snap_released[(uint8_t)performance_page_t::max][def::pad::pad_count] = {};
@@ -1286,6 +1678,8 @@ static uint16_t urgent_pad_mask = 0;
 static uint8_t dirty_fn_mask = 0;
 static bool dirty_wave = false;
 static bool dirty_header = false;
+static bool dirty_tabs = false;
+static bool menu_visible = false;
 // Retained regions normally follow page changes through short dirty updates.
 // Keep their last confirmed identity so a boot-time async transfer cannot
 // leave a previous page (notably Bass) on the upper surface indefinitely.
@@ -1340,8 +1734,15 @@ struct loop_timeline_dirty_span_t {
 static constexpr uint8_t loop_timeline_dirty_span_max = 8;
 static loop_timeline_dirty_span_t loop_timeline_dirty_spans[loop_timeline_dirty_span_max] = {};
 static uint8_t loop_timeline_dirty_span_count = 0;
-static constexpr const uint32_t sample_move_hold_ms = 390;
 static int sample_move_source_pad = -1;
+struct sample_mix_prompt_t {
+  int source = -1;
+  int target = -1;
+  uint32_t source_revision = 0;
+  uint32_t target_revision = 0;
+  bool active() const { return source >= 0; }
+};
+static sample_mix_prompt_t sample_mix_prompt;
 static performance_page_t sample_move_source_page = performance_page_t::sample;
 // 空Padへ移動した直後だけ、元Padを押したまま移動先をもう一度タップすると
 // 元の位置へ複写できる。Mix後は音の意味が変わるため、この状態には入らない。
@@ -1370,6 +1771,8 @@ static int sample_add_candidate_pad = -1;
 static int sample_add_armed_pad = -1;
 static int sample_add_action_pad = -1;
 static bool sample_add_status_active = false;
+static bool sample_record_fn1_available(void);
+static void cancel_sample_add(bool keep_recording_standby = false);
 // 長押しで確定する操作は、用途ごとに別のUIを持たず共通の小さな進捗表示を
 // 使う。演奏中も波形やタイムラインを隠さず、確定直前だけを明確に伝える。
 enum class hold_progress_kind_t : uint8_t {
@@ -1382,6 +1785,7 @@ enum class hold_progress_kind_t : uint8_t {
   open_menu,
   performance_record,
   performance_record_delete,
+  chop_overwrite,
   post_chop_make_loop,
 };
 static hold_progress_kind_t hold_progress_kind = hold_progress_kind_t::none;
@@ -1395,51 +1799,31 @@ static uint8_t hold_progress_drawn_percent = 255;
 static bool hold_progress_static_drawn = false;
 static bool hold_progress_needs_redraw = false;
 static constexpr uint8_t fx_param_count = 6;
-static constexpr uint8_t fx_tempo_index = 0;
 static constexpr uint8_t fx_filter_index = 1;
 static constexpr uint8_t fx_gater_index = 2;
 static constexpr uint8_t fx_crusher_index = 3;
 static constexpr uint8_t fx_repeat_index = 4;
 static constexpr uint8_t fx_delay_index = 5;
 static constexpr uint8_t fx_tape_stop_index = 6;
-static uint8_t fx_selected = 0;
+static uint8_t fx_selected = fx_filter_index;
 // Filter opens at a clearly audible medium low-pass; Gater/Crusher start at
 // an obvious centre effect; Delay defaults to 2 Grid.
 static int8_t fx_param[fx_param_count] = { 0, -25, 50, 50, 0, 1 };
 static bool fx_touch_screen_pressed = false;
 static uint8_t fx_target_mask = sampler_audio_t::fx_target_live;
 static uint8_t fx_target_pending_mask = 0;
-static bool fx_speed_active = false;
-static bool fx_speed_pressed = false;
-static uint16_t fx_speed_ratio_current_q8 = 256;
-static uint16_t fx_speed_ratio_target_q8 = 256;
-static uint32_t fx_speed_last_msec = 0;
-static constexpr uint32_t fx_speed_ramp_msec = 240;
-static bool fx_speed_returning = false;
-static bool fx_speed_reference_active = false;
-static uint32_t fx_speed_reference_origin_msec = 0;
-static uint32_t fx_speed_reference_origin_pos_ms = 0;
-static uint32_t fx_speed_reference_length_ms = 0;
-static uint32_t fx_speed_return_started_msec = 0;
-static uint32_t fx_speed_return_duration_msec = 0;
-static constexpr uint32_t background_resync_skip_ms = 12;
-static constexpr uint32_t background_resync_tolerance_ms = 2;
-// A speed ramp uses two schedulers (audio frames and loop milliseconds).
-// Re-align the Audio Beat once at the next musical cycle boundary to erase any
-// fractional-frame difference accumulated during that ramp.
-static volatile bool audio_beat_resync_pending = false;
+// A PCM loop can have a fractional-millisecond duration. The transport is
+// millisecond based, so a narrow tolerance eventually seeks an otherwise
+// seamless voice at a cycle boundary. Correct only meaningful divergence.
+static constexpr uint32_t background_resync_tolerance_ms = 8;
 // Master Scratch reads a short dry final-mix history. Every transport and
 // voice keeps advancing underneath, so release can crossfade straight home.
 static volatile bool master_scratch_active = false;
-static volatile bool master_scratch_return_pending = false;
-static int16_t master_scratch_rate_q8 = 256;
-static int16_t master_scratch_target_q8 = 256;
-static int16_t master_scratch_ramp_from_q8 = 256;
-static uint32_t master_scratch_ramp_started_msec = 0;
-static uint32_t master_scratch_gesture_until_msec = 0;
-static bool master_scratch_rejoin_after_stop = false;
-static constexpr const uint32_t master_scratch_ramp_msec = 70;
-static constexpr const uint32_t master_scratch_gesture_msec = 105;
+enum class master_scratch_phase_t : uint8_t { idle, outward, returning, neutral };
+static master_scratch_phase_t master_scratch_phase = master_scratch_phase_t::idle;
+static uint32_t master_scratch_neutral_until_msec = 0;
+static int8_t master_scratch_outward_direction = 0;
+static constexpr const uint32_t master_scratch_neutral_hold_msec = 60;
 static bool loop_repeat_armed = false;
 static bool loop_repeat_running = false;
 static uint32_t loop_repeat_release_confirm_msec = 0;
@@ -1458,7 +1842,6 @@ static int8_t fx_index_for_pad_number(uint8_t number)
   if (number == 6) { return fx_gater_index; }
   if (number == 7) { return fx_crusher_index; }
   if (number == 8) { return fx_delay_index; }
-  if (number == 11) { return fx_tempo_index; }
   if (number == 12) { return fx_tape_stop_index; }
   return -1;
 }
@@ -1467,6 +1850,7 @@ static constexpr size_t loop_repeat_option_count = sizeof(loop_repeat_half_steps
 static constexpr const char* whole_sample_repeat_label = "Whole Sample";
 enum class pad_repeat_mode_t : uint8_t { none, grid, half_grid };
 static pad_repeat_mode_t pad_repeat_mode = pad_repeat_mode_t::none;
+static uint32_t pad_repeat_start_msec[def::pad::pad_count] = {};
 static uint32_t pad_repeat_next_msec[def::pad::pad_count] = { 0 };
 static uint16_t pad_repeat_active_mask = 0;
 // ループ再生中は実時間ではなくトランスポート上の拍位置を次回発音に使う。
@@ -1499,11 +1883,7 @@ static bool sample_grid_loop_transport_locked[def::pad::pad_count] = { false };
 static uint32_t sample_grid_loop_next_pos_ms[def::pad::pad_count] = { 0 };
 static uint16_t sample_grid_loop_phase_half_step[def::pad::pad_count] = { 0 };
 static int play_focus_pad = -1;
-static int sample_browser_preview_trigger = -1;
-static int8_t shared_sample_assign_pad = -1;
-static performance_page_t shared_sample_assign_page = performance_page_t::sample;
-enum class sound_pad_release_action_t : uint8_t { none, edit, assign };
-static sound_pad_release_action_t sound_pad_release_action = sound_pad_release_action_t::none;
+static uint8_t synth_sound_selected_pad = 0;
 static constexpr const uint8_t audio_beat_voice = def::pad::pad_count;
 static constexpr const uint8_t menu_preview_voice = def::pad::pad_count + 1;
 static constexpr const uint8_t external_midi_voice_base = def::pad::pad_count + 2;
@@ -1636,25 +2016,25 @@ static bool performance_page_part_muted(performance_page_t page)
   // Touch Play temporarily replaces the selected melodic sequence with a
   // live Kaoss-style performance. It is an ephemeral gate and must not alter
   // the user's stored Mixer/Play Mute state.
-  bool part_muted = loop_page_mute[(uint8_t)page]
+  bool part_muted = loop_part_mute[(uint8_t)page]
                  || (touch_play_active && page == current_page);
   switch (page) {
   case performance_page_t::drum:
-    part_muted = part_muted || mixer_part_muted[(uint8_t)mixer_part_t::beat];
+    part_muted = part_muted || active_mix().muted[(uint8_t)mixer_part_t::beat];
     break;
   case performance_page_t::sample:
     part_muted = part_muted
-              || mixer_part_muted[(uint8_t)mixer_part_t::sampler]
+              || active_mix().muted[(uint8_t)mixer_part_t::sampler]
               || menu_beat_preview_sampler_muted;
     break;
   case performance_page_t::melody:
-    part_muted = part_muted || mixer_part_muted[(uint8_t)mixer_part_t::melody];
+    part_muted = part_muted || active_mix().muted[(uint8_t)mixer_part_t::melody];
     break;
   case performance_page_t::bass:
-    part_muted = part_muted || mixer_part_muted[(uint8_t)mixer_part_t::bass];
+    part_muted = part_muted || active_mix().muted[(uint8_t)mixer_part_t::bass];
     break;
   case performance_page_t::chord:
-    part_muted = part_muted || mixer_part_muted[(uint8_t)mixer_part_t::chord];
+    part_muted = part_muted || active_mix().muted[(uint8_t)mixer_part_t::chord];
     break;
   default:
     break;
@@ -1667,6 +2047,7 @@ static bool loop_is_muted(performance_page_t page, uint8_t pad)
   return performance_page_part_muted(page) || loop_mute(page, pad);
 }
 static constexpr const char* sampler_resume_path = "/sampler_resume.json";
+static constexpr const char* sampler_groove_resume_path = "/sampler_groove_resume.json";
 static constexpr const char* sampler_input_config_path = "/sampler_input.bin";
 static constexpr const char* sampler_folder_settings_path = "/sampler_folder_settings.json";
 static constexpr const char* sampler_session_dir = "/sampler/session";
@@ -1709,6 +2090,7 @@ static uint8_t part_volume_step_from_percent(uint8_t percent)
 }
 
 struct audio_beat_t {
+  bool auto_trim = false;
   int16_t* pcm = nullptr;
   uint32_t frames = 0;
   uint32_t sample_rate = sampler_audio_t::sample_rate;
@@ -1717,6 +2099,7 @@ struct audio_beat_t {
   // Keep-current-tempo Beat loading changes transport duration without
   // allocating a second long PCM buffer.
   uint16_t tempo_q8 = 256;
+  uint16_t source_bpm_x100 = 0;
   uint32_t fitted_length_msec = 0;  // 0 = native PCM duration x repeats
   char name[24] = { 0 };
   char file_path[80] = { 0 };
@@ -1751,6 +2134,16 @@ static bool synth_menu_preview_note_active = false;
 static bool synth_menu_preview_uses_amy = false;
 static bool synth_menu_preview_sample_active = false;
 static uint32_t synth_menu_preview_stop_msec = 0;
+struct midi_bass_preview_t {
+  std::vector<parsed_beat_pattern_t::bass_note_t> notes;
+  size_t next = 0;
+  uint32_t end = 0;
+  int8_t pad = -1;
+};
+static midi_bass_preview_t midi_bass_preview;
+static uint32_t midi_preview_start = 0;
+// Low bits record whether the request started audio and still owns the voice.
+static std::atomic<uint32_t> web_preview_result{0};
 // SOUND Fn1 uses the menu audition voice so preview never steals a Pad voice
 // from the running sequencer. This flag owns only the control-surface state.
 static bool sound_page_preview_active = false;
@@ -1819,7 +2212,6 @@ static performance_page_t grid_cache_page[grid_cache_count] = {
 
 static void loop_repeat_set_active(bool active);
 static uint32_t loop_repeat_width_ms(void);
-static uint32_t loop_next_quantize_pos_ms(uint32_t pos_ms);
 static uint32_t loop_repeat_grid_pos_ms(uint32_t index, uint32_t length_ms,
                                         uint32_t steps, bool half_grid,
                                         uint8_t swing_amount);
@@ -1831,6 +2223,8 @@ static void page_selector_move(int delta);
 static void service_page_pitch_bends(uint32_t now);
 static void set_page_pitch_bend_lever(bool down, bool pressed);
 static void cancel_live_pitch_bend_levers(void);
+static void handle_performance_lever_control(uint32_t mask, bool pressed);
+static void release_assigned_local_controls(void);
 static void set_page_pitch_bend_range(performance_page_t page, pitch_bend_range_t range);
 static void apply_sam_pitch_bend_range(performance_page_t page);
 static void apply_page_pitch_bend(performance_page_t page);
@@ -1850,11 +2244,16 @@ static void draw_all(void);
 static bool ui_async_display_busy(void);
 static void restore_performance_surface_from_cache(void);
 static void draw_wave(void);
+static void draw_synth_sound_details(M5Canvas& canvas);
+static void draw_synth_sound_pad(m5gfx::LovyanGFX& d, uint8_t number, int x, int y);
+static uint32_t synth_sound_pad_led(uint8_t number);
+static void preview_synth_tone(uint8_t program, bool part_sound, performance_page_t part);
 static void draw_live_wave_frame(void);
 static void service_wifi_setup_qr(void);
 static void service_wifi_setup_result(void);
 static void service_wifi_radio_start(void);
 static void draw_wifi_qr_preparing(void);
+static void draw_web_manual_qr(void);
 static void suspend_performance_ui_arena(void);
 static void request_performance_ui_arena_resume(void);
 static void service_performance_ui_arena(uint32_t now);
@@ -1878,15 +2277,23 @@ static void service_sampler_web_command(void);
 static bool ensure_sampler_sd_dirs(void);
 static void load_sampler_folder_settings(void);
 static void save_sampler_folder_settings(void);
+static void load_sampler_groove_resume(void);
+static void save_sampler_groove_resume(void);
 static void load_builtin_samples(void);
-static bool load_builtin_beat_pattern(uint8_t preset);
+static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events = 0);
 static bool select_builtin_beat_kit(beat_drum_kit_t kit);
 static bool start_new_pattern_beat(void);
-static bool clear_beat_pattern(void);
+static void answer_loop_clear(bool confirm);
 static void clear_rec_data(void);
-static void set_beat_repeat(uint8_t repeats);
+static void set_beat_repeat(uint8_t repeats, bool keep_grid = false);
 static uint16_t infer_pattern_bpm_x2(uint32_t base_length_msec);
 static bool apply_pattern_tempo_bpm_x2(uint16_t requested_bpm_x2);
+static bool begin_pending_tempo_scope(uint16_t original_bpm_x2,
+                                      uint32_t original_length_msec);
+static bool apply_pending_tempo_change_to_all_sections(void);
+static void finish_pending_tempo_scope(bool all_sections);
+static void begin_tempo_pitch_lock(void);
+static void cancel_pending_tempo_scope(void);
 static bool apply_pattern_tempo_multiplier(bool double_speed);
 static bool apply_beat_speed_multiplier(bool double_speed);
 static bool apply_beat_time_multiplier(bool double_time);
@@ -1897,9 +2304,31 @@ static void tap_tempo_adjust(int delta);
 static void tap_tempo_hit(uint32_t now);
 static void tap_tempo_toggle_preview(void);
 static bool tap_tempo_stop_playback(void);
-static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern);
-static bool load_midi_beat_file(const char* path, const char* display_name);
-static bool play_menu_pattern_preview(const char* source);
+// Zero selects the existing GM map. Other entries are MIDI note numbers.
+static constexpr uint8_t midi_beat_start_notes[] = { 0, 24, 36, 48, 60 };
+struct midi_beat_selection_t {
+  int drum_track = -1;
+  int drum_channel = -1;
+  int bass_track = -1;
+  uint32_t start_bar = 1;
+  uint8_t bars = 0; // Legacy import uses the entire MIDI file.
+  int melody_track = -1, melody_channel = -1;
+  int chord_track = -1, chord_channel = -1;
+  bool has_arp() const { return melody_track >= 0 || chord_track >= 0; }
+};
+#include "sampler_midi_settings.inl"
+static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,
+                                uint8_t start_note = 0, bool* used_notes = nullptr,
+                                bool* has_channel_10 = nullptr, int bass_channel = -1,
+                                const midi_beat_selection_t& selection = {},
+                                midi_file_settings_t* saved = nullptr);
+static bool load_midi_beat_file(const char* path, const char* display_name,
+                                uint8_t start_note = 0, bool* skipped_notes = nullptr,
+                                int bass_channel = -1, size_t retained_events = 0,
+                                const midi_beat_selection_t& selection = {});
+static bool play_menu_pattern_preview(const char* source, uint8_t start_note = 0,
+                                      int bass_channel = -2, bool web = false,
+                                      const midi_beat_selection_t& selection = {});
 static void clear_active_beat(void);
 static bool load_builtin_audio_beat(const char* builtin_id);
 static bool load_builtin_sample_to_pad(uint8_t pad, const char* builtin_id,
@@ -1920,11 +2349,11 @@ static bool load_beat_kit_file(const char* path);
 static bool load_project_file(const char* path);
 static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path, bool allow_sd_assets = true);
 static bool load_resume_kit(void);
-static void save_resume_kit(void);
+static bool save_resume_kit(void);
 static void reset_builtin_kit(void);
 static void reset_builtin_sample_kit(void);
-static bool reset_default_or_builtin_kit(void);
-static void load_factory_start_project(void);
+static bool reset_factory_sample_kit(void);
+static bool load_factory_start_project(void);
 static void reset_sampler_sd_folder_selection(void);
 static void invalidate_sampler_sd_views(void);
 static const char* sampler_sd_busy_reason(void);
@@ -1933,22 +2362,27 @@ static void load_sampler_sd(void);
 static void service_sampler_sd_error(void);
 static void draw_sd_safe_remove_screen(void);
 static void process_encoder_value(uint8_t encoder, uint32_t value);
+static void process_encoder_delta(uint8_t encoder, int8_t delta);
 static bool load_audio_to_pad(uint8_t pad, const char* path, const char* display_name,
-                              char* error, size_t error_len, bool beat_target = false);
+                              char* error, size_t error_len, bool beat_target = false,
+                              bool keep_beat_events = false);
 static void prepare_pad_for_new_sample(uint8_t pad);
 static void clear_pad_sample(uint8_t pad, bool remove_loop_events);
 static void clear_sound_pad_sample(performance_page_t page, uint8_t pad,
                                    bool remove_loop_events);
 static void clear_all_pad_samples(void);
-static bool load_audio_beat_file(const char* path, const char* display_name);
+static bool load_audio_beat_file(const char* path, const char* display_name,
+                                 bool auto_trim = true, bool reuse_preview = false);
 static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* display_name,
                                         const char* file_path, uint8_t loop_repeats,
                                         bool auto_detect_key);
 static uint8_t* temp_alloc(size_t bytes);
-static void clear_menu_preview(void);
+static void clear_menu_preview(bool keep_beat = false);
+static void stop_web_beat_preview();
 static void release_menu_ktsynth_preview(void);
 static bool play_sound_page_preview(void);
 static bool play_menu_audio_preview(const char* path, uint32_t max_ms);
+static bool start_menu_audio_beat(const char* path);
 static bool play_menu_builtin_preview(const char* builtin_id, uint32_t max_ms);
 static bool play_menu_builtin_background_preview(const char* builtin_id, uint32_t max_ms);
 static bool decode_menu_ktsynth_preview(const uint8_t* data, size_t size,
@@ -1960,6 +2394,7 @@ static bool is_audio_file_name(const std::string& name);
 static bool is_sampler_file_name(const std::string& name);
 static void select_synth_file(void);
 static const sample_source_t* find_builtin_sample_source(const char* name);
+static std::string builtin_drum_display_name(const sample_source_t& source);
 static const ktsynth_source_t* find_builtin_ktsynth_source(const char* name);
 static bool load_builtin_ktsynth(uint8_t synth_index,
                                  const ktsynth_source_t& source);
@@ -1972,11 +2407,20 @@ static void clear_audio_beat(void);
 static void play_audio_beat_at(uint32_t pos_ms);
 static void stop_audio_beat(void);
 static void loop_reset_recording_state(void);
+static void update_loop_layer_sequence(void);
 static void loop_reset_recording_state_if_empty(void);
+static void reset_loop_sections_to_one(void);
+static void request_loop_section(int direction);
+enum class loop_section_add_mode_t : uint8_t { duplicate_current, blank };
+static bool add_loop_section(loop_section_add_mode_t mode);
+static bool request_delete_loop_section(void);
+static void commit_pending_loop_section_at_boundary(void);
 static void cancel_recording_standby(void);
 static void finish_pad_recording(void);
-static void stop_all_audio(bool reset_mixer = true);
+static void stop_all_audio(void);
 static void save_loop_as_bgm(void);
+static void set_part_pattern(performance_page_t part);
+static void delete_part_pattern(performance_page_t part);
 static bool make_beat_from_sample_pad(uint8_t pad);
 static void correct_chop_source_range(const sample_slot_t& source,
                                       uint32_t* start, uint32_t* end);
@@ -2040,7 +2484,7 @@ static size_t compact_sample_assets_now(bool restore_synth_cache);
 static void service_sample_asset_compaction(uint32_t now);
 static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_flags = -1,
                               bool live_performance = false,
-                              uint8_t velocity = beat_velocity_default);
+                              uint8_t velocity = beat_velocity_default, uint8_t midi_note = 0xFF, bool use_velocity = false);
 static void trigger_beat_pad(uint8_t pad, bool live_performance,
                              uint8_t velocity = beat_velocity_default);
 static void stop_beat_voices(bool include_live = true);
@@ -2060,7 +2504,7 @@ static void hold_progress_bounds(int* x, int* y, int* w, int* h);
 static void service_hold_progress(uint32_t now);
 static void hold_progress_bounds(int* x, int* y, int* w, int* h);
 static void wait_ui_dirty_transfers(void);
-static void release_other_bass_notes(uint8_t selected_pad);
+static void release_other_mono_notes(performance_page_t page, uint8_t selected_pad);
 static void cancel_sample_move(void);
 static void dismiss_post_chop_prompt(bool redraw = true);
 static bool apply_post_chop_make_loop(void);
@@ -2069,7 +2513,7 @@ static void pad_release(int pad);
 static void set_mode(sampler_mode_t mode);
 static void set_performance_page(performance_page_t page);
 static bool page_selector_confirm(bool defer_visual_restore = false);
-static void service_fx_speed(uint32_t now);
+static void move_performance_page(int direction);
 static uint32_t fx_delay_frames(void);
 static void set_master_scratch_lever(int8_t direction, bool pressed);
 static void service_master_scratch(uint32_t now);
@@ -2087,15 +2531,16 @@ static void apply_mixer_part(mixer_part_t part);
 static void mixer_clear_applied_snapshot(void);
 static void apply_all_mixer_parts(void);
 static void set_mixer_part_muted(mixer_part_t part, bool muted);
-static void reset_mixer_mix(void);
+static void apply_mix_changes(const section_mix_t& previous);
 static void apply_mixer_snapshot(uint8_t snapshot);
-static void apply_pending_mixer_snapshot(void);
 static mixer_part_t mixer_part_for_page(performance_page_t page);
 static uint16_t mixer_scaled_volume_q8(mixer_part_t part, uint16_t base_q8);
 static void loop_repeat_update_width_preserving_start(void);
+static void loop_toggle_play(void);
+static void request_wave_draw(void);
 static void enter_edit(int pad);
 static void exit_edit(bool show_processing = false);
-static void repair_pitched_pad_sources(void);
+static bool repair_pitched_pad_sources(void);
 static void trigger_pad(int pad);
 
 //-------------------------------------------------------------------------
@@ -2140,6 +2585,13 @@ struct pad_wave_shape_t {
   bool valid = false;
 };
 static pad_wave_shape_t pad_wave_shape[def::pad::pad_count];
+
+// Device preferences, independent of the current Project and Kits.
+struct pad_label_settings_t {
+  bool sample_name = false;
+  bool beat_name = true;
+};
+static pad_label_settings_t pad_labels;
 // 内蔵Micは32kHzで録音する。高域のアタックを残しつつ、48kHzより録音負荷を抑える。
 static constexpr const uint32_t recording_internal_sample_rate = 32000;
 static constexpr const uint32_t recording_external_sample_rate = sampler_audio_t::sample_rate;
@@ -2153,9 +2605,11 @@ static constexpr const uint32_t recording_chunk_frames = 4096;
 static constexpr const uint32_t external_probe_frames = recording_external_sample_rate / 5;  // 200ms
 static constexpr const uint32_t loop_default_length_ms = 4000;  // 未確定時の表示用
 static constexpr const uint32_t loop_min_length_ms = 250;
-static constexpr const uint32_t audio_beat_max_sec = 8;
+static constexpr const uint32_t audio_beat_max_sec = 20;
+// Per source cycle, before Repeat or subsequent tempo changes.
+static constexpr uint32_t pattern_beat_max_ms = 20000;
 static constexpr const size_t audio_beat_max_wav_file_size =
-  (size_t)sampler_audio_t::sample_rate * 2 /* stereo */ * sizeof(int16_t) * audio_beat_max_sec + 4096;
+  (size_t)sampler_audio_t::sample_rate * 2 /* stereo */ * sizeof(float) * audio_beat_max_sec + 65536;
 static constexpr const uint32_t loop_quantize_step_options[] = { 8, 16, 32, 64, 128 };
 static constexpr const uint32_t loop_del_long_press_ms = 480;
 static constexpr const size_t loop_event_max = 512;
@@ -2247,17 +2701,18 @@ static constexpr const char* const fn_labels[][3] = {
 };
 static constexpr const char* const edit_param_labels[] = {
   "START", "END", "VOLUME", "PITCH", "REPEAT", "HOLD", "REVERSE",
-  "LOOP IN", "LOOP OUT", "RELEASE", "SUSTAIN", "CHOKE", "ATTACK", "TUNE"
+  "LOOP IN", "LOOP OUT", "RELEASE", "SUSTAIN", "CHOKE", "ATTACK", "TUNE",
+  "Beat Point", "BEAT SYNC"
 };
 
 // Pad配色 { 画面通常, 画面押下, LED通常, LED押下 }。
 // 表示番号1〜6/7〜12で、赤・橙・黄・緑・青・紫を繰り返す。
 struct pad_color_t { uint32_t bg; uint32_t bg_hi; uint32_t led; uint32_t led_hi; };
 static constexpr const pad_color_t sample_colors[] = {
-  { 0x702020u, 0xFF5050u, led_from_rgb24(0x702020u), led_from_rgb24(0xFF5050u) },
-  { 0x703020u, 0xFF8040u, led_from_rgb24(0x703020u), led_from_rgb24(0xFF8040u) },
+  { 0x701818u, button_red, led_from_rgb24(0x701818u), led_from_rgb24(button_red) },
+  { 0x704810u, button_orange, led_from_rgb24(0x704810u), led_from_rgb24(button_orange) },
   { 0x707020u, 0xFFFF40u, led_from_rgb24(0x707020u), led_from_rgb24(0xFFFF40u) },
-  { 0x207030u, 0x40FF70u, led_from_rgb24(0x207030u), led_from_rgb24(0x40FF70u) },
+  { 0x187044u, button_green, led_from_rgb24(0x187044u), led_from_rgb24(button_green) },
   { 0x203070u, 0x5080FFu, led_from_rgb24(0x203070u), led_from_rgb24(0x5080FFu) },
   { 0x602080u, 0xC040FFu, led_from_rgb24(0x602080u), led_from_rgb24(0xC040FFu) },
 };
@@ -2265,25 +2720,43 @@ static constexpr const pad_color_t empty_color =
   { 0x282830u, 0x484858u, led_from_rgb24(0x282830u), led_from_rgb24(0x484858u) };
 static constexpr const pad_color_t fn_color =
   { 0x303048u, 0x6060A0u, led_rgb(6, 6, 16), led_rgb(64, 64, 160) };
-// FXの役割色。Tempo / Filter / Gater / Crusher / Repeat / Delayの順で、上部パラメーター表示と
-// Padコントロール面の両方に使う。
+// Keep the Filter, Gater and Crusher indices aligned with the audio engine.
 static constexpr uint32_t fx_control_colors[] = {
-  0xF06050u,  // Tempo
+  0,          // Unused
   0x58C8E8u,  // Filter
-  0x70D870u,  // Gater
+  0x58D888u,  // Gater
   0xE078D0u,  // Crusher
   0xF0D050u,  // Repeat
-  0x58D080u,  // Delay
+  0x40D0A0u,  // Delay
 };
 static constexpr uint32_t fx_tape_stop_color = 0xB070E8u;
 
 // Melody / BassのスケールPadは、音階上の役割を色で示す。ルートと
 // 5度はキーが変わっても同じ役割なので、スケール表へ色を持たせず
 // 実際の発音音程から一度だけ組み立ててキャッシュする。
-static constexpr const pad_color_t pitched_root_color =
-  { 0x603808u, 0xFF9A28u, led_from_rgb24(0x603808u), led_from_rgb24(0xFF9A28u) };
-static constexpr const pad_color_t pitched_fifth_color =
-  { 0x382060u, 0xB070FFu, led_from_rgb24(0x382060u), led_from_rgb24(0xB070FFu) };
+// Precomputed on the RGB565 grid. Each hue follows the same CIE L*
+// ramp (9 to 49), with white text contrast above 4.5:1. Keep the original
+// highlight for the outline, active LEDs and piano roll.
+struct pitched_palette_t {
+  uint32_t highlight;
+  uint32_t background[def::pad::pad_count];
+};
+static constexpr pitched_palette_t pitched_root = { button_red, {
+  0x310C10u, 0x420C10u, 0x521010u, 0x5A1819u, 0x6B1819u, 0x7B1C19u,
+  0x8C1C21u, 0x9C2021u, 0xAD2429u, 0xBD2829u, 0xCE2D29u, 0xDE2D31u,
+} };
+static constexpr pitched_palette_t pitched_fifth = { 0xB070FFu, {
+  0x211431u, 0x29183Au, 0x31204Au, 0x3A2852u, 0x422D63u, 0x523173u,
+  0x5A3984u, 0x63418Cu, 0x6B499Cu, 0x7B4DADu, 0x8455BDu, 0x8C5DCEu,
+} };
+static constexpr pitched_palette_t pitched_melody = { 0x52B29Au, {
+  0x101C19u, 0x102421u, 0x102D29u, 0x193531u, 0x213D3Au, 0x214542u,
+  0x215142u, 0x29594Au, 0x31615Au, 0x316D5Au, 0x3A756Bu, 0x3A826Bu,
+} };
+static constexpr pitched_palette_t pitched_bass = { 0x5288C4u, {
+  0x101C21u, 0x192031u, 0x19283Au, 0x21314Au, 0x213952u, 0x294163u,
+  0x31496Bu, 0x315573u, 0x3A5D84u, 0x3A6594u, 0x426D9Cu, 0x4A75ADu,
+} };
 static pad_color_t pitched_pad_colors[(uint8_t)performance_page_t::max][def::pad::pad_count];
 struct pitched_pad_palette_state_t {
   uint8_t scale = 0xFF;
@@ -2325,26 +2798,17 @@ static void refresh_pitched_pad_palette(performance_page_t page)
   auto& state = pitched_pad_palette_state[page_index];
   if (state.valid && state.scale == scale && state.key == key) { return; }
 
-  const uint32_t page_color = performance_page_colors[page_index];
-  // 役割を持たない音は少し無彩色寄りにして、橙のRootと紫の5度を
-  // ひと目で拾えるようにする。これはScale/Key変更時だけ実行する。
-  const uint32_t gray = (((page_color >> 16) & 0xFF)
-                       + ((page_color >> 8) & 0xFF)
-                       + (page_color & 0xFF)) / 3;
-  const uint32_t bright = ((((page_color >> 16) & 0xFF) * 3 + gray) / 4) << 16
-                        | ((((page_color >> 8) & 0xFF) * 3 + gray) / 4) << 8
-                        | (((page_color & 0xFF) * 3 + gray) / 4);
-  const uint32_t dim = darken_rgb24(bright, 2);
-  const pad_color_t scale_color = {
-    dim, bright, led_from_rgb24(dim), led_from_rgb24(bright)
-  };
+  const auto& base = page == performance_page_t::melody ? pitched_melody : pitched_bass;
   const uint8_t fifth = (key + 7) % 12;
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
     const uint8_t display_index = pad_display_number(pad) - 1;
     const uint8_t pitch_class = (sampler_scale_notes[scale][display_index] + key) % 12;
-    pitched_pad_colors[page_index][pad] = pitch_class == key ? pitched_root_color
-      : pitch_class == fifth ? pitched_fifth_color
-      : scale_color;
+    const auto& palette = pitch_class == key ? pitched_root
+                        : pitch_class == fifth ? pitched_fifth : base;
+    const uint32_t bg = palette.background[display_index];
+    pitched_pad_colors[page_index][pad] = {
+      bg, palette.highlight, led_from_rgb24(bg), led_from_rgb24(palette.highlight)
+    };
   }
   state = { scale, key, true };
 }
@@ -2363,31 +2827,31 @@ static bool sample_is_synth_eligible(uint8_t pad)
       && !sampler_pool_t::slot[pad].isChopSlice();
 }
 
-static bool synth_sound_chop_unavailable(int pad)
+static bool synth_sound_surface_active()
 {
-  return pad >= 0 && pad < (int)def::pad::pad_count
-      && current_mode == sampler_mode_t::mode_sound
-      && (current_page == performance_page_t::melody
-       || current_page == performance_page_t::bass
-       || current_page == performance_page_t::chord)
-      && sampler_pool_t::slot[pad].isValid()
-      && sampler_pool_t::slot[pad].isChopSlice();
+  return current_mode == sampler_mode_t::mode_sound
+      && (current_page == performance_page_t::bass
+       || current_page == performance_page_t::melody
+       || current_page == performance_page_t::chord);
+}
+
+static bool sample_edit_requires_stopped_loop(uint8_t number)
+{
+  return number == 1 || number == 3 || number == 4 || number == 8;
 }
 
 static bool chop_edit_control_locked(const sample_slot_t& slot, uint8_t number,
                                      bool synth_page, bool chop_page)
 {
   if (!slot.isChopSlice()) { return false; }
-  if (chop_page) { return true; }
-  if (synth_page) { return number != 8; }  // Back remains available.
+  if (chop_page || synth_page) { return true; }
   switch (number) {
   case 1:   // nested Chop
-  case 2:   // Choke is fixed ON
+  case 2:   // Synth editor
   case 7:   // Reverse invalidates Beat Anchor
-  case 8:   // Synth editor
+  case 8:   // Choke is fixed ON
   case 9:   // Start
   case 10:  // End
-  case 12:  // Pitch changes Slice duration
     return true;
   default:
     return false;
@@ -2397,7 +2861,7 @@ static bool chop_edit_control_locked(const sample_slot_t& slot, uint8_t number,
 static bool chop_edit_parameter_locked(const sample_slot_t& slot, uint8_t parameter)
 {
   if (!slot.isChopSlice()) { return false; }
-  return parameter != 2 && parameter != 4 && parameter != 5;
+  return parameter != 2 && parameter != 3 && parameter != 4 && parameter != 5 && parameter != 14;
 }
 
 static int button_to_fn(int btn) {  // Fn番号 (0=上段) / -1:Fn以外
@@ -2413,7 +2877,6 @@ static uint8_t fn_to_button(uint8_t fn) {
 // LED制御
 
 static const pad_color_t& pad_colors(int pad) {
-  if (synth_sound_chop_unavailable(pad)) { return empty_color; }
   if (current_page == performance_page_t::melody || current_page == performance_page_t::bass) {
     refresh_pitched_pad_palette(current_page);
     return pitched_pad_colors[(uint8_t)current_page][pad];
@@ -2457,6 +2920,9 @@ static const sample_slot_t& edit_sample_slot_const(void)
 
 static bool pad_highlighted(int pad) {
   return pads[pad].pressed || pads[pad].playing_shown || recording_pad == pad || edit_pad == pad
+      || (has_pattern_play(current_page) && !free_play_for(current_page) && part_pattern[(int)current_page].has_saved_phrase && loop_playing
+       && (current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_rec)
+       && part_pattern[(int)current_page].active_root == pad)
       || sample_move_source_pad == pad || sample_move_copy_source_pad == pad
       || sample_add_armed_pad == pad || sample_add_action_pad == pad;
 }
@@ -2464,6 +2930,18 @@ static bool pad_highlighted(int pad) {
 static uint32_t pad_off_background(const pad_color_t& color)
 {
   return scale_rgb24(color.bg_hi, 3, 8);
+}
+
+static uint32_t performance_pad_background(const pad_color_t& color)
+{
+  return current_page == performance_page_t::melody || current_page == performance_page_t::bass
+      ? color.bg : pad_off_background(color);
+}
+
+static bool synth_pad_assignment_matches(performance_page_t page, uint8_t pad)
+{
+  const auto& settings = page_settings(page);
+  return settings.source == synth_tone_source_t::pad && settings.pad == pad;
 }
 
 // The display and button LEDs share the same logical RGB source.  The
@@ -2474,10 +2952,11 @@ static uint32_t edit_pad_background(int pad)
 {
   const uint8_t number = pad_display_number((uint8_t)pad);
   const auto& edited = edit_sample_slot_const();
-  if (chop_edit_control_locked(edited, number, edit_synth_page, edit_chop_page)) {
+  if (edit_timing_page && number == 7 && edited.isChopSlice()) { return 0x18181Eu; }
+  if (!edit_timing_page && chop_edit_control_locked(edited, number, edit_synth_page, edit_chop_page)) {
     // Choke remains visibly enabled because Chop timing always requires it.
-    if (!edit_synth_page && !edit_chop_page && number == 2) {
-      return scale_rgb24(0xFF8060u, 2, 9);
+    if (!edit_synth_page && !edit_chop_page && number == 8) {
+      return scale_rgb24(button_orange, 2, 9);
     }
     return 0x101014u;
   }
@@ -2488,12 +2967,29 @@ static uint32_t edit_pad_background(int pad)
   bool assigned = false;
   bool enabled = false;
   bool focused = false;
-  bool menu_back = false;
-  if (edit_chop_page) {
+  if (edit_timing_page) {
+    if (number == 3) {
+      accent = 0xE8C040u;
+      assigned = true;
+      enabled = edited.beatAnchorValid();
+      focused = edit_param == 14;
+    } else if (speed_button(number)) {
+      accent = speed_color;
+      assigned = true;
+      focused = edited.speed_percent == speed_button(number);
+    } else if (number == 7) {
+      accent = 0x50C8D8u;
+      assigned = true;
+      enabled = edited.beat_sync_enabled;
+    } else if ((number == 9 || number == 10) && edited.isChopSlice()) {
+      if (!chop_edge_editable((uint8_t)edit_pad, number == 9)) { return 0x18181Eu; }
+      accent = number == 9 ? edit_start_color : edit_end_color;
+      assigned = true;
+      focused = edit_param == (number == 9 ? edit_param_slice_start : edit_param_slice_end);
+    }
+  } else if (edit_chop_page) {
     switch (number) {
-    case 1: accent = 0x70D8FFu; assigned = true; enabled = edit_chop_fit_mode == chop_fit_mode_t::fit_bgm; break;
-    case 2: accent = 0xA0A8B8u; assigned = true; enabled = edit_chop_fit_mode == chop_fit_mode_t::keep_speed; break;
-    case 4: accent = 0xFFB050u; assigned = true; enabled = edit_chop_count_mode == chop_count_mode_t::tap_cut; focused = edit_chop_tap_cut_active; break;
+    case 4: accent = 0xFFBC40u; assigned = true; enabled = edit_chop_count_mode == chop_count_mode_t::tap_cut; focused = edit_chop_tap_cut_active; break;
     case 5: accent = 0xF0C050u; assigned = true; enabled = edit_chop_count_mode == chop_count_mode_t::four; break;
     case 6: accent = 0xF0C050u; assigned = true; enabled = edit_chop_count_mode == chop_count_mode_t::eight; break;
     case 7: accent = 0xF0C050u; assigned = true; enabled = edit_chop_count_mode == chop_count_mode_t::twelve; break;
@@ -2505,64 +3001,65 @@ static uint32_t edit_pad_background(int pad)
     case 1:
       accent = performance_page_colors[(uint8_t)performance_page_t::melody];
       assigned = true;
-      enabled = melody_settings.source == synth_tone_source_t::pad && melody_settings.pad == (uint8_t)edit_pad;
+      enabled = synth_pad_assignment_matches(performance_page_t::melody, (uint8_t)edit_pad);
       break;
     case 2:
       accent = performance_page_colors[(uint8_t)performance_page_t::chord];
       assigned = true;
-      enabled = chord_settings.source == synth_tone_source_t::pad && chord_settings.pad == (uint8_t)edit_pad;
+      enabled = synth_pad_assignment_matches(performance_page_t::chord, (uint8_t)edit_pad);
       break;
     case 3:
       accent = performance_page_colors[(uint8_t)performance_page_t::bass];
       assigned = true;
-      enabled = bass_settings.source == synth_tone_source_t::pad && bass_settings.pad == (uint8_t)edit_pad;
+      enabled = synth_pad_assignment_matches(performance_page_t::bass, (uint8_t)edit_pad);
       break;
-    case 4: accent = 0x70B8FFu; assigned = true; focused = edit_param == 12; break;
-    case 5: accent = 0xC090FFu; assigned = true; focused = edit_param == 13; break;
-    case 8: accent = 0xFFD0D0u; assigned = enabled = menu_back = true; break;
+    case 5: accent = 0x70B8FFu; assigned = true; focused = edit_param == 12; break;
+    case 6: accent = button_orange; assigned = true; focused = edit_param == 9; break;
+    case 7: accent = 0xC090FFu; assigned = true; focused = edit_param == 13; break;
     case 9: accent = 0x80E0B0u; assigned = true; enabled = sustain_ready; focused = edit_param == 10; break;
     case 10: accent = 0x50D8D0u; assigned = true; focused = edit_param == 7; break;
     case 11: accent = 0x50D8D0u; assigned = true; focused = edit_param == 8; break;
-    case 12: accent = 0xF0A050u; assigned = true; focused = edit_param == 9; break;
     default: break;
     }
   } else {
     switch (number) {
-    case 1: accent = 0xF0C050u; assigned = true; break;
-    case 2: accent = 0xFF8060u; assigned = true; enabled = edited.choke_enabled; focused = edit_param == 11; break;
-    case 4: accent = 0xFF6060u; assigned = true; break;
+    case 1: accent = 0xF0C050u; assigned = edit_source_page != performance_page_t::drum; break;
+    case 2: accent = 0x50D8D0u; assigned = edit_source_page != performance_page_t::drum; enabled = sustain_ready; break;
+    case 3: accent = 0xE8C040u; assigned = edit_source_page != performance_page_t::drum; break;
+    case 4: accent = button_red; assigned = true; break;
     case 5: accent = 0x50C8D8u; assigned = true; enabled = edited.hold_enabled; focused = edit_param == 5; break;
     case 6: accent = 0xF0C050u; assigned = true; enabled = edited.loop_enabled; focused = edit_param == 4; break;
     case 7: accent = 0xD080E0u; assigned = true; enabled = edited.reverse; focused = edit_param == 6; break;
-    case 8: accent = 0x50D8D0u; assigned = true; enabled = sustain_ready; break;
-    case 9: accent = 0xFF7050u; assigned = true; focused = edit_param == 0; break;
+    case 8: accent = button_orange; assigned = true; enabled = edited.choke_enabled; focused = edit_param == 11; break;
+    case 9: accent = edit_start_color; assigned = true; focused = edit_param == 0; break;
     case 10: accent = 0x50A0FFu; assigned = true; focused = edit_param == 1; break;
-    case 11: accent = 0x60E080u; assigned = true; focused = edit_param == 2; break;
+    case 11: accent = button_green_label; assigned = true; focused = edit_param == 2; break;
     case 12: accent = 0xB080FFu; assigned = true; focused = edit_param == 3; break;
     default: break;
     }
   }
   const bool active = focused || pads[pad].pressed;
-  if (menu_back) { return 0x483030u; }
   if (!assigned) { return 0x18181Eu; }
   return scale_rgb24(accent, active ? 3 : enabled ? 2 : 1, active ? 8 : enabled ? 9 : 7);
 }
 
 static uint32_t pad_led_surface_color(int pad)
 {
-  const auto& color = pad_colors(pad);
   if (edit_pad >= 0) { return edit_pad_background(pad); }
+  if (synth_sound_surface_active()) { return synth_sound_pad_led(pad_display_number(pad)); }
+  const auto& color = pad_colors(pad);
   if (current_mode == sampler_mode_t::mode_fx) {
     const uint8_t number = pad_display_number((uint8_t)pad);
     if (mixer_active) {
       const mixer_part_t mapped = mixer_part_for_pad_number(number);
       if (mapped != mixer_part_t::count) {
         const uint8_t part = (uint8_t)mapped;
-        return mixer_part_muted[part] ? 0x141418u : scale_rgb24(mixer_part_colors[part], 1, 5);
+        return active_mix().muted[part] ? 0x141418u : scale_rgb24(mixer_part_colors[part], 1, 5);
       }
       if (number >= 9 && number <= 12) {
-        return mixer_applied_snapshot == (int8_t)(number - 9) ? 0x80D0FFu : 0x08080Cu;
+        return active_mix().scene == (int8_t)(number - 9) ? 0x80D0FFu : 0x08080Cu;
       }
+      if (number == 8) { return loop_section_count > 1 ? mixer_apply_bg : 0x08080Cu; }
       return pad_off_background(color);
     }
     if (number >= 1 && number <= 4) {
@@ -2578,7 +3075,6 @@ static uint32_t pad_led_surface_color(int pad)
                                                         : fx_target_mask;
       return fx_target_group_enabled(shown_mask, bit) ? 0x503868u : 0x0C0810u;
     }
-    if (number == 11) { return fx_pad_active == pad ? fx_control_colors[fx_tempo_index] : 0x18181Eu; }
     if (number == 12) { return fx_pad_active == pad ? fx_tape_stop_color : 0x18181Eu; }
     return pad_off_background(empty_color);
   }
@@ -2590,17 +3086,7 @@ static uint32_t pad_led_surface_color(int pad)
     return (pads[pad].pressed || playing) ? scale_rgb24(accent, 3, 8)
                                           : scale_rgb24(accent, 1, 8);
   }
-  return pad_highlighted(pad) || pad_repeat_next_msec[pad] ? color.bg_hi : pad_off_background(color);
-}
-
-static bool fn_modifier_hint(int fn)
-{
-  if (!fn_modifier_hint_visible || edit_pad >= 0) { return false; }
-  return fn == 1
-      && (current_mode == sampler_mode_t::mode_sound
-       || current_mode == sampler_mode_t::mode_play)
-      && (current_page == performance_page_t::sample
-       || current_page == performance_page_t::drum);
+  return pad_highlighted(pad) || pad_repeat_next_msec[pad] ? color.bg_hi : performance_pad_background(color);
 }
 
 static void update_pad_led(int pad) {
@@ -2608,21 +3094,64 @@ static void update_pad_led(int pad) {
     led_from_rgb24(pad_led_surface_color(pad)));
 }
 
+static constexpr const uint32_t menu_ok_label_color = 0x98FFDCu;
+static constexpr const uint32_t menu_ok_bg = 0x24483Cu;
+static constexpr uint32_t menu_back_label_color = 0xB8EAFFu;
+static constexpr uint32_t menu_back_bg = 0x143C78u;
+static constexpr uint32_t menu_exit_label_color = 0xFFD0D0u;
+static constexpr uint32_t menu_exit_bg = 0x601820u;
+static constexpr uint32_t menu_stop_label_color = 0xFF7474u;
+static constexpr uint32_t menu_stop_bg = 0x401818u;
+
+struct fn_action_style_t {
+  const char* label;
+  uint32_t fg;
+  uint32_t bg;
+};
+
+// Resolve the action once for both the LCD and the physical key LEDs.
+// A held button retains its action color even as a new page opens.
+static fn_action_style_t fn_action_style(int fn)
+{
+  if (chop_prompt.active) {
+    if (fn == 0) {
+      if (!chop_prompt.fit) { return { "FIT", 0x73737Cu, 0x18181Eu }; }
+      return { "FIT", chop_tempo_color, 0x103B50u };
+    }
+    if (fn == 1) { return { "KEEP", button_green_label, 0x104436u }; }
+    return { "Back", menu_back_label_color, menu_back_bg };
+  }
+  if (fn == 0) { return {}; }
+  const bool post_chop = post_chop_prompt_active || post_chop_fn2_engaged || post_chop_fn3_engaged;
+  if (post_chop || edit_pad >= 0) {
+    if (fn == 1) {
+      return { !post_chop && edit_chop_page ? "CHOP" : "OK", menu_ok_label_color, menu_ok_bg };
+    }
+    if (post_chop || edit_chop_page || edit_timing_page || edit_synth_page) {
+      return { "Back", menu_back_label_color, menu_back_bg };
+    }
+    return { "Exit", menu_exit_label_color, menu_exit_bg };
+  }
+  if (current_mode == sampler_mode_t::mode_fx && fn == 2 && mixer_active) {
+    return { "Exit", menu_exit_label_color, menu_exit_bg };
+  }
+  return {};
+}
+
 static void update_fn_led(int fn) {
   bool active = fn_pressed[fn];
   if (current_mode == sampler_mode_t::mode_sound && fn == 0
-   && sound_page_preview_active && synth_menu_preview_sample_active) {
+   && sound_page_preview_active) {
     active = true;
   }
-  if (current_mode == sampler_mode_t::mode_fx && fn == 2 && mixer_active) { active = true; }
   if (fn == 1 && (current_page == performance_page_t::melody
                || current_page == performance_page_t::bass
                || current_page == performance_page_t::chord)
       && performance_page_part_muted(current_page)) { active = true; }
   if (fn == 1 && current_page == performance_page_t::music
-   && mixer_part_muted[(uint8_t)mixer_part_t::music]) { active = true; }
-  uint32_t surface = active ? fn_color.bg_hi : fn_color.bg;
-  if (!active && fn_modifier_hint(fn)) { surface = 0x34344Cu; }
+   && active_mix().muted[(uint8_t)mixer_part_t::music]) { active = true; }
+  const auto action = fn_action_style(fn);
+  const uint32_t surface = action.label ? action.bg : active ? fn_color.bg_hi : fn_color.bg;
   kp::system_registry->rgbled_control.setColor(fn_to_button(fn), led_from_rgb24(surface));
 }
 
@@ -2742,13 +3271,213 @@ static uint8_t loop_playback_bucket_for_pos(uint32_t pos_ms)
     ((uint64_t)pos * loop_playback_bucket_count) / length);
 }
 
+static uint32_t transport_bpm_x100()
+{
+  if (!loop_length_fixed) return 0;
+  if (sampler_music_player_t::isPlaying() && music_detected_beat_period_ms) {
+    const uint16_t bpm = sampler_music_player_t::sourceBpmX100();
+    if (bpm) return bpm;
+  }
+  if (beat_format == beat_format_t::audio && audio_beat.isValid()) {
+    if (audio_beat.source_bpm_x100) {
+      return (uint32_t)(((uint64_t)audio_beat.source_bpm_x100 * audio_beat_tempo_q16() + 32768u) >> 16);
+    }
+    const uint32_t cycle = loop_length_msec / std::max<uint8_t>(1, audio_beat.loop_repeats);
+    return infer_pattern_bpm_x2(cycle) * 50u;
+  }
+  return (beat_tempo_bpm_x2 ? beat_tempo_bpm_x2
+                           : infer_pattern_bpm_x2(loop_length_msec)) * 50u;
+}
+
+// Pitch controls voice rate. Compensate it once in the offline render.
+// Only neutral slices can share a render of their entire parent asset.
+static uint32_t stretch_target_frames(const sample_slot_t& slot, uint32_t bpm)
+{
+  if (!slot.isValid() || !slot.asset || !slot.asset->isValid() || slot.sample_rate < 8000
+   || slot.pitch_q8 < 128 || slot.pitch_q8 > 512) { return 0; }
+  if (slot.isChopSlice()) {
+    if (!slot.chop_tempo_q8 || slot.asset->frames < 16) { return 0; }
+  } else if ((!slot.privateRender() && slot.asset->references != 1)
+          || slot.asset->pcm != slot.pcm || slot.frames != slot.asset->frames) { return 0; }
+  const auto ratio = slot.playbackRatio(bpm);
+  if (slot.speed_percent == 100 && slot.pitch_q8 == 256 && ratio.source == ratio.target) { return 0; }
+  const uint32_t frames = slot.renderSourceFrames();
+  if (frames < 16) { return 0; }
+  const uint32_t divisor = ratio.target * 256u;
+  // WSOLA needs at least four output frames even at the shortest trim.
+  return std::max<uint32_t>(4, ((uint64_t)frames * slot.pitch_q8 * ratio.source + divisor / 2) / divisor);
+}
+
+static int stretch_preferred_pad = -1;
+
+struct tempo_lock_t {
+  uint32_t bpm = 0;
+  uint32_t started = 0;
+  uint32_t last_draw = 0;
+  uint16_t pending = 0;
+  uint16_t failed = 0;
+  int total = 0;
+  bool prepared = false;
+  bool drawn = false;
+  uint8_t frame = 0;
+  bool active() const { return pending != 0; }
+};
+static tempo_lock_t tempo_lock;
+
+// Keep the last completed render while the encoder moves. Fn1 requests
+// just the final setting, using the same buffer and worker as performance.
+enum class pitch_preview_t { idle, deferred, requested };
+static pitch_preview_t pitch_preview = pitch_preview_t::idle;
+
+static bool cancel_pitch_preview()
+{
+  if (pitch_preview != pitch_preview_t::requested) { return false; }
+  pitch_preview = pitch_preview_t::deferred;
+  request_wave_draw();
+  return true;
+}
+
+static bool stretch_ready(const sample_slot_t& slot, uint32_t bpm)
+{
+  const uint32_t length = stretch_target_frames(slot, bpm);
+  if (!length) { return false; }
+  if (length == slot.renderSourceFrames()) { return true; }
+  const auto& asset = *slot.renderAsset();
+  return slot.renderRangeMatches() && (asset.stretched && asset.stretched_frames == length
+      && asset.stretch_position == length);
+}
+
+static bool queue_pitch_preview()
+{
+  const auto& slot = sampler_pool_t::slot[edit_pad];
+  const uint32_t bpm = transport_bpm_x100();
+  if (!stretch_target_frames(slot, bpm) || stretch_ready(slot, bpm)) {
+    pitch_preview = pitch_preview_t::idle;
+    return false;
+  }
+  if (pitch_preview != pitch_preview_t::requested) { request_wave_draw(); }
+  pitch_preview = pitch_preview_t::requested;
+  return true;
+}
+
+// Event offsets and Beat Point are expressed in original source frames.
+static uint16_t sample_playback_pitch(const sample_slot_t& slot)
+{
+  const uint32_t bpm = slot.beat_sync_enabled && slot.beatSyncAvailable() ? transport_bpm_x100() : 0;
+  if (slot.isChopSlice() || slot.speed_percent != 100) {
+    // This is the rate in SOURCE coordinates for pre-roll and Repeat.
+    // Without a complete cache use unmodified PCM, never a detuned voice.
+    if (stretch_ready(slot, bpm)) { return slot.playbackTempoQ8(bpm); }
+    return 256;
+  }
+  if (slot.pitch_q8 != 256 && stretch_target_frames(slot, bpm)) {
+    return slot.playbackTempoQ8(bpm);
+  }
+  return slot.samplerPlaybackPitchQ8(bpm);
+}
+
+struct sample_playback_view_t {
+  const int16_t* pcm;
+  uint32_t frames;
+  uint16_t pitch;
+  uint32_t source_frames;
+
+  uint32_t offset(uint32_t frame) const {
+    return frames == source_frames ? frame : stretch::map_frame(frame, source_frames, frames);
+  }
+};
+
+static sample_playback_view_t sample_playback_view(const sample_slot_t& slot)
+{
+  const uint32_t length = (slot.asset && (slot.renderAsset()->stretched || slot.pitch_q8 != 256 || slot.speed_percent != 100))
+    ? stretch_target_frames(slot, transport_bpm_x100()) : 0;
+  if (length && length == slot.renderSourceFrames()) {
+    return {slot.pcm + slot.playStart(), slot.playFrames(), slot.pitch_q8, slot.playFrames()};
+  }
+  if (length && stretch_ready(slot, transport_bpm_x100())) {
+    const auto& asset = *slot.renderAsset();
+    const uint32_t base = (uint32_t)(slot.pcm - asset.pcm);
+    const uint32_t first = stretch::map_frame(base + slot.playStart(), asset.frames, asset.stretched_frames);
+    const uint32_t end = stretch::map_frame(base + slot.playEnd(), asset.frames, asset.stretched_frames);
+    if (end > first) {
+      return {asset.stretched + first, end - first, slot.pitch_q8, slot.playFrames()};
+    }
+  }
+  return {slot.pcm + slot.playStart(), slot.playFrames(),
+          slot.isChopSlice() ? (uint16_t)256 : sample_playback_pitch(slot), slot.playFrames()};
+}
+
+struct chop_edge_t {
+  int left = -1;
+  int right = -1;
+  uint32_t frame = 0;
+  uint32_t minimum = 0;
+  uint32_t maximum = 0;
+  bool editable() const { return left >= 0 && right >= 0 && minimum < maximum; }
+};
+
+static uint32_t chop_asset_offset(const sample_slot_t& slot)
+{
+  return (uint32_t)(slot.pcm - slot.asset->pcm);
+}
+
+static uint32_t chop_cut_frame(const sample_slot_t& slot)
+{
+  const uint32_t local = slot.chop_boundary_frame == UINT32_MAX
+    ? slot.beat_anchor_frame : slot.chop_boundary_frame;
+  return chop_asset_offset(slot) + std::min(local, slot.frames - 1u);
+}
+
+static chop_edge_t chop_edit_edge(uint8_t pad, bool start)
+{
+  chop_edge_t edge;
+  const auto& slot = sampler_pool_t::slot[pad];
+  if (!slot.isChopSlice() || !slot.asset || !slot.asset->isValid()) { return edge; }
+  if ((start && !slot.chop_slice_index)
+   || (!start && slot.chop_slice_index + 1 >= slot.chop_slice_count)) { return edge; }
+  const int adjacent_index = slot.chop_slice_index + (start ? -1 : 1);
+  int adjacent = -1;
+  for (uint8_t i = 0; i < def::pad::pad_count; ++i) {
+    const auto& other = sampler_pool_t::slot[i];
+    if (other.asset == slot.asset && other.isValid() && other.isChopSlice()
+     && other.chop_group_id == slot.chop_group_id && other.chop_slice_index == adjacent_index) {
+      if (adjacent >= 0) { return edge; }
+      adjacent = i;
+    }
+  }
+  if (adjacent < 0) { return edge; }
+  edge.left = start ? adjacent : pad;
+  edge.right = start ? pad : adjacent;
+  const auto& left = sampler_pool_t::slot[edge.left];
+  const auto& right = sampler_pool_t::slot[edge.right];
+  edge.frame = chop_cut_frame(right);
+  const uint32_t left_end = chop_asset_offset(left) + left.playEnd();
+  if (chop_asset_offset(right) >= left_end || edge.frame > left_end) { return {}; }
+  edge.minimum = std::max(chop_cut_frame(left), chop_asset_offset(left) + left.playStart()) + 16u;
+  edge.maximum = chop_asset_offset(right) + right.playEnd();
+  for (const auto& next : sampler_pool_t::slot) {
+    if (next.asset == right.asset && next.isValid() && next.isChopSlice()
+     && next.chop_group_id == right.chop_group_id
+     && next.chop_slice_index == right.chop_slice_index + 1u) {
+      edge.maximum = std::min(edge.maximum, chop_cut_frame(next));
+    }
+  }
+  edge.maximum = edge.maximum > 16u ? edge.maximum - 16u : 0;
+  return edge;
+}
+
+static bool chop_edge_editable(uint8_t pad, bool start)
+{
+  return chop_edit_edge(pad, start).editable();
+}
+
 static uint32_t sample_anchor_preroll_ms(const sample_slot_t& slot)
 {
-  const uint16_t pitch_q8 = slot.samplerPlaybackPitchQ8();
+  const uint16_t pitch_q8 = sample_playback_pitch(slot);
   if (!slot.beatAnchorValid() || !slot.sample_rate || !pitch_q8) { return 0; }
   const uint32_t frames = slot.beat_anchor_frame - slot.playStart();
-  return (uint32_t)(((uint64_t)frames * 1000u * 256u)
-                  / ((uint64_t)slot.sample_rate * pitch_q8));
+  return (uint32_t)(((uint64_t)frames * 1000u * 256u * 4096u)
+                  / ((uint64_t)slot.sample_rate * pitch_q8 * sample_synth_pitch_scale_q12(slot)));
 }
 
 static uint32_t loop_event_playback_pos(const loop_event_t& event)
@@ -3005,6 +3734,9 @@ static void draw_header(bool force = false) {
     uint8_t page = 255;
     uint8_t marker_page = 255;
     uint8_t mode = 255;
+    uint8_t loop_section = 255;
+    uint8_t loop_section_count = 255;
+    int8_t pending_loop_section = -2;
   };
   static header_cache_t cache;
 
@@ -3039,6 +3771,9 @@ static void draw_header(bool force = false) {
                           || cache.performance_record));
   const bool static_changed = layout_changed || cache.page != (uint8_t)current_page
                            || cache.mode != (uint8_t)current_mode
+                           || cache.loop_section != current_loop_section
+                           || cache.loop_section_count != loop_section_count
+                           || cache.pending_loop_section != pending_loop_section
                            || cache.update_status != update_status
                            || cache.performance_record != performance_record;
   const bool marker_changed = cache.marker_page != marker_page_value;
@@ -3071,9 +3806,24 @@ static void draw_header(bool force = false) {
       d.fillCircle(page_mark_x + i * 8, header_h / 2, i == page_index ? 3 : 2,
                    i == page_index ? 0xFFFFFFu : 0x000000u);
     }
+    if (loop_section_count > 1) {
+      char section_label[16];
+      if (pending_loop_section >= 0
+       && pending_loop_section != (int8_t)current_loop_section) {
+        snprintf(section_label, sizeof(section_label), "S%u > S%u",
+                 (unsigned)current_loop_section + 1u,
+                 (unsigned)pending_loop_section + 1u);
+      } else {
+        snprintf(section_label, sizeof(section_label), "S%u",
+                 (unsigned)current_loop_section + 1u);
+      }
+      d.setTextDatum(m5gfx::textdatum_t::middle_left);
+      d.setTextColor(0xD8E8FFu, header_background);
+      d.drawString(section_label, 121, header_h / 2);
+    }
     if (update_status == (uint8_t)kp::def::command::wifi_ota_state_t::ota_update_available) {
       d.setTextColor(0xFFD040u, header_background);
-      d.drawString("UP!", 128, header_h / 2);
+      d.drawString("UP!", loop_section_count > 1 ? 159 : 128, header_h / 2);
     }
     if (performance_record) { draw_performance_record_icon(status_x, 0, wifi_icon_w, header_h, performance_record_active); }
     else if (show_wifi) { draw_wifi_icon(status_x, 0, wifi_icon_w, header_h, wifi_sta); }
@@ -3134,6 +3884,9 @@ static void draw_header(bool force = false) {
   cache.page = (uint8_t)current_page;
   cache.marker_page = marker_page_value;
   cache.mode = (uint8_t)current_mode;
+  cache.loop_section = current_loop_section;
+  cache.loop_section_count = loop_section_count;
+  cache.pending_loop_section = pending_loop_section;
   rendered_header_page = current_page;
   rendered_header_mode = current_mode;
 }
@@ -3156,17 +3909,18 @@ static inline int16_t apply_sample_wave_display_gain(int16_t value, uint16_t vol
   return (int16_t)scaled;
 }
 
-static uint32_t loop_speed_ratio_q8(void)
+static inline int sample_wave_y(int16_t amplitude, int height)
 {
-  return fx_speed_active ? fx_speed_ratio_current_q8 : 256;
+  return height / 2 - (int)amplitude * (height / 2 - 3) / 32768;
 }
 
 static uint32_t loop_display_length_ms(uint32_t now)
 {
   if (loop_playing && loop_record_enabled && !loop_length_fixed) {
-    uint32_t elapsed = ((uint64_t)(now - loop_start_msec) * loop_speed_ratio_q8()) >> 8;
+    uint32_t elapsed = now - loop_start_msec;
     if (elapsed < loop_min_length_ms) { elapsed = loop_min_length_ms; }
-    return elapsed;
+    return beat_format == beat_format_t::pattern
+      ? std::min(elapsed, pattern_beat_max_ms) : elapsed;
   }
   return loop_length_fixed ? loop_length_msec : loop_default_length_ms;
 }
@@ -3181,7 +3935,7 @@ static uint32_t loop_pos_ms(uint32_t now)
     return loop_display_length_ms(now);
   }
   if (music_loop_sync_active && music_detected_cycle_output_frames != 0
-   && loop_speed_ratio_q8() == 256u && sampler_music_player_t::isPlaying()) {
+   && sampler_music_player_t::isPlaying()) {
     const uint32_t music_frame = sampler_music_player_t::positionFrames();
     const uint32_t elapsed_frames = music_frame - music_loop_sync_origin_frame;
     const uint32_t phase_frames = elapsed_frames % music_detected_cycle_output_frames;
@@ -3189,14 +3943,14 @@ static uint32_t loop_pos_ms(uint32_t now)
       ((uint64_t)phase_frames * length_ms) / music_detected_cycle_output_frames);
     return music_loop_sync_last_pos_ms;
   }
-  return (((uint64_t)(now - loop_start_msec) * loop_speed_ratio_q8()) >> 8) % length_ms;
+  return (now - loop_start_msec) % length_ms;
 }
 
 static void acquire_music_loop_sync(uint32_t now)
 {
   if (music_loop_sync_active || !loop_playing || !loop_length_fixed
    || loop_length_msec == 0 || music_detected_cycle_output_frames == 0
-   || loop_speed_ratio_q8() != 256u || !sampler_music_player_t::isPlaying()) {
+   || !sampler_music_player_t::isPlaying()) {
     return;
   }
 
@@ -3219,7 +3973,9 @@ static uint32_t loop_record_pos_ms(uint32_t now)
 {
   if (loop_playing && loop_record_enabled && !loop_length_fixed) {
     if ((int32_t)(now - loop_capture_zero_until_msec) < 0) { return 0; }
-    return ((uint64_t)(now - loop_start_msec) * loop_speed_ratio_q8()) >> 8;
+    const uint32_t elapsed = now - loop_start_msec;
+    return beat_format == beat_format_t::pattern
+      ? std::min<uint32_t>(elapsed, pattern_beat_max_ms - 1) : elapsed;
   }
   return loop_pos_ms(now);
 }
@@ -3231,7 +3987,8 @@ static uint32_t audio_beat_length_ms(void)
     return std::max<uint32_t>(loop_min_length_ms, audio_beat.fitted_length_msec);
   }
   uint32_t repeats = std::max<uint8_t>(1, audio_beat.loop_repeats);
-  uint32_t real_ms = ((uint64_t)audio_beat.frames * 1000) / audio_beat.sample_rate;
+  uint32_t real_ms = ((uint64_t)audio_beat.frames * 1000
+                    + audio_beat.sample_rate / 2u) / audio_beat.sample_rate;
   return std::max<uint32_t>(loop_min_length_ms, real_ms * repeats);
 }
 
@@ -3307,12 +4064,25 @@ static uint32_t loop_repeat_grid_pos_ms(uint32_t index, uint32_t length_ms,
   return (start + distance / 2u) % length_ms;
 }
 
+// Recalculate dependent timing without changing the selected Note Grid.
+static void refresh_loop_grid_timing(uint32_t length_ms)
+{
+  sync_loop_note_off_grid();
+  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(length_ms));
+  refresh_sample_grid_loop_intervals();
+}
+
 // Keep the playable subdivision near a 120 BPM eighth note without
 // exposing BPM to the user. Quantize enable remains a separate preference;
 // this only selects the resolution used when it is enabled.
 static void auto_configure_loop_grid(uint32_t length_ms)
 {
   if (length_ms == 0) { return; }
+  if (!loop_length_fixed) {
+    // An empty section's placeholder length is not a tempo reference.
+    refresh_loop_grid_timing(length_ms);
+    return;
+  }
   static constexpr uint32_t target_step_ms = 250;
   uint8_t best_index = 0;
   uint32_t best_error = UINT32_MAX;
@@ -3327,9 +4097,7 @@ static void auto_configure_loop_grid(uint32_t length_ms)
     }
   }
   loop_quantize_option_index = best_index;
-  sync_loop_note_off_grid();
-  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(length_ms));
-  refresh_sample_grid_loop_intervals();
+  refresh_loop_grid_timing(length_ms);
 }
 
 static uint8_t sample_loop_grid_index(uint8_t half_steps)
@@ -3369,10 +4137,7 @@ static uint32_t sample_loop_interval_ms(const sample_slot_t& slot)
 {
   uint32_t length = loop_length_fixed ? loop_length_msec : loop_default_length_ms;
   uint32_t step_ms = loop_quantize_step_ms(length);
-  uint32_t interval = std::max<uint32_t>(1, ((uint64_t)step_ms * slot.loop_grid_half_steps) / 2);
-  // Pitch FX中はトランスポート/Audio Beatと同じ実時間に合わせる。
-  uint32_t speed_q8 = loop_playing ? loop_speed_ratio_q8() : 256;
-  return std::max<uint32_t>(1, (uint32_t)(((uint64_t)interval << 8) / speed_q8));
+  return std::max<uint32_t>(1, ((uint64_t)step_ms * slot.loop_grid_half_steps) / 2);
 }
 
 static bool loop_grid_transport_active(void)
@@ -3443,8 +4208,7 @@ static uint32_t loop_transport_deadline_msec(uint32_t now, uint32_t target_pos_m
   target_pos_ms %= loop_length_msec;
   const uint32_t distance = target_pos_ms >= pos
     ? target_pos_ms - pos : loop_length_msec - pos + target_pos_ms;
-  const uint16_t speed = std::max<uint16_t>(1, loop_speed_ratio_q8());
-  return now + (uint32_t)(((uint64_t)distance << 8) / speed);
+  return now + distance;
 }
 
 static void arm_sample_grid_loop_next(int pad, uint32_t now, bool preserve_phase = false)
@@ -3508,11 +4272,20 @@ static void clear_sampler_sustain_cache_for_pad(int pad)
 static size_t compact_sample_assets_now(bool restore_synth_cache)
 {
   if (!sampler_pool_t::compactionPending()) { return 0; }
-  // Compaction changes the backing PCM address. The caller guarantees that
-  // no audio voice is active; clear every prepared cache that still records
-  // the former source address before moving the shared ranges. Let the audio
-  // task finish its current block after the active flags have gone idle.
-  M5.delay(8);
+  // Silence between repeat hits is not idle. The independent clock can
+  // start a voice even when the main loop transport is stopped.
+  if (loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask) { return 0; }
+  M5.delay(8);  // Let the audio task finish the previous block.
+#if !defined(M5UNIFIED_PC_BUILD)
+  bool expected = false;
+  if (!__atomic_compare_exchange_n(&loop_service_busy, &expected, true, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { return 0; }
+  struct clock_release_t {
+    ~clock_release_t() { __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE); }
+  } release_clock;
+#endif
+  if (loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask
+   || sampler_cpu_has_active_voice()) { return 0; }
   sampler_audio_t::clearSynthSustainCache();
   for (auto& owner : sampler_sustain_cache_owner) { owner = -1; }
   const size_t reclaimed = sampler_pool_t::compactSparseAssets();
@@ -3597,12 +4370,20 @@ static bool play_sample_sustain_voice(int pad, bool auto_release)
   }
   const uint16_t auto_release_ms = auto_release
     ? sample_sustain_auto_release_ms(slot, sustain_start, sustain_end) : 0;
-  request_sampler_sustain_cache(pad);
-  const uint8_t cache_slot = sampler_sustain_cache_slot_for_pad(pad);
-  const bool started = sampler_audio_t::playSynth((uint8_t)pad, slot.pcm + source_start,
-    slot.playEnd() - source_start, slot.sample_rate, true, false,
+  const auto view = sample_playback_view(slot);
+  sustain_start = view.offset(sustain_start);
+  sustain_end = view.offset(sustain_end);
+  if (sustain_end < sustain_start + 32) { return false; }
+  sustain_crossfade = std::min<uint32_t>(UINT16_MAX, view.offset(sustain_crossfade));
+  uint8_t cache_slot = UINT8_MAX;
+  if (view.frames == view.source_frames) {
+    request_sampler_sustain_cache(pad);
+    cache_slot = sampler_sustain_cache_slot_for_pad(pad);
+  }
+  const bool started = sampler_audio_t::playSynth((uint8_t)pad, view.pcm,
+    view.frames, slot.sample_rate, true, false,
     mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
-    (uint32_t)slot.samplerPlaybackPitchQ8() << 8,
+    (uint32_t)view.pitch << 8,
     slot.synth_attack_ms, slot.synth_release_ms,
     sustain_start, sustain_end, sustain_crossfade, auto_release_ms,
     true, 1, cache_slot, 0, 0, slot.synth_delay_100us, slot.synth_hold_ms,
@@ -3614,12 +4395,50 @@ static bool play_sample_sustain_voice(int pad, bool auto_release)
   return started;
 }
 
+static uint16_t beat_dance_bpm_x10(void)
+{
+  if (beat_tempo_bpm_x2 > 0) {
+    return (uint16_t)(beat_tempo_bpm_x2 * 5u);
+  }
+  if (loop_length_fixed && loop_length_msec > 0) {
+    return (uint16_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
+  }
+  return 1200u;
+}
+
+static uint8_t beat_dance_key_mood(void)
+{
+  const uint8_t s = harmony_scale;
+  const bool minor = (s == 3 || s == 4 || s == 5 || s == 6 || s == 7);
+  return BEAT_KEY_MOOD_PACK(true, minor, harmony_key());
+}
+
+static uint8_t beat_dance_flags(bool live_hit)
+{
+  uint8_t f = 0;
+  if (loop_playing || sampler_music_player_t::isPlaying()) f |= BEAT_FLAG_PLAYING;
+  if (beat_format == beat_format_t::audio) f |= BEAT_FLAG_AUDIO_BEAT;
+  if (live_hit) f |= BEAT_FLAG_LIVE_HIT;
+  f |= (uint8_t)((current_loop_section & 0x03u) << BEAT_FLAG_SECTION_SHIFT);
+  return f;
+}
+
+static uint8_t beat_dance_step_phase(uint32_t now_ms)
+{
+  if (!loop_playing || !loop_length_fixed || loop_length_msec == 0) return 0;
+  const uint32_t pos = loop_pos_ms(now_ms);
+  return (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+}
+
 static void play_sample_once(int pad, uint32_t source_offset_frames = 0,
                              bool allow_chop_overlap = false)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
+  espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
+                               beat_dance_bpm_x10(),
+                               beat_dance_flags(sample_voice_live[pad]));
   if (source_offset_frames == 0 && play_sample_sustain_voice(pad, !slot.hold_enabled)) { return; }
   choke_other_sample_pads(pad, allow_chop_overlap);
   source_offset_frames = std::min<uint32_t>(source_offset_frames, slot.playFrames() - 1);
@@ -3631,12 +4450,17 @@ static void play_sample_once(int pad, uint32_t source_offset_frames = 0,
     edge_fade_out_start = slot.playFrames() > overlap
       ? slot.playFrames() - overlap : slot.playFrames();
   }
-  sampler_audio_t::play((uint8_t)pad, slot.pcm + slot.playStart(),
-                        slot.playFrames(), slot.sample_rate,
-                        false, slot.reverse,
-                        mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
-                        slot.samplerPlaybackPitchQ8(), source_offset_frames,
-                        edge_fade_in_end, edge_fade_out_start);
+  const auto view = sample_playback_view(slot);
+  if (sampler_audio_t::play((uint8_t)pad, view.pcm,
+                            view.frames, slot.sample_rate,
+                            false, slot.reverse,
+                            mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
+                            view.pitch, std::min(view.frames - 1, view.offset(source_offset_frames)),
+                            view.offset(edge_fade_in_end),
+                            edge_fade_out_start == UINT32_MAX ? UINT32_MAX : view.offset(edge_fade_out_start))) {
+    sampler_audio_t::setVoicePitchScaleQ12((uint8_t)pad,
+                                            sample_synth_pitch_scale_q12(slot));
+  }
 }
 
 static void play_sample_whole_loop(int pad)
@@ -3644,12 +4468,19 @@ static void play_sample_whole_loop(int pad)
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
+  espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
+                               beat_dance_bpm_x10(),
+                               beat_dance_flags(sample_voice_live[pad]));
   choke_other_sample_pads(pad);
-  sampler_audio_t::play((uint8_t)pad, slot.pcm + slot.playStart(), slot.playFrames(), slot.sample_rate,
-                        true, slot.reverse,
-                        mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
-                        slot.samplerPlaybackPitchQ8());
-  sample_whole_loop_active[pad] = true;
+  const auto view = sample_playback_view(slot);
+  if (sampler_audio_t::play((uint8_t)pad, view.pcm,
+                            view.frames, slot.sample_rate, true, slot.reverse,
+                            mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
+                            view.pitch)) {
+    sampler_audio_t::setVoicePitchScaleQ12((uint8_t)pad,
+                                            sample_synth_pitch_scale_q12(slot));
+    sample_whole_loop_active[pad] = true;
+  }
 }
 
 static void stop_sample_grid_loop(int pad, bool stop_voice = true)
@@ -3984,6 +4815,15 @@ static void restore_sample_preview_cursor_columns(int center_x)
   M5.Display.clearClipRect();
 }
 
+static inline uint32_t sample_preview_display_frame(uint32_t source_frame,
+                                                    uint32_t total_frames,
+                                                    bool reverse)
+{
+  if (total_frames == 0) { return 0; }
+  source_frame = std::min<uint32_t>(source_frame, total_frames - 1);
+  return reverse ? total_frames - 1 - source_frame : source_frame;
+}
+
 static void service_sample_preview_cursor(uint32_t now)
 {
   if (wave_transfer_job_pending || wave_transfer_active) { return; }
@@ -4049,6 +4889,7 @@ static void service_sample_preview_cursor(uint32_t now)
   const uint32_t play_frames = play_end > play_start ? play_end - play_start : 0;
   if (slot.frames == 0 || play_frames == 0) { return; }
   uint32_t source_frame = play_start;
+  bool preview_reverse = false;
   if (edit_chop_page && edit_chop_preview_plan_valid
    && edit_chop_preview_last >= 0
    && edit_chop_preview_last < (int8_t)edit_chop_preview_count) {
@@ -4067,15 +4908,33 @@ static void service_sample_preview_cursor(uint32_t now)
     source_frame = edit_chop_preview_source_start + slice_start - head_preroll
                  + std::min<uint32_t>(frame, slice_frames - 1);
   } else {
-    const uint32_t local_frame = std::min<uint32_t>(frame, play_frames - 1);
-    const bool reverse = using_edit_preview_range ? edit_preview_source_reverse : slot.reverse;
-    source_frame = reverse
+    const uint32_t local_frame = std::min<uint32_t>(stretch::map_frame(frame, frames, play_frames), play_frames - 1);
+    preview_reverse = using_edit_preview_range ? edit_preview_source_reverse : slot.reverse;
+    source_frame = preview_reverse
       ? play_end - 1 - local_frame
       : play_start + local_frame;
   }
+  // Reverse already flips the waveform itself. Convert the physical PCM
+  // frame into that display coordinate so playback still reads left-to-right.
+  uint32_t total_frames = slot.frames;
+  uint32_t display_frame = sample_preview_display_frame(source_frame, total_frames, preview_reverse);
+  if ((edit_timing_page || trim_wave_zoom_active()) && edit_slice_view.length) {
+    const bool shared = slot.isChopSlice() && slot.asset && slot.asset->isValid();
+    const uint32_t absolute = shared && edit_slice_preview_start != UINT32_MAX
+      ? edit_slice_preview_start + stretch::map_frame(frame, frames, play_frames) : (shared ? chop_asset_offset(slot) : 0) + source_frame;
+    if (absolute < edit_slice_view.first || absolute - edit_slice_view.first >= edit_slice_view.length) {
+      if (sample_preview_cursor_prev_x >= 0) {
+        restore_sample_preview_cursor_columns(sample_preview_cursor_prev_x);
+        sample_preview_cursor_prev_x = -1;
+      }
+      return;
+    }
+    total_frames = edit_slice_view.length;
+    display_frame = sample_preview_display_frame(absolute - edit_slice_view.first, total_frames, slot.reverse);
+  }
   const int width = wave_canvas.width();
   const int cursor_x = std::min<int>(width - 1,
-    (int)(((uint64_t)std::min<uint32_t>(source_frame, slot.frames - 1) * width) / slot.frames));
+    (int)(((uint64_t)display_frame * width) / total_frames));
   if (cursor_x == sample_preview_cursor_prev_x) { return; }
   restore_sample_preview_cursor_columns(sample_preview_cursor_prev_x);
   restore_sample_preview_cursor_columns(cursor_x);
@@ -4300,7 +5159,8 @@ static void reflow_recorded_events_for_swing(uint8_t old_amount, uint8_t new_amo
     loop_events_guard_t guard;
     for (const auto& event : loop_events) {
       if (!loop_quantize_enabled) { break; }
-      if (event.layer == 0 || event.type != loop_event_type_t::note_on) { continue; }
+      if (event.layer == 0 || is_part_pattern_event(event)
+       || event.type != loop_event_type_t::note_on) { continue; }
       if (std::any_of(shifts.begin(), shifts.end(), [&event](const auto& shift) {
             return shift.layer == event.layer;
           })) { continue; }
@@ -4445,12 +5305,11 @@ static void set_loop_quantize_option(uint8_t index, bool requantize_existing)
   uint8_t count = loop_quantize_option_count();
   if (index >= count) { index = count ? count - 1 : 0; }
   loop_quantize_option_index = index;
-  sync_loop_note_off_grid();
-  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_display_length_ms(M5.millis())));
-  refresh_sample_grid_loop_intervals();
+  refresh_loop_grid_timing(loop_display_length_ms(M5.millis()));
   if (requantize_existing && loop_quantize_enabled && loop_length_fixed) {
     loop_events_guard_t guard;
     for (auto& e : loop_events) {
+      if (is_part_pattern_event(e)) { continue; }
       if (e.type == loop_event_type_t::note_off) {
         uint32_t steps = loop_note_off_quantize_steps();
         uint32_t step = ((uint64_t)e.pos_ms * steps + (loop_length_msec / 2)) / loop_length_msec;
@@ -4472,7 +5331,7 @@ static void set_loop_note_off_quantize_option(uint8_t index, bool requantize_exi
     loop_events_guard_t guard;
     uint32_t steps = loop_note_off_quantize_steps();
     for (auto& e : loop_events) {
-      if (e.type != loop_event_type_t::note_off) { continue; }
+      if (e.type != loop_event_type_t::note_off || is_part_pattern_event(e)) { continue; }
       uint32_t step = ((uint64_t)e.pos_ms * steps + (loop_length_msec / 2)) / loop_length_msec;
       step %= steps;
       e.pos_ms = ((uint64_t)step * loop_length_msec) / steps;
@@ -4549,7 +5408,100 @@ static bool normalize_synth_note_off_positions_unlocked(uint32_t length_ms)
   return changed;
 }
 
+static void normalize_synth_note_off_positions(std::vector<loop_event_t>& events,
+                                               uint32_t length_ms)
+{
+  if (length_ms <= 1) { return; }
+  for (auto& event : events) {
+    if (event.type != loop_event_type_t::note_off || event.layer == 0
+     || event.page == performance_page_t::sample
+     || event.page == performance_page_t::drum) { continue; }
+    const auto note_on = std::find_if(events.begin(), events.end(),
+      [&event](const loop_event_t& candidate) {
+        return candidate.type == loop_event_type_t::note_on
+            && candidate.layer == event.layer
+            && candidate.page == event.page
+            && candidate.pad == event.pad;
+      });
+    if (note_on != events.end()
+     && note_on->pos_ms % length_ms == event.pos_ms % length_ms) {
+      event.pos_ms = loop_note_off_after_note_on(note_on->pos_ms, length_ms);
+    }
+  }
+}
+
+// Apply one tempo ratio without equalising Section lengths. This is used only
+// by the explicit All Sections choice after a Pattern tempo edit.
+static void scale_inactive_loop_sections_by_ratio(uint32_t old_length,
+                                                  uint32_t new_length)
+{
+  if (!old_length || !new_length || old_length == new_length) { return; }
+  loop_events_guard_t guard;
+  for (uint8_t section_index = 0; section_index < loop_section_count; ++section_index) {
+    if (section_index == current_loop_section) { continue; }
+    auto& section = loop_sections[section_index];
+    const uint32_t section_old_length = section.length_msec
+      ? section.length_msec : old_length;
+    const uint32_t section_new_length = std::max<uint32_t>(loop_min_length_ms,
+      (uint32_t)(((uint64_t)section_old_length * new_length
+                + old_length / 2u) / old_length));
+    for (auto& event : section.events) {
+      event.pos_ms = (uint32_t)(((uint64_t)event.pos_ms * section_new_length
+                               + section_old_length / 2u) / section_old_length);
+      if (event.pos_ms >= section_new_length) {
+        event.pos_ms = section_new_length - 1u;
+      }
+    }
+    normalize_synth_note_off_positions(section.events, section_new_length);
+    if (section.pattern_base_length_msec) {
+      section.pattern_base_length_msec = std::max<uint32_t>(loop_min_length_ms,
+        (uint32_t)(((uint64_t)section.pattern_base_length_msec * new_length
+                  + old_length / 2u) / old_length));
+      if (section.pattern_tempo_bpm_x2) {
+        section.pattern_tempo_bpm_x2 = (uint16_t)std::clamp<uint64_t>(
+          ((uint64_t)section.pattern_tempo_bpm_x2 * old_length
+           + new_length / 2u) / new_length, 1u, 960u);
+      }
+    }
+    section.length_msec = section_new_length;
+  }
+}
+
+// Audio Beat owns one Project-wide transport. Loading or resizing it fits
+// every Section to that absolute length, regardless of its prior Pattern
+// Repeat or Section-local duration.
+static void scale_inactive_loop_sections(uint32_t old_length, uint32_t new_length)
+{
+  if (!old_length || !new_length) { return; }
+  loop_events_guard_t guard;
+  for (uint8_t section_index = 0; section_index < loop_section_count; ++section_index) {
+    if (section_index == current_loop_section) { continue; }
+    auto& section = loop_sections[section_index];
+    const uint32_t section_old_length = section.length_msec
+      ? section.length_msec : old_length;
+    for (auto& event : section.events) {
+      event.pos_ms = (uint32_t)(((uint64_t)event.pos_ms * new_length
+                               + section_old_length / 2u) / section_old_length);
+      if (event.pos_ms >= new_length) { event.pos_ms = new_length - 1u; }
+    }
+    normalize_synth_note_off_positions(section.events, new_length);
+    if (section.pattern_base_length_msec) {
+      section.pattern_base_length_msec = std::max<uint32_t>(loop_min_length_ms,
+        (uint32_t)(((uint64_t)section.pattern_base_length_msec * new_length
+                  + section_old_length / 2u) / section_old_length));
+      if (section.pattern_tempo_bpm_x2) {
+        section.pattern_tempo_bpm_x2 = (uint16_t)std::clamp<uint64_t>(
+          ((uint64_t)section.pattern_tempo_bpm_x2 * section_old_length
+           + new_length / 2u) / new_length, 1u, 960u);
+      }
+    }
+    section.length_msec = new_length;
+    section.length_fixed = true;
+  }
+}
+
 static uint32_t separate_overlapping_note_off(uint16_t layer, uint32_t off_pos,
+                                              uint32_t physical_gate_ms,
                                               uint32_t length_ms)
 {
   if (layer == 0 || length_ms < loop_min_length_ms) { return off_pos; }
@@ -4557,8 +5509,20 @@ static uint32_t separate_overlapping_note_off(uint16_t layer, uint32_t off_pos,
     [layer](const loop_event_t& event) {
       return event.layer == layer && event.type == loop_event_type_t::note_on;
     });
-  if (note_on == loop_events.end() || note_on->pos_ms != off_pos) { return off_pos; }
-  return loop_note_off_after_note_on(note_on->pos_ms, length_ms);
+  if (note_on == loop_events.end()) { return off_pos; }
+  const uint32_t on_pos = note_on->pos_ms % length_ms;
+  off_pos %= length_ms;
+  const uint32_t quantized_gate_ms = off_pos >= on_pos
+    ? off_pos - on_pos : length_ms - on_pos + off_pos;
+  // A quick tap just before a beat can move its On forward while the finer
+  // Note-Off grid moves its release backward. That looks like an almost-full
+  // loop gate, so playback sees Off before On and the new note sustains for a
+  // whole cycle. Only repair physically short gates; a deliberately held
+  // note that really wraps around the loop must keep its recorded duration.
+  const bool quantize_reversed_short_gate = physical_gate_ms < length_ms / 2u
+                                         && quantized_gate_ms >= length_ms / 2u;
+  if (quantized_gate_ms != 0 && !quantize_reversed_short_gate) { return off_pos; }
+  return loop_note_off_after_note_on(on_pos, length_ms);
 }
 
 static uint32_t loop_forward_distance_ms(uint32_t from_ms, uint32_t to_ms, uint32_t length_ms)
@@ -4732,13 +5696,16 @@ static void draw_loop_timeline_event_to_canvas(const loop_event_t& event, uint32
     queue_loop_timeline_dirty_span(x, 3);
     return;
   }
-  if (event.pad >= def::pad::pad_count) { return; }
+  if (event.pad >= def::pad::pad_count || is_linked_pattern_fill(event)) { return; }
   const int y = loop_timeline_lane_y(event.pad, lane_h);
-  uint32_t color = loop_is_muted(event.page, event.pad)
-    ? 0x606068u : pad_colors(event.pad).bg_hi;
+  const bool muted = loop_is_muted(event.page, event.pad);
+  uint32_t color = muted ? 0x606068u : pad_colors(event.pad).bg_hi;
+  if (is_part_pattern_event(event)) {
+    color = muted ? 0x4A5362u : 0x526C91u;
+  }
   if (event.page == performance_page_t::drum
    && event.type == loop_event_type_t::note_on
-   && !loop_is_muted(event.page, event.pad)) {
+   && !muted) {
     const uint8_t velocity = sanitize_beat_velocity(event.velocity);
     if (velocity <= 55) { color = scale_rgb24(color, 1, 2); }
     else if (velocity <= 90) { color = scale_rgb24(color, 3, 4); }
@@ -4759,7 +5726,8 @@ static bool append_loop_timeline_event(const loop_event_t& event)
    || ui_surface_exclusive || page_selector_visible) { return false; }
   const bool timeline_visible = current_mode == sampler_mode_t::mode_rec
     || (current_mode == sampler_mode_t::mode_play && loop_playing);
-  if (!timeline_visible || loop_length_msec == 0) { return false; }
+  if (!timeline_visible || loop_length_msec == 0
+   || is_part_pattern_event(event)) { return false; }
   draw_loop_timeline_event_to_canvas(event, loop_length_msec);
   return true;
 }
@@ -4916,9 +5884,17 @@ static void draw_loop_timeline(bool cursor_only = false, bool page_switch = fals
       c.drawFastHLine(plot_left, y, plot_w, 0x303038u);
     }
   }
-  for (const auto& e : loop_events) {
-    if (e.page != current_page) { continue; }
-    draw_loop_timeline_event_to_canvas(e, length_ms);
+  const bool pattern_timeline = has_pattern_play(current_page);
+  if (pattern_timeline) {
+    // Draw the source pattern first so recorded notes stay visible on top,
+    // regardless of event order in a saved Project.
+    for (const auto& event : loop_events) {
+      if (event.page == current_page && is_part_pattern_event(event)) { draw_loop_timeline_event_to_canvas(event, length_ms); }
+    }
+  }
+  for (const auto& event : loop_events) {
+    if (event.page != current_page || (pattern_timeline && is_part_pattern_event(event))) { continue; }
+    draw_loop_timeline_event_to_canvas(event, length_ms);
   }
   // Keep stopped-state length text out of the cached piano roll.  It is drawn
   // as a tiny overlay after this base image has reached the LCD.
@@ -4952,12 +5928,12 @@ static void paint_mixer_meter(M5Canvas& canvas, uint8_t part)
   int width = 0;
   if (!mixer_meter_geometry(part, &x, &y, &width)) { return; }
   static constexpr uint32_t background = 0x0A0C10u;
-  const uint32_t color = mixer_part_muted[part] ? 0x606068u : mixer_part_colors[part];
+  const uint32_t color = active_mix().muted[part] ? 0x606068u : mixer_part_colors[part];
   canvas.fillRect(x, y, width, 8, background);
   canvas.drawRect(x, y, width, 8, 0x505058u);
-  if (!mixer_part_muted[part]) {
+  if (!active_mix().muted[part]) {
     canvas.fillRect(x + 1, y + 1,
-      ((width - 2) * mixer_part_volume[part]) / 100, 6, color);
+      ((width - 2) * active_mix().volume[part]) / 100, 6, color);
   }
 }
 
@@ -4992,7 +5968,9 @@ static void draw_fx_panel(void)
     c.setTextSize(2);
     c.setTextDatum(m5gfx::textdatum_t::top_center);
     c.setTextColor(0xE8E8F0u, 0x0A0C10u);
-    c.drawString("MIXER", w / 2, 3);
+    char title[12];
+    snprintf(title, sizeof(title), "MIXER  S%u", (unsigned)current_loop_section + 1);
+    c.drawString(title, w / 2, 3);
     c.setTextSize(1);
     c.setTextDatum(m5gfx::textdatum_t::top_left);
     for (uint8_t position = 0; position < mixer_part_count; ++position) {
@@ -5007,7 +5985,7 @@ static void draw_fx_panel(void)
       const int x = 5 + col * column_w;
       const int y = 30 + row * 35;
       const int bar_w = column_w - 12;
-      uint32_t color = mixer_part_muted[part] ? 0x606068u : mixer_part_colors[part];
+      uint32_t color = active_mix().muted[part] ? 0x606068u : mixer_part_colors[part];
       c.setTextColor(color, 0x0A0C10u);
       c.drawString(mixer_part_labels[part], x, y);
       (void)bar_w;
@@ -5036,38 +6014,10 @@ static void draw_fx_panel(void)
     push_wave_canvas();
     return;
   }
-  if (active_number == 11) {
-    c.fillScreen(0x180A0Au);
-    c.setFont(&fonts::efontJA_16_b);
-    c.setTextSize(2);
-    c.setTextDatum(m5gfx::textdatum_t::top_center);
-    c.setTextColor(fx_control_colors[fx_tempo_index], 0x180A0Au);
-    c.drawString("TEMPO", w / 2, 2);
-    const int bx = 24;
-    const int by = 48;
-    const int bw = w - 48;
-    c.drawRect(bx, by, bw, 14, 0x806060u);
-    c.drawFastVLine(bx + bw / 2, by - 3, 20, 0xFFFFFFu);
-    const int fill = ((bw / 2 - 2) * (int)fx_param[fx_tempo_index]) / 50;
-    if (fill >= 0) c.fillRect(bx + bw / 2, by + 3, fill, 8,
-                              fx_control_colors[fx_tempo_index]);
-    else c.fillRect(bx + bw / 2 + fill, by + 3, -fill, 8,
-                    fx_control_colors[fx_tempo_index]);
-    char value[12];
-    snprintf(value, sizeof(value), "%+d", (int)fx_param[fx_tempo_index]);
-    c.setTextSize(1);
-    c.setTextColor(0xFFFFFFu, 0x180A0Au);
-    c.setTextDatum(m5gfx::textdatum_t::middle_center);
-    c.drawString(value, w / 2, 76);
-    c.setTextColor(0xD0B8B8u, 0x180A0Au);
-    c.drawString("TURN DIAL", w / 2, h - 10);
-    push_wave_canvas();
-    return;
-  }
   const int8_t active_fx = fx_index_for_pad_number(active_number);
   if (active_fx == fx_filter_index || active_fx == fx_gater_index
    || active_fx == fx_crusher_index || active_fx == fx_delay_index) {
-    static constexpr const char* labels[] = { "TEMPO", "FILTER", "GATER", "CRUSHER", "REPEAT", "DELAY" };
+    static constexpr const char* labels[] = { "", "FILTER", "GATER", "CRUSHER", "REPEAT", "DELAY" };
     const uint32_t color = fx_control_colors[active_fx];
     c.fillScreen(0x100818u);
     c.setFont(&fonts::efontJA_16_b);
@@ -5155,7 +6105,7 @@ static void draw_sample_points(M5Canvas& c, const sample_slot_t& slot, bool show
   int right = std::max(sx, ex);
   c.fillRect(0, 0, left, h, 0x181820u);
   c.fillRect(right + 1, 0, w - right - 1, h, 0x181820u);
-  uint32_t start_color = (show_active_param && edit_param == 0) ? 0xFF7050u : 0xB05040u;
+  uint32_t start_color = (show_active_param && edit_param == 0) ? edit_start_color : 0xB05040u;
   uint32_t end_color = (show_active_param && edit_param == 1) ? 0x50A0FFu : 0x4070B0u;
   c.drawFastVLine(sx, 0, h, start_color);
   c.drawFastVLine(sx + 1 < w ? sx + 1 : sx, 0, h, start_color);
@@ -5163,6 +6113,20 @@ static void draw_sample_points(M5Canvas& c, const sample_slot_t& slot, bool show
   c.drawFastVLine(ex > 0 ? ex - 1 : ex, 0, h, end_color);
   c.fillTriangle(sx, 0, sx + 5, 0, sx, 5, start_color);
   c.fillTriangle(ex, h - 1, ex - 5, h - 1, ex, h - 6, end_color);
+
+  if (slot.beat_anchor_enabled && slot.beat_anchor_frame < slot.frames) {
+    const uint32_t display_frame = slot.reverse
+      ? slot.frames - 1 - slot.beat_anchor_frame : slot.beat_anchor_frame;
+    const int anchor_x = std::clamp<int>(
+      (int)(((uint64_t)display_frame * w) / slot.frames), 0, w - 1);
+    const uint32_t anchor_color = show_active_param && edit_param == 14
+      ? 0xFFFFFFu : slot.beatAnchorValid() ? 0xE8C040u : 0x786828u;
+    c.drawFastVLine(anchor_x, 0, h, anchor_color);
+    c.drawFastVLine(anchor_x + 1 < w ? anchor_x + 1 : anchor_x, 0, h,
+                    anchor_color);
+    c.fillTriangle(anchor_x, 0, anchor_x - 4, 6, anchor_x + 4, 6,
+                   anchor_color);
+  }
 }
 
 static void draw_sample_sustain_points(M5Canvas& c, const sample_slot_t& slot)
@@ -5257,6 +6221,12 @@ static void draw_sample_recording_panel(M5Canvas& c)
   char pad_label[16];
   snprintf(pad_label, sizeof(pad_label), "P%d", pad_display_number((uint8_t)recording_pad));
   c.drawString(pad_label, 8, 6);
+  if (recording_sample_rate_current) {
+    char elapsed[16];
+    snprintf(elapsed, sizeof(elapsed), "%us", (unsigned)(recording_frames / recording_sample_rate_current));
+    c.setTextDatum(m5gfx::textdatum_t::top_right);
+    c.drawString(elapsed, w - 8, 6);
+  }
 
   c.setTextDatum(m5gfx::textdatum_t::middle_center);
   c.setTextSize(1, 2);
@@ -5324,15 +6294,15 @@ static const char* fn_information_text(void)
       return loop_playing ? "STOP LOOP" : "PLAY LOOP";
     }
     if (fn == 1) {
-      return "MUTE SEQUENCE";
+      return current_mode == sampler_mode_t::mode_play && current_page == performance_page_t::melody ? "TOUCH PLAY" : "MUTE SEQUENCE";
     }
     if (fn == 2 && current_mode == sampler_mode_t::mode_sound
      && current_page == performance_page_t::sample) {
       return "DELETE SAMPLE";
     }
     if (fn == 2 && current_mode == sampler_mode_t::mode_play
-     && (current_page == performance_page_t::melody || current_page == performance_page_t::bass)) {
-      return "TOUCH PLAY";
+     && has_pattern_play(current_page)) {
+      return "FREE ON / OFF";
     }
     return nullptr;
   }
@@ -5659,6 +6629,276 @@ static bool draw_fn_information_panel(void)
   return true;
 }
 
+static const char* next_beat_name_character(const char* text)
+{
+  do { ++text; } while (((uint8_t)*text & 0xC0u) == 0x80u);
+  return text;
+}
+
+static void copy_beat_label(char* output, size_t capacity, const char* name,
+                            const char* end, size_t max_chars)
+{
+  size_t used = 0;
+  for (size_t count = 0; name < end && count < max_chars; ++count) {
+    const uint8_t lead = (uint8_t)*name;
+    const size_t bytes = lead < 0x80 ? 1
+                       : lead >= 0xC2 && lead <= 0xDF ? 2
+                       : lead >= 0xE0 && lead <= 0xEF ? 3 : 0;
+    bool valid = bytes != 0 && bytes <= (size_t)(end - name) && lead >= 0x20;
+    for (size_t i = 1; valid && i < bytes; ++i) {
+      valid = ((uint8_t)name[i] & 0xC0u) == 0x80u;
+    }
+    if (valid && bytes == 3) {
+      const uint8_t second = (uint8_t)name[1];
+      valid = !(lead == 0xE0 && second < 0xA0) && !(lead == 0xED && second >= 0xA0);
+    }
+    const size_t length = valid ? bytes : 1;
+    if (used + length >= capacity) { break; }
+    if (valid) { memcpy(output + used, name, bytes); }
+    else { output[used] = '?'; }
+    used += length;
+    name = valid ? name + bytes : next_beat_name_character(name);
+  }
+  output[used] = 0;
+}
+
+static void draw_beat_name_lines(m5gfx::LovyanGFX& d, const char* name,
+                                 int x, int y, int width, int line_height,
+                                 int max_lines)
+{
+  char line[sizeof(sample_slot_t::name)] = {};
+  while (*name && max_lines-- > 0) {
+    const char* end = name;
+    do {
+      const char* next = next_beat_name_character(end);
+      const size_t bytes = next - name;
+      memcpy(line, name, bytes);
+      line[bytes] = 0;
+      if (end != name && d.textWidth(line) > width) { break; }
+      end = next;
+    } while (*end);
+    line[end - name] = 0;
+    d.drawString(line, x, y);
+    y += line_height;
+    name = end;
+  }
+}
+
+static bool beat_name_is_builtin(const sample_slot_t& slot)
+{
+  return slot.builtin_beat_name || strncmp(slot.file_path, "builtin:", 8) == 0;
+}
+
+static void draw_pad_name(m5gfx::LovyanGFX& d, const sample_slot_t& slot,
+                          int x, int y, uint32_t foreground, uint32_t background,
+                          int max_width)
+{
+  char label[sizeof(slot.name)];
+  const char* end = slot.name + strlen(slot.name);
+  const char* suffix = strrchr(slot.name, '.');
+  if (suffix && suffix != slot.name
+   && (!strcasecmp(suffix, ".wav") || !strcasecmp(suffix, ".mp3")
+    || !strcasecmp(suffix, ".ktsample") || !strcasecmp(suffix, ".ktsynth"))) {
+    end = suffix;
+  }
+  const bool has_multibyte = std::any_of((const char*)slot.name, end, [](char ch) {
+    return (uint8_t)ch >= 0x80;
+  });
+  copy_beat_label(label, sizeof(label), slot.name, end, has_multibyte ? 3 : 5);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextSize(1);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  d.setTextColor(foreground, background);
+  // Three full-width glyphs can exceed the tile at native size.
+  const int width = d.textWidth(label);
+  if (width > max_width) { d.setTextSize((float)max_width / width); }
+  d.drawString(label, x, y);
+  d.setTextSize(1);
+}
+
+static bool draw_edit_detail_wave(M5Canvas& canvas, const sample_slot_t& slot)
+{
+  const bool trim = trim_wave_zoom_active();
+  if (!edit_timing_page && !trim) { return false; }
+  static constexpr int bins = 320;
+  static int16_t lows[bins];
+  static int16_t highs[bins];
+  static uint32_t cached_frames = 0;
+  const bool shared = slot.isChopSlice() && slot.asset && slot.asset->isValid();
+  const int16_t* pcm = shared ? slot.asset->pcm : slot.pcm;
+  const uint32_t frames = shared ? slot.asset->frames : slot.frames;
+  const uint32_t offset = shared ? chop_asset_offset(slot) : 0;
+  const uint32_t point = offset + std::clamp(slot.beat_anchor_frame, slot.playStart(), slot.playEnd() - 1u);
+  const uint32_t focus = slot.beat_anchor_enabled ? point
+                       : offset + (slot.reverse ? slot.playEnd() - 1u : slot.playStart());
+  const int w = canvas.width();
+  const int h = canvas.height();
+  const auto start = chop_edit_edge((uint8_t)edit_pad, true);
+  const auto end = chop_edit_edge((uint8_t)edit_pad, false);
+  const uint32_t slice_start = shared && start.left >= 0 ? start.frame : offset + slot.playStart();
+  const uint32_t slice_end = shared && end.right >= 0 ? end.frame : offset + slot.playEnd();
+  const bool editing_start = edit_param == edit_param_slice_start;
+  const bool editing_end = edit_param == edit_param_slice_end;
+  static int previous_param = -1;
+  const auto previous = edit_slice_view;
+  const bool source_changed = edit_slice_wave_pcm != pcm || cached_frames != frames;
+  if (shared && (editing_start || editing_end)) {
+    const uint32_t edge = editing_start ? slice_start : slice_end;
+    if (source_changed || previous_param == 14 || !previous.length) {
+      edit_slice_view.fit(slice_start, slice_end, frames);
+    } else if (previous_param == edit_param || edge < previous.first || edge > previous.first + previous.length) {
+      edit_slice_view.follow(edge, frames);
+    }
+  } else if (trim || edit_param == 14) {
+    const uint32_t target = trim ? (edit_param == 0 ? slice_start : slice_end - 1u) : focus;
+    // At most 250 ms, and still zoom in when the sample itself is shorter.
+    const uint32_t span = std::max<uint32_t>(1, std::min(slot.sample_rate / 4u, slot.playFrames() / 2u));
+    if (source_changed || previous_param != edit_param || previous.length != span) {
+      edit_slice_view.focus_point(target, span, frames);
+    } else {
+      edit_slice_view.follow(target, frames);
+    }
+  } else if (shared) {
+    edit_slice_view.fit(slice_start, slice_end, frames);
+  } else {
+    edit_slice_view = {0, frames};
+  }
+  previous_param = edit_param;
+  const auto& view = edit_slice_view;
+  if (source_changed || previous.first != view.first || previous.length != view.length) {
+    for (int i = 0; i < bins; ++i) {
+      const uint32_t first = view.first + (uint64_t)i * view.length / bins;
+      const uint32_t end = std::max(first + 1, view.first + (uint32_t)((uint64_t)(i + 1) * view.length / bins));
+      int16_t low = pcm[first], high = low;
+      for (uint32_t frame = first + 1; frame < end; ++frame) {
+        low = std::min(low, pcm[frame]);
+        high = std::max(high, pcm[frame]);
+      }
+      lows[i] = low;
+      highs[i] = high;
+    }
+    edit_slice_wave_pcm = pcm;
+    cached_frames = frames;
+  }
+  const auto frame_x = [&](uint32_t frame) {
+    if (frame < view.first) { return -1; }
+    if (frame > view.first + view.length) { return w; }
+    return std::min(w - 1, (int)((uint64_t)(frame - view.first) * w / view.length));
+  };
+  const int first_x = frame_x(slice_start);
+  const int last_x = frame_x(slice_end);
+  for (int x = 0; x < w; ++x) {
+    const int source_x = slot.reverse ? w - 1 - x : x;
+    const int bin = source_x * bins / w;
+    const int top = sample_wave_y(apply_sample_wave_display_gain(highs[bin], slot.volume_q8), h);
+    const int bottom = sample_wave_y(apply_sample_wave_display_gain(lows[bin], slot.volume_q8), h);
+    canvas.drawFastVLine(x, top, std::max(1, bottom - top),
+      source_x >= first_x && source_x <= last_x ? 0xE8C040u : 0x686872u);
+  }
+  for (const auto& part : sampler_pool_t::slot) {
+    if (shared && part.asset == slot.asset && part.isValid() && part.isChopSlice()
+     && part.chop_group_id == slot.chop_group_id) {
+      canvas.drawFastVLine(frame_x(chop_cut_frame(part)), 14, h - 28, 0x4D4D58u);
+    }
+  }
+  if (slot.beat_anchor_enabled || edit_param == 14) {
+    const int physical_x = frame_x(focus);
+    const int x = slot.reverse ? w - 1 - physical_x : physical_x;
+    if (x >= 0 && x < w) {
+      const uint32_t color = slot.beatAnchorValid() ? 0xFFFFFFu : 0x908668u;
+      canvas.drawFastVLine(x, 15, h - 28, color);
+      if (edit_param == 14) { canvas.fillTriangle(x - 3, 15, x + 3, 15, x, 19, color); }
+    }
+  }
+  if (trim) {
+    const int physical_x = edit_param == 0 ? first_x : last_x;
+    const int x = slot.reverse ? w - 1 - physical_x : physical_x;
+    const uint32_t color = edit_param == 0 ? edit_start_color : edit_end_color;
+    canvas.drawFastVLine(x, 15, h - 27, color);
+    canvas.fillTriangle(x - 3, 15, x + 3, 15, x, 19, color);
+  } else if (editing_start || editing_end) {
+    const auto& edge = editing_start ? start : end;
+    if (edge.editable()) {
+      const int x = frame_x(edge.frame);
+      const uint32_t color = editing_start ? edit_start_color : edit_end_color;
+      canvas.drawFastVLine(x, 15, h - 27, color);
+      canvas.fillTriangle(x - 3, 15, x + 3, 15, x, 19, color);
+    }
+  }
+  // Let the regular editor paint its confirmation or warning over this waveform.
+  if (trim && edit_notice != edit_notice_t::none
+   && (int32_t)(edit_notice_until_msec - M5.millis()) > 0) { return false; }
+  char title[40];
+  if (trim) {
+    snprintf(title, sizeof(title), "%s  %.3fs", edit_param_labels[edit_param],
+             (double)(edit_param == 0 ? slot.playStart() : slot.playEnd()) / slot.sample_rate);
+  } else if (edit_param == edit_param_speed) {
+    snprintf(title, sizeof(title), "Speed  %u%%", (unsigned)slot.speed_percent);
+  } else if (editing_start || editing_end) {
+    const auto& edge = editing_start ? start : end;
+    snprintf(title, sizeof(title), "%s  %.3fs", editing_start ? "Slice Start" : "Slice End",
+             (double)edge.frame / slot.sample_rate);
+  } else if (edit_param == 14) {
+    if (slot.beat_anchor_enabled) {
+      snprintf(title, sizeof(title), "%s  %.3fs", edit_param_labels[14],
+               (double)slot.beat_anchor_frame / slot.sample_rate);
+    } else {
+      snprintf(title, sizeof(title), "%s  OFF", edit_param_labels[14]);
+    }
+  } else if (!slot.isChopSlice()) {
+    if (slot.beatSyncAvailable()) {
+      const char* state = !slot.beat_sync_enabled ? "OFF"
+                        : stretch_ready(slot, transport_bpm_x100()) ? "LOCK" : "ON";
+      snprintf(title, sizeof(title), "Beat Sync %s  %.2f BPM", state, slot.source_bpm_x100 / 100.0);
+    } else {
+      const uint32_t bpm = transport_bpm_x100();
+      if (slot.awaitsSyncTempo()) {
+        snprintf(title, sizeof(title), "Beat Sync ON  /  WAIT BPM");
+      } else if (bpm) {
+        snprintf(title, sizeof(title), "Sync OFF  /  Use %.2f BPM", bpm / 100.0);
+      } else {
+        snprintf(title, sizeof(title), "Beat Sync OFF");
+      }
+    }
+  } else {
+    snprintf(title, sizeof(title), "Slice %u / %u", slot.chop_slice_index + 1u, (unsigned)slot.chop_slice_count);
+  }
+  canvas.setFont(&fonts::efontJA_16_b);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(m5gfx::textdatum_t::middle_center);
+  canvas.setTextColor(0xFFFFFFu, 0x080810u);
+  const bool stop_notice = edit_notice == edit_notice_t::stop_loop_to_edit_sample
+                        && (int32_t)(edit_notice_until_msec - M5.millis()) > 0;
+  canvas.drawString(stop_notice ? "STOP LOOP TO EDIT SAMPLE" : title, w / 2, 9);
+  sample_preview_cursor_prev_x = -1;
+  push_wave_canvas();
+  return true;
+}
+
+static bool section_has_part_pattern(performance_page_t page)
+{
+  loop_events_guard_t guard;
+  const auto& events = loop_events;
+  return std::any_of(events.begin(), events.end(), [page](const auto& event) {
+    return event.page == page && event.type == loop_event_type_t::note_on && is_part_pattern_event(event);
+  });
+}
+
+static bool part_in_free_play(performance_page_t page)
+{
+  return free_play_for(page) || !section_has_part_pattern(page);
+}
+
+static bool loop_timeline_visible()
+{
+  if (current_mode == sampler_mode_t::mode_rec) { return true; }
+  if (current_mode != sampler_mode_t::mode_play) { return false; }
+  if (loop_playing) { return true; }
+  if (!has_pattern_play(current_page) || !loop_length_fixed) { return false; }
+
+  return section_has_part_pattern(current_page);
+}
+
 static void draw_wave(void) {
   if (ui_surface_exclusive || page_selector_visible) { return; }
   // Core 0 may still be reading one 8px strip from this Canvas. Complete that
@@ -5668,8 +6908,39 @@ static void draw_wave(void) {
                         || rendered_wave_mode != current_mode;
   rendered_wave_page = current_page;
   rendered_wave_mode = current_mode;
-  bool timeline_visible = current_mode == sampler_mode_t::mode_rec
-                       || (current_mode == sampler_mode_t::mode_play && loop_playing);
+  if (chop_prompt.active) {
+    auto& c = wave_canvas;
+    const int cx = c.width() / 2;
+    const bool ja = sampler_menu_is_japanese();
+    const bool overwrite = chop_prompt.occupied != 0;
+    c.fillScreen(0x080810u);
+    c.setFont(&fonts::efontJA_16_b);
+    c.setTextSize(1);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    char line[80];
+    snprintf(line, sizeof(line), "CHOP   /   Pad 1-%u", (unsigned)edit_chop_preview_count);
+    c.setTextColor(0xFFFFFFu);
+    c.drawString(line, cx, 15);
+    if (overwrite) {
+      snprintf(line, sizeof(line), ja ? "%u 個の音源を上書き" :
+        chop_prompt.occupied == 1 ? "Overwrite %u sample" : "Overwrite %u samples",
+        (unsigned)chop_prompt.occupied);
+      c.setTextColor(0xFF6262u);
+      c.drawString(line, cx, 39);
+      c.drawString(ja ? "元に戻せません" : "Cannot be undone", cx, 60);
+    } else {
+      c.setTextColor(button_green_label);
+      c.drawString(ja ? "すべて空きパッドです" : "All pads empty", cx, 48);
+    }
+    c.setTextColor(chop_tempo_color);
+    c.drawString(overwrite
+      ? (ja ? "長押しして離すと実行" : "Hold 0.5s, then release")
+      : (ja ? "テンポを選択" : "Select tempo"), cx, 91);
+    sample_preview_cursor_prev_x = -1;
+    push_wave_canvas();
+    return;
+  }
+  const bool timeline_visible = loop_timeline_visible();
   if (timeline_visible) { fn_information_panel_visible = false; }
   if (recording_pad < 0 && !timeline_visible && draw_fn_information_panel()) { return; }
   if (uses_incremental_wave_transfer()) {
@@ -5693,21 +6964,24 @@ static void draw_wave(void) {
   }
   if (edit_pad >= 0 && edit_pad < (int)def::pad::pad_count && edit_sample_slot_const().isValid()) {
     auto& slot = edit_sample_slot();
-    for (int x = 0; x < w; ++x) {
-      uint32_t a = ((uint64_t)x * slot.frames) / w;
-      uint32_t b = ((uint64_t)(x + 1) * slot.frames) / w;
-      if (b <= a) { b = a + 1; }
-      if (b > slot.frames) { b = slot.frames; }
-      int16_t mn = INT16_MAX;
-      int16_t mx = INT16_MIN;
-      sample_wave_display_envelope(slot, a, b, &mn, &mx);
-      int y0 = (h / 2) - ((int)mx * (h / 2 - 3)) / 32768;
-      int y1 = (h / 2) - ((int)mn * (h / 2 - 3)) / 32768;
-      if (y1 <= y0) { y1 = y0 + 1; }
-      c.drawFastVLine(x, y0, y1 - y0, 0xD0B050u);
+    if (draw_edit_detail_wave(c, slot)) { return; }
+    if (!trim_wave_zoom_active()) {
+      for (int x = 0; x < w; ++x) {
+        uint32_t a = ((uint64_t)x * slot.frames) / w;
+        uint32_t b = ((uint64_t)(x + 1) * slot.frames) / w;
+        if (b <= a) { b = a + 1; }
+        if (b > slot.frames) { b = slot.frames; }
+        int16_t mn = INT16_MAX;
+        int16_t mx = INT16_MIN;
+        sample_wave_display_envelope(slot, a, b, &mn, &mx);
+        int y0 = sample_wave_y(mx, h);
+        int y1 = sample_wave_y(mn, h);
+        if (y1 <= y0) { y1 = y0 + 1; }
+        c.drawFastVLine(x, y0, y1 - y0, 0xD0B050u);
+      }
+      draw_sample_points(c, slot, true);
+      draw_sample_sustain_points(c, slot);
     }
-    draw_sample_points(c, slot, true);
-    draw_sample_sustain_points(c, slot);
     if (edit_chop_page) {
       // Show musical cut anchors against the complete source waveform. During
       // TAP CUT the lines appear as they are entered; after planning they show
@@ -5725,16 +6999,13 @@ static void draw_wave(void) {
         c.drawFastVLine(std::max(0, cut_x - 1), 2, h - 4, 0x503418u);
         c.drawFastVLine(cut_x, 2, h - 4, 0xFFB050u);
       }
-      const bool needs_bgm = edit_notice == edit_notice_t::chop_needs_bgm
-        && (int32_t)(edit_notice_until_msec - M5.millis()) > 0;
-      const char* mode = edit_chop_fit_mode == chop_fit_mode_t::fit_bgm ? "FIT TO BEAT" : "KEEP SPEED";
       const uint8_t count = edit_chop_count_mode == chop_count_mode_t::four ? 4
                           : edit_chop_count_mode == chop_count_mode_t::eight ? 8
                           : edit_chop_count_mode == chop_count_mode_t::twelve ? 12
                           : edit_chop_count_mode == chop_count_mode_t::manual
                             ? edit_chop_manual_count : 0;
       const int chip_w = 174;
-      const int chip_h = 58;
+      const int chip_h = 40;
       const int chip_x = (w - chip_w) / 2;
       const int chip_y = (h - chip_h) / 2;
       c.fillRoundRect(chip_x, chip_y, chip_w, chip_h, 5, 0x040408u);
@@ -5743,47 +7014,42 @@ static void draw_wave(void) {
       c.setFont(&fonts::efontJA_16_b);
       c.setTextSize(1);
       c.setTextDatum(m5gfx::textdatum_t::middle_center);
-      if (needs_bgm) {
-        c.setTextColor(0xFFFFFFu);
-        c.drawString("NOTHING TO FIT", w / 2, chip_y + chip_h / 2);
-      } else {
-        c.setTextColor(0xF0C050u);
-        char title[24] = "CHOP";
-        if (edit_chop_tap_cut_active) {
-          snprintf(title, sizeof(title), "TAP CUT %u/12",
-                   (unsigned)edit_chop_tap_boundary_count);
-        } else if (edit_chop_preview_last >= 0 && edit_chop_preview_count) {
-          snprintf(title, sizeof(title), "PREVIEW P%u/%u",
-                   (unsigned)edit_chop_preview_last + 1,
-                   (unsigned)edit_chop_preview_count);
-        }
-        c.drawString(title, w / 2, chip_y + 11);
-        c.setTextColor(edit_chop_fit_mode == chop_fit_mode_t::fit_bgm ? 0x70D8FFu : 0xC0C8D8u);
-        c.drawString(mode, w / 2, chip_y + 29);
-        char count_text[24] = {};
-        if (edit_chop_count_mode == chop_count_mode_t::tap_cut
-         && edit_chop_preview_plan_valid) {
-          snprintf(count_text, sizeof(count_text), "%u SLICES",
-                   (unsigned)edit_chop_preview_count);
-        } else if (edit_chop_count_mode == chop_count_mode_t::tap_cut) {
-          snprintf(count_text, sizeof(count_text), "TAP TO SLICE");
-        } else {
-          snprintf(count_text, sizeof(count_text), "%u SLICES", (unsigned)count);
-        }
-        c.setTextColor(0xFFFFFFu);
-        c.drawString(count_text, w / 2, chip_y + 47);
+      char title[24] = "CHOP";
+      if (edit_chop_tap_cut_active) {
+        snprintf(title, sizeof(title), "TAP CUT %u/12",
+                 (unsigned)edit_chop_tap_boundary_count);
+      } else if (edit_chop_preview_last >= 0 && edit_chop_preview_count) {
+        snprintf(title, sizeof(title), "PREVIEW P%u/%u",
+                 (unsigned)edit_chop_preview_last + 1,
+                 (unsigned)edit_chop_preview_count);
       }
+      char count_text[24] = {};
+      if (edit_chop_count_mode == chop_count_mode_t::tap_cut
+       && edit_chop_preview_plan_valid) {
+        snprintf(count_text, sizeof(count_text), "%u SLICES",
+                 (unsigned)edit_chop_preview_count);
+      } else if (edit_chop_count_mode == chop_count_mode_t::tap_cut) {
+        snprintf(count_text, sizeof(count_text), "TAP TO SLICE");
+      } else {
+        snprintf(count_text, sizeof(count_text), "%u SLICES", (unsigned)count);
+      }
+      c.setTextColor(0xF0C050u);
+      c.drawString(title, w / 2, chip_y + 11);
+      c.setTextColor(0xFFFFFFu);
+      c.drawString(count_text, w / 2, chip_y + 29);
       sample_preview_cursor_prev_x = -1;
       push_wave_canvas();
       return;
     }
-    uint32_t accent = edit_param == 0 ? 0xFF7050u : edit_param == 1 ? 0x50A0FFu
-                    : edit_param == 2 ? 0x60E080u : edit_param == 3 ? 0xB080FFu
+    uint32_t accent = edit_param == 0 ? edit_start_color : edit_param == 1 ? 0x50A0FFu
+                    : edit_param == 2 ? button_green_label : edit_param == 3 ? 0xB080FFu
                     : edit_param == 4 ? 0xF0D060u : edit_param == 5 ? 0x50C8D8u
                     : edit_param == 6 ? 0xD080E0u : edit_param <= 8 ? 0x50D8D0u
-                    : edit_param == 9 ? 0xF0A050u : edit_param == 10 ? 0x80E0B0u
-                    : edit_param == 11 ? 0xFF8060u : edit_param == 12 ? 0x70B8FFu
-                    : 0xC090FFu;
+                    : edit_param == 9 ? button_orange : edit_param == 10 ? 0x80E0B0u
+                    : edit_param == 11 ? button_orange : edit_param == 12 ? 0x70B8FFu
+                    : edit_param == 13 ? 0xC090FFu
+                    : edit_param == edit_param_beat_sync
+                      ? (slot.isChopSlice() ? 0x808088u : 0x50C8D8u) : 0xE8C040u;
     char value[24];
     if (edit_param == 0) {
       snprintf(value, sizeof(value), "%.2fs", slot.sample_rate ? (float)slot.playStart() / slot.sample_rate : 0.0f);
@@ -5792,7 +7058,16 @@ static void draw_wave(void) {
     } else if (edit_param == 2) {
       snprintf(value, sizeof(value), "%u%%", (unsigned)((slot.volume_q8 * 100u) / 256u));
     } else if (edit_param == 3) {
-      snprintf(value, sizeof(value), "%u%%", (unsigned)((slot.pitch_q8 * 100u) / 256u));
+      const uint32_t bpm = transport_bpm_x100();
+      const uint32_t length = stretch_target_frames(slot, bpm);
+      const bool pending = length && !stretch_ready(slot, bpm) && pitch_preview != pitch_preview_t::deferred;
+      const bool full = pending && !slot.renderAsset()->stretched && length * sizeof(int16_t) > sampler_pool_t::freeBytes();
+      if (full) { snprintf(value, sizeof(value), "NO MEM"); }
+      else {
+        const int steps = sampler_pitch::edit_pitch_semitones(slot.pitch_q8);
+        snprintf(value, sizeof(value), "%s%d semitone%s%s", steps > 0 ? "+" : "", steps,
+                 steps == 1 || steps == -1 ? "" : "s", pending ? "..." : "");
+      }
     } else if (edit_param == 4) {
       snprintf(value, sizeof(value), "%s", sample_repeat_label(slot));
     } else if (edit_param == 5) {
@@ -5809,6 +7084,19 @@ static void draw_wave(void) {
       snprintf(value, sizeof(value), "%ums", (unsigned)slot.synth_attack_ms);
     } else if (edit_param == 13) {
       snprintf(value, sizeof(value), "%+d cent", (int)slot.synth_tune_cents);
+    } else if (edit_param == 14) {
+      if (slot.beat_anchor_enabled && slot.sample_rate) {
+        snprintf(value, sizeof(value), "%.3fs",
+                 (float)slot.beat_anchor_frame / slot.sample_rate);
+      } else {
+        snprintf(value, sizeof(value), "OFF");
+      }
+    } else if (edit_param == edit_param_beat_sync) {
+      if (slot.beatSyncAvailable()) {
+        snprintf(value, sizeof(value), "%.2f BPM", slot.source_bpm_x100 / 100.0);
+      } else {
+        snprintf(value, sizeof(value), "%s", slot.awaitsSyncTempo() ? "WAIT BPM" : "OFF");
+      }
     } else if (edit_param == 11) {
       snprintf(value, sizeof(value), "%s", slot.choke_enabled ? "ON" : "OFF");
     } else {
@@ -5854,10 +7142,15 @@ static void draw_wave(void) {
     bool compact_chip = edit_value_compact_visible
       && (int32_t)(edit_value_activity_until - M5.millis()) > 0;
     if (!compact_chip) { edit_value_compact_visible = false; }
+    if (pitch_preview == pitch_preview_t::requested) {
+      snprintf(value, sizeof(value), "Rendering...");
+      compact_chip = true;
+    }
     if (notice_visible) { compact_chip = false; }
     const int chip_w = notice_visible ? 218
                      : compact_chip ? std::max<int>(46, (int)strlen(value) * 10 + 18)
-                     : edit_param >= 4 ? std::max<int>(80, (int)strlen(value) * 10 + 18) : 80;
+                     : edit_param >= 14 ? std::max<int>(132, (int)strlen(value) * 10 + 18)
+                     : edit_param >= 3 ? std::max<int>(80, (int)strlen(value) * 10 + 18) : 80;
     const int chip_h = notice_visible ? 46 : compact_chip ? 24 : 42;
     const int chip_x = (w - chip_w) / 2;
     const int chip_y = (h - chip_h) / 2;
@@ -5955,10 +7248,6 @@ static void draw_wave(void) {
         line1 = "STOP LOOP TO EDIT";
         line2 = "SAMPLE";
         break;
-      case edit_notice_t::chop_needs_bgm:
-        line1 = "NOTHING TO FIT";
-        line2 = "";
-        break;
       case edit_notice_t::chop_sampler_only:
         line1 = "CHOP SAMPLE";
         line2 = "SAMPLER ONLY";
@@ -5985,15 +7274,23 @@ static void draw_wave(void) {
     }
 
     char info[48];
-    snprintf(info, sizeof(info), "P%d %.2fs Vol %u Pit %u"
+    const int steps = sampler_pitch::edit_pitch_semitones(slot.pitch_q8);
+    snprintf(info, sizeof(info), "P%d %.2fs Vol %u Pit %s%d st"
       , pad_display_number((uint8_t)edit_pad)
       , slot.sample_rate ? (float)slot.playFrames() / slot.sample_rate : 0.0f
       , (unsigned)((slot.volume_q8 * 100u) / 256u)
-      , (unsigned)((slot.pitch_q8 * 100u) / 256u));
+      , steps > 0 ? "+" : "", steps);
     c.setTextSize(1);
     c.setTextDatum(m5gfx::textdatum_t::top_left);
     c.setTextColor(0xFFFFFFu, 0x080810u);
     c.drawString(info, 3, h - 16);
+    if (edit_source_page == performance_page_t::drum) {
+      char label[sizeof(slot.name)];
+      copy_beat_label(label, sizeof(label), slot.name, slot.name + strlen(slot.name), sizeof(label));
+      c.setFont(&fonts::efontJA_10_b);
+      draw_beat_name_lines(c, label, 3, 2, w - 6, 10, 3);
+      c.setFont(&fonts::efontJA_16_b);
+    }
     sample_preview_cursor_prev_x = -1;
     push_wave_canvas();
     return;
@@ -6098,8 +7395,22 @@ static void draw_wave(void) {
     return;
   }
   if (current_mode == sampler_mode_t::mode_sound) {
+    if (synth_sound_surface_active()) {
+      draw_synth_sound_details(c);
+      push_wave_canvas();
+      return;
+    }
     if (current_page == performance_page_t::drum
      && beat_format == beat_format_t::audio && audio_beat.isValid()) {
+      if (loop_sections[current_loop_section].audio_beat_removed) {
+        c.setFont(&fonts::efontJA_16_b);
+        c.setTextSize(1);
+        c.setTextColor(0xA0A0A8u, 0x080810u);
+        c.setTextDatum(m5gfx::textdatum_t::middle_center);
+        c.drawString("NO AUDIO BEAT", w / 2, h / 2);
+        push_wave_canvas();
+        return;
+      }
       for (int x = 0; x < w; ++x) {
         const uint32_t a = ((uint64_t)x * audio_beat.frames) / w;
         uint32_t b = ((uint64_t)(x + 1) * audio_beat.frames) / w;
@@ -6145,8 +7456,8 @@ static void draw_wave(void) {
         int16_t mn = INT16_MAX;
         int16_t mx = INT16_MIN;
         sample_wave_display_envelope(slot, a, b, &mn, &mx);
-        int y0 = (h / 2) - ((int)mx * (h / 2 - 3)) / 32768;
-        int y1 = (h / 2) - ((int)mn * (h / 2 - 3)) / 32768;
+        int y0 = sample_wave_y(mx, h);
+        int y1 = sample_wave_y(mn, h);
         if (y1 <= y0) { y1 = y0 + 1; }
         c.drawFastVLine(x, y0, y1 - y0, 0xD0B050u);
       }
@@ -6155,11 +7466,12 @@ static void draw_wave(void) {
       c.setTextDatum(m5gfx::textdatum_t::top_left);
       c.setTextColor(0xFFFFFFu, 0x080810u);
       char info[48];
-      snprintf(info, sizeof(info), "REC P%d %.2fs V%u P%u%s"
+      const int steps = sampler_pitch::edit_pitch_semitones(slot.pitch_q8);
+      snprintf(info, sizeof(info), "REC P%d %.2fs V%u P%s%d st%s"
         , pad_display_number((uint8_t)wave_pad)
         , slot.sample_rate ? (float)slot.playFrames() / slot.sample_rate : 0.0f
         , (unsigned)((slot.volume_q8 * 100u) / 256u)
-        , (unsigned)((slot.pitch_q8 * 100u) / 256u)
+        , steps > 0 ? "+" : "", steps
         , slot.reverse ? " R" : "");
       c.drawString(info, 3, 3);
     } else {
@@ -6175,8 +7487,7 @@ static void draw_wave(void) {
     push_wave_canvas();
     return;
   }
-  if (current_mode == sampler_mode_t::mode_rec
-   || (current_mode == sampler_mode_t::mode_play && loop_playing)) {
+  if (timeline_visible) {
     draw_loop_timeline(false, page_switch);
     return;
   }
@@ -6215,6 +7526,7 @@ static void draw_wave(void) {
 
 static void draw_tabs(void) {
   if (ui_surface_exclusive) { return; }
+  dirty_tabs = false;
   // A page change may already have queued a cached Pad-grid transfer on the
   // Core-0 renderer. Serialize this direct LCD update with that transfer;
   // music decoding lengthens the overlap window enough to otherwise trip the
@@ -6256,6 +7568,8 @@ enum class icon_t : uint8_t {
   reverse,     // 逆再生
   trash,       // 削除
   volume,      // 音量
+  ok,          // 確定
+  touch,       // Melody Touch
   exit_door,   // 編集終了
   one_shot,    // One (▶+終端バー)
   hold_gate,   // Hold (ゲート波形)
@@ -6275,6 +7589,8 @@ static const sampler_icon_t& icon_asset(icon_t icon, bool large)
   case icon_t::trash:      return large ? icon_trash_24   : icon_trash_12;
   case icon_t::volume:     return large ? icon_volume_24  : icon_volume_12;
   case icon_t::mute:       return large ? icon_mute_24    : icon_mute_12;
+  case icon_t::ok:         return icon_ok_24;
+  case icon_t::touch:      return icon_touch_24;
   case icon_t::exit_door:  return large ? icon_exit_24    : icon_exit_12;
   case icon_t::one_shot:   return large ? icon_one_24     : icon_one_12;
   case icon_t::hold_gate:  return large ? icon_hold_24    : icon_hold_12;
@@ -6416,7 +7732,7 @@ static void draw_pad_frame(int pad)
   const uint32_t frame = sample_delete_targeted(pad) ? 0xFFFFFFu
                        : active ? color.bg_hi
                        : sound_pad_focused(pad) ? 0xFFFFFFu
-                                               : pad_off_background(color);
+                                               : performance_pad_background(color);
   const int x = grid_x + (pad % 4) * col_pitch;
   const int y = grid_y + (pad / 4) * row_pitch;
   auto& d = M5.Display;
@@ -6426,16 +7742,139 @@ static void draw_pad_frame(int pad)
   d.endWrite();
 }
 
+static void draw_pad_submenu_arrow(m5gfx::LovyanGFX& d, int x, int y, uint32_t accent)
+{
+  const int cy = y + cell_h - 9;
+  for (int cx : {x + pad_w - 16, x + pad_w - 10}) {
+    d.drawLine(cx, cy - 3, cx + 3, cy, accent);
+    d.drawLine(cx + 3, cy, cx, cy + 3, accent);
+  }
+}
+
+static void draw_audio_pad_label(m5gfx::LovyanGFX& d, int pad, int x, int y,
+                                 uint32_t background, bool badges)
+{
+  const auto& slot = sample_surface_slot((uint8_t)pad);
+  const bool beat = current_page == performance_page_t::drum;
+  const bool name = beat ? pad_labels.beat_name : pad_labels.sample_name;
+  const bool muted = loop_is_muted(current_page, (uint8_t)pad);
+  const uint32_t foreground = muted ? 0x707078u : 0xFFFFFFu;
+  if (!slot.isValid() || (beat && !beat_sound_surface(current_page))) {
+    if (name) { d.drawFastHLine(x + pad_w / 2 - 4, y + cell_h / 2, 9, foreground); }
+    return;
+  }
+
+  if (!name) {
+    const int wx = x + 4;
+    const int ww = pad_w - 8;
+    const int cy = y + cell_h / 2;
+    const uint32_t wave_color = muted ? 0x686868u : 0xF0D060u;
+    const uint32_t center_color = muted ? 0x404040u : 0x805020u;
+    d.drawFastHLine(wx, cy, ww, center_color);
+    update_pad_wave_shape(pad, slot);
+    const auto& shape = pad_wave_shape[pad];
+    for (uint8_t column = 0; column < pad_wave_columns; ++column) {
+      int height = shape.bottom[column] - shape.top[column];
+      d.fillRect(wx + column * pad_wave_column_width, y + shape.top[column],
+                 pad_wave_column_width, std::max(1, height), wave_color);
+    }
+  }
+  if (badges) {
+    // 再生方式/ミュートのアイコンバッジ。縁取りを避け、単色面に大きめに描く。
+    int bx = x + pad_w - 10;
+    int by = y + 10;
+    uint32_t plate = 0x08080Cu;
+    d.fillRoundRect(x + pad_w - 19, y + 1, 18, 18, 3, plate);
+    if (muted) {
+      draw_icon(d, icon_t::mute, bx, by, 5, button_red, plate);
+    } else {
+      icon_t icon = slot.loop_enabled ? icon_t::loop_arrow
+                  : slot.hold_enabled ? icon_t::hold_gate
+                                      : icon_t::one_shot;
+      draw_icon(d, icon, bx, by, 5, 0xFFFFFFu, plate);
+      if (slot.loop_enabled && slot.hold_enabled) {
+        d.setFont(&fonts::efontJA_16_b);
+        d.setTextSize(1);
+        // In Name mode keep H on the icon row, above the full-width label.
+        d.setTextDatum(name ? m5gfx::textdatum_t::top_left : m5gfx::textdatum_t::bottom_right);
+        d.setTextColor(0x80D0FFu, name ? background : plate);
+        if (name) { d.drawString("H", x + 4, y + 3); }
+        else { d.drawString("H", x + pad_w - 3, y + cell_h - 3); }
+      }
+    }
+  }
+  if (name) {
+    const int cx = x + pad_w / 2;
+    const int cy = y + (badges ? 28 : cell_h / 2);
+    if (!slot.name[0]) { d.drawFastHLine(cx - 4, cy, 9, foreground); return; }
+    draw_pad_name(d, slot, cx, cy, foreground, background, pad_w - 4);
+  }
+}
+
+static uint8_t pitched_note_for_order(performance_page_t page, uint8_t order)
+{
+  const auto& settings = page_settings(page);
+  const uint8_t scale = std::min<uint8_t>(harmony_scale, sampler_scale_count - 1);
+  return (uint8_t)std::clamp<int>(sampler_scale_notes[scale][order]
+    + pitched_page_key(page) + pitched_page_octave_semitones(page, settings), 0, 127);
+}
+
+static void draw_pitched_pad_label(m5gfx::LovyanGFX& d, int x, int y, uint8_t order,
+                                   bool muted, uint32_t background)
+{
+  const uint8_t note = pitched_note_for_order(current_page, order);
+  const uint8_t pc = note % 12;
+  const char letter[] = { "CDDEEFFGAABB"[pc], 0 };
+  const uint32_t fg = muted ? blend_rgb24(background, 0xFFFFFFu, 1, 2) : 0xFFFFFFu;
+  d.setTextDatum(m5gfx::textdatum_t::top_left);
+  d.setTextColor(fg, background);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextSize(2);
+  d.drawString(letter, x + 13, y + 6);
+  d.setTextSize(1);
+
+  // Reserve the right column for the accidental above the octave.
+  const int right = x + pad_w - 3;
+  d.setTextDatum(m5gfx::textdatum_t::top_right);
+  if (pc == 6) {
+    d.drawString("#", right, y + 4);
+  } else if (pc == 1 || pc == 3 || pc == 8 || pc == 10) {
+    // A flat has a tapered bowl, unlike the lowercase letter b.
+    const int left = right - 8;
+    d.fillRect(left, y + 5, 2, 14, fg);
+    d.drawFastHLine(left + 2, y + 10, 4, fg);
+    d.drawFastHLine(left + 2, y + 11, 5, fg);
+    d.fillRect(left + 6, y + 12, 2, 2, fg);
+    for (int row = 0; row < 5; ++row) {
+      d.drawFastHLine(left + 5 - row, y + 14 + row, 2, fg);
+    }
+  }
+  char octave[4];
+  snprintf(octave, sizeof(octave), "%d", note / 12 - 1);
+  if (note < 12) { d.setFont(&fonts::efontJA_10_b); }
+  d.setTextDatum(m5gfx::textdatum_t::bottom_right);
+  d.drawString(octave, right, y + cell_h - 3);
+
+  d.setFont(&fonts::efontJA_10_b);
+  d.setTextDatum(m5gfx::textdatum_t::top_left);
+  d.setTextColor(blend_rgb24(background, 0xFFFFFFu, 3, 4), background);
+  char number[4];
+  snprintf(number, sizeof(number), "%u", (unsigned)order + 1);
+  d.drawString(number, x + 3, y + 3);
+}
+
 static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int origin_y = 0)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
-  auto& c = pad_colors(pad);
-  auto& slot = current_mode == sampler_mode_t::mode_sound
-             ? sample_surface_slot((uint8_t)pad) : sampler_pool_t::slot[pad];
   const int x = grid_x + (pad % 4) * col_pitch - origin_x;
   const int y = grid_y + (pad / 4) * row_pitch - origin_y;
+  if (edit_pad < 0 && synth_sound_surface_active()) {
+    draw_synth_sound_pad(d, pad_display_number(pad), x, y);
+    return;
+  }
+  auto& c = pad_colors(pad);
   // パッド本体は常にOFF色で描く。演奏状態は最後に外枠だけで示す。
-  uint32_t background = pad_off_background(c);
+  uint32_t background = performance_pad_background(c);
   if (current_page == performance_page_t::drum && beat_format != beat_format_t::pattern) {
     background = pad_off_background(empty_color);
   }
@@ -6451,14 +7890,34 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     const char* label = "";
     uint32_t accent = 0x606068u;
     bool enabled = false;
+    bool synth_assignment = false;
     bool focused = false;
     bool trash = false;
-    bool menu_back = false;
-    if (edit_chop_page) {
+    const bool sync_locked = edit_timing_page && number == 7 && edited.isChopSlice();
+    const bool edge_locked = edit_timing_page && edited.isChopSlice() && (number == 9 || number == 10)
+                          && !chop_edge_editable((uint8_t)edit_pad, number == 9);
+    if (edit_timing_page) {
+      if (number == 3) {
+        label = "Point";
+        accent = 0xE8C040u;
+        enabled = edited.beatAnchorValid();
+        focused = edit_param == 14;
+      } else if (speed_button(number)) {
+        label = number == 5 ? "50%" : "200%";
+        accent = speed_color;
+        focused = edited.speed_percent == speed_button(number);
+      } else if (number == 7) {
+        label = "Sync";
+        accent = sync_locked ? 0x585860u : 0x50C8D8u;
+        enabled = !sync_locked && edited.beat_sync_enabled;
+      } else if ((number == 9 || number == 10) && edited.isChopSlice()) {
+        label = number == 9 ? "Start" : "End";
+        accent = edge_locked ? 0x585860u : number == 9 ? edit_start_color : edit_end_color;
+        focused = !edge_locked && edit_param == (number == 9 ? edit_param_slice_start : edit_param_slice_end);
+      }
+    } else if (edit_chop_page) {
       switch (number) {
-      case 1: label = "FIT"; accent = 0x70D8FFu; enabled = edit_chop_fit_mode == chop_fit_mode_t::fit_bgm; break;
-      case 2: label = "KEEP"; accent = 0xA0A8B8u; enabled = edit_chop_fit_mode == chop_fit_mode_t::keep_speed; break;
-      case 4: label = "TAP CUT"; accent = 0xFFB050u; enabled = edit_chop_count_mode == chop_count_mode_t::tap_cut; focused = edit_chop_tap_cut_active; break;
+      case 4: label = "TAP CUT"; accent = 0xFFBC40u; enabled = edit_chop_count_mode == chop_count_mode_t::tap_cut; focused = edit_chop_tap_cut_active; break;
       case 5: label = "4"; accent = 0xF0C050u; enabled = edit_chop_count_mode == chop_count_mode_t::four; break;
       case 6: label = "8"; accent = 0xF0C050u; enabled = edit_chop_count_mode == chop_count_mode_t::eight; break;
       case 7: label = "12"; accent = 0xF0C050u; enabled = edit_chop_count_mode == chop_count_mode_t::twelve; break;
@@ -6470,36 +7929,38 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       case 1:
         label = "Mel";
         accent = performance_page_colors[(uint8_t)performance_page_t::melody];
-        enabled = melody_settings.source == synth_tone_source_t::pad && melody_settings.pad == (uint8_t)edit_pad;
+        synth_assignment = synth_pad_assignment_matches(performance_page_t::melody, (uint8_t)edit_pad);
+        enabled = synth_assignment;
         break;
       case 2:
         label = "Chord";
         accent = performance_page_colors[(uint8_t)performance_page_t::chord];
-        enabled = chord_settings.source == synth_tone_source_t::pad && chord_settings.pad == (uint8_t)edit_pad;
+        synth_assignment = synth_pad_assignment_matches(performance_page_t::chord, (uint8_t)edit_pad);
+        enabled = synth_assignment;
         break;
       case 3:
         label = "Bass";
         accent = performance_page_colors[(uint8_t)performance_page_t::bass];
-        enabled = bass_settings.source == synth_tone_source_t::pad && bass_settings.pad == (uint8_t)edit_pad;
+        synth_assignment = synth_pad_assignment_matches(performance_page_t::bass, (uint8_t)edit_pad);
+        enabled = synth_assignment;
         break;
-      case 4:
+      case 5:
         label = "Atk";
         accent = 0x70B8FFu;
         focused = edit_param == 12;
         break;
-      case 5:
+      case 6:
+        label = "Rel";
+        accent = button_orange;
+        focused = edit_param == 9;
+        break;
+      case 7:
         label = "Tune";
         accent = 0xC090FFu;
         focused = edit_param == 13;
         break;
-      case 8:
-        label = "Back";
-        accent = 0xFFD0D0u;
-        enabled = true;
-        menu_back = true;
-        break;
       case 9:
-        label = "Sustain";
+        label = "Sus";
         accent = 0x80E0B0u;
         enabled = sustain_ready;
         focused = edit_param == 10;
@@ -6514,11 +7975,6 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
         accent = 0x50D8D0u;
         focused = edit_param == 8;
         break;
-      case 12:
-        label = "Rel";
-        accent = 0xF0A050u;
-        focused = edit_param == 9;
-        break;
       default:
         break;
       }
@@ -6528,14 +7984,17 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       accent = 0xF0C050u;
       break;
     case 2:
-      label = "Choke";
-      accent = 0xFF8060u;
-      enabled = edited.choke_enabled;
-      focused = edit_param == 11;
+      label = "Synth";
+      accent = 0x50D8D0u;
+      enabled = sustain_ready;
+      break;
+    case 3:
+      label = "Time";
+      accent = 0xE8C040u;
       break;
     case 4:
       trash = true;
-      accent = 0xFF6060u;
+      accent = button_red;
       break;
     case 5:
       label = "Hold";
@@ -6556,27 +8015,28 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       focused = edit_param == 6;
       break;
     case 8:
-      label = "Synth";
-      accent = 0x50D8D0u;
-      enabled = sustain_ready;
+      label = "Choke";
+      accent = button_orange;
+      enabled = edited.choke_enabled;
+      focused = edit_param == 11;
       break;
-    case 9: label = "Start"; focused = edit_param == 0; accent = 0xFF7050u; break;
+    case 9: label = "Start"; focused = edit_param == 0; accent = edit_start_color; break;
     case 10: label = "End"; focused = edit_param == 1; accent = 0x50A0FFu; break;
-    case 11: label = "Vol"; focused = edit_param == 2; accent = 0x60E080u; break;
+    case 11: label = "Vol"; focused = edit_param == 2; accent = button_green_label; break;
     case 12: label = "Pitch"; focused = edit_param == 3; accent = 0xB080FFu; break;
     default: break;
     }
     if (edit_source_page == performance_page_t::drum && !edit_synth_page && !edit_chop_page
-     && (number == 1 || number == 8)) {
+     && (number >= 1 && number <= 3)) {
       label = "";
       accent = 0x606068u;
       enabled = false;
       focused = false;
     }
-    const bool chop_locked = chop_edit_control_locked(
+    const bool chop_locked = !edit_timing_page && chop_edit_control_locked(
       edited, number, edit_synth_page, edit_chop_page);
     if (chop_locked) {
-      if (!edit_synth_page && !edit_chop_page && number == 2) {
+      if (!edit_synth_page && !edit_chop_page && number == 8) {
         enabled = true;  // Choke is fixed ON for every Chop Slice.
       } else {
         accent = 0x585860u;
@@ -6586,20 +8046,25 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     }
     const bool assigned = label[0] || trash;
     const bool pressed = pads[pad].pressed;
-    const bool active = focused || (pressed && !chop_locked);
-    const uint32_t function_bg = menu_back ? 0x483030u : assigned
+    const bool active = focused || (pressed && !chop_locked && !sync_locked && !edge_locked);
+    const uint32_t function_bg = assigned
       ? scale_rgb24(accent, active ? 3 : enabled ? 2 : 1, active ? 8 : enabled ? 9 : 7)
       : 0x18181Eu;
     d.fillRoundRect(x, y, pad_w, cell_h, 6, function_bg);
     d.setFont(&fonts::efontJA_16_b);
     d.setTextSize(1);
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
-    d.setTextColor(active ? 0xFFFFFFu : menu_back ? 0xFFD0D0u : accent, function_bg);
+    const uint32_t text_color = active ? 0xFFFFFFu : accent;
+    d.setTextColor(text_color, function_bg);
     if (trash) {
       draw_icon(d, icon_t::trash, x + pad_w / 2, y + cell_h / 2, 8,
                 active ? 0xFFFFFFu : accent, function_bg);
     } else {
-      if (edit_chop_page && number == 4) {
+      if (edit_timing_page && (number == 3 || number == 7 || (edited.isChopSlice() && (number == 9 || number == 10)))) {
+        d.drawString(number == 3 ? "Beat" : number == 7 ? label : "Slice", x + pad_w / 2, y + cell_h / 2 - 8);
+        d.drawString(number != 7 ? label : sync_locked ? "—" : enabled ? "ON" : "OFF",
+                     x + pad_w / 2, y + cell_h / 2 + 8);
+      } else if (edit_chop_page && number == 4) {
         d.drawString("TAP", x + pad_w / 2, y + cell_h / 2 - 8);
         d.drawString("CUT", x + pad_w / 2, y + cell_h / 2 + 8);
       } else if (edit_chop_page && number == 8) {
@@ -6611,8 +8076,25 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
         d.drawString(label, x + pad_w / 2, y + cell_h / 2);
       }
     }
+    if (!edit_timing_page && !edit_synth_page && !edit_chop_page
+     && number >= 1 && number <= 3 && assigned && !chop_locked
+     && !(loop_playing && sample_edit_requires_stopped_loop(number))) {
+      draw_pad_submenu_arrow(d, x, y, accent);
+    }
+    if (edit_synth_page && number >= 1 && number <= 3) {
+      // A small check badge shows the actual part assignment without a bitmap asset.
+      const int badge_x = x + pad_w - 9;
+      const int badge_y = y + 8;
+      if (synth_assignment) {
+        d.fillCircle(badge_x, badge_y, 6, accent);
+        d.drawLine(badge_x - 3, badge_y, badge_x - 1, badge_y + 2, 0xFFFFFFu);
+        d.drawLine(badge_x - 1, badge_y + 2, badge_x + 3, badge_y - 2, 0xFFFFFFu);
+      } else {
+        d.drawCircle(badge_x, badge_y, 5, scale_rgb24(accent, 1, 2));
+      }
+    }
     if (focused) { d.fillRect(x + 7, y + cell_h - 5, pad_w - 14, 2, accent); }
-    const uint32_t frame = menu_back ? 0x606078u : assigned
+    const uint32_t frame = assigned
       ? (active ? accent : enabled ? scale_rgb24(accent, 3, 4) : scale_rgb24(accent, 1, 2))
       : 0x282830u;
     d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
@@ -6626,45 +8108,56 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       if (mapped_part != mixer_part_t::count) {
         const uint8_t part = (uint8_t)mapped_part;
         const uint32_t color = mixer_part_colors[part];
-        const uint32_t bg = mixer_part_muted[part] ? 0x141418u : scale_rgb24(color, 1, 5);
+        const uint32_t bg = active_mix().muted[part] ? 0x141418u : scale_rgb24(color, 1, 5);
         d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
         d.setFont(&fonts::efontJA_16_b);
         d.setTextSize(1);
         d.setTextDatum(m5gfx::textdatum_t::top_center);
-        d.setTextColor(mixer_part_muted[part] ? 0x707078u : color, bg);
+        d.setTextColor(active_mix().muted[part] ? 0x707078u : color, bg);
         d.drawString(mixer_part_labels[part], x + pad_w / 2, y + 5);
         char value[8];
-        snprintf(value, sizeof(value), mixer_part_muted[part] ? "MUTE" : "%u%%",
-                 (unsigned)mixer_part_volume[part]);
+        snprintf(value, sizeof(value), active_mix().muted[part] ? "MUTE" : "%u%%",
+                 (unsigned)active_mix().volume[part]);
         d.setTextDatum(m5gfx::textdatum_t::bottom_center);
         d.drawString(value, x + pad_w / 2, y + cell_h - 5);
         const bool held = pads[pad].pressed;
         d.drawRoundRect(x, y, pad_w, cell_h, 6, held ? 0xFFFFFFu : color);
         return;
       }
+      if (number == 8) {
+        const bool enabled = loop_section_count > 1;
+        const uint32_t bg = enabled ? mixer_apply_bg : 0x101014u;
+        const uint32_t color = !enabled ? 0x505058u : pads[pad].pressed ? 0xFFFFFFu : mixer_apply_color;
+        d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
+        d.drawRoundRect(x, y, pad_w, cell_h, 6, enabled ? color : 0x282830u);
+        d.setFont(&fonts::efontJA_16_b);
+        d.setTextSize(1);
+        d.setTextDatum(m5gfx::textdatum_t::middle_center);
+        d.setTextColor(color, bg);
+        d.drawString("APPLY", x + pad_w / 2, y + cell_h / 2 - 8);
+        d.drawString("S1-S4", x + pad_w / 2, y + cell_h / 2 + 8);
+        return;
+      }
       if (number >= 9 && number <= 12) {
         const uint8_t scene = number - 9;
         const bool valid = mixer_snapshot[scene].valid;
-        const bool pending = mixer_pending_snapshot == (int8_t)scene;
         const bool selected = pads[pad].pressed;
-        const bool applied = mixer_applied_snapshot == (int8_t)scene;
+        const bool applied = active_mix().scene == (int8_t)scene;
         static constexpr uint32_t scene_color = 0x80D0FFu;
-        const bool blink = ((M5.millis() / 250) & 1u) == 0;
         const uint32_t bg = applied ? scene_color : 0x08080Cu;
         const uint32_t text = applied ? 0x08080Cu
           : valid ? scene_color : 0x909098u;
         const uint32_t frame = selected ? 0xFFFFFFu
-          : pending && blink ? 0xFFFFFFu
           : valid ? scene_color : 0x202028u;
         d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
         d.setFont(&fonts::efontJA_16_b);
         d.setTextSize(2);
         d.setTextDatum(m5gfx::textdatum_t::middle_center);
         d.setTextColor(text, bg);
-        char label[2] = { (char)('1' + scene), 0 };
+        char label[2] = { (char)('A' + scene), 0 };
         d.drawString(label, x + pad_w / 2, y + cell_h / 2);
         d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
-        if (valid || pending || selected || applied) {
+        if (valid || selected || applied) {
           d.drawRoundRect(x + 1, y + 1, pad_w - 2, cell_h - 2, 5, frame);
         }
         return;
@@ -6688,7 +8181,6 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       accent = fx_control_colors[fx_delay_index]; break;
     case 9: line1 = fx_target_label_for_pad_number(9); break;
     case 10: line1 = fx_target_label_for_pad_number(10); break;
-    case 11: line1 = "TEMPO"; accent = fx_control_colors[fx_tempo_index]; break;
     case 12: line1 = "TAPE"; line2 = "STOP"; accent = fx_tape_stop_color; break;
     default: break;
     }
@@ -6763,19 +8255,11 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     const uint8_t order = pad_display_number((uint8_t)pad) - 1;
     char label[12] = {};
     const bool muted = loop_is_muted(current_page, (uint8_t)pad);
-    bool chord_degree_label_drawn = false;
+    bool label_drawn = false;
     if (current_page == performance_page_t::melody
      || current_page == performance_page_t::bass) {
-      static constexpr const char* note_names[] = {
-        "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
-      };
-      const auto& settings = page_settings(current_page);
-      uint8_t scale = std::min<uint8_t>(harmony_scale, sampler_scale_count - 1);
-      uint8_t note = std::clamp<int>(
-        sampler_scale_notes[scale][order] + pitched_page_key(current_page)
-          + pitched_page_octave_semitones(current_page, settings),
-        0, 127);
-      snprintf(label, sizeof(label), "%s%d", note_names[note % 12], note / 12 - 1);
+      draw_pitched_pad_label(d, x, y, order, muted, background);
+      label_drawn = true;
     } else if (current_page == performance_page_t::chord) {
       const uint8_t degree = chord_degree_for_order(order);
       if (degree != 0) {
@@ -6819,22 +8303,25 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
         d.setTextColor(0x808090u, background);
         char degree_text[2] = { (char)('0' + degree), 0 };
         d.drawString(degree_text, x + 3, y + 2);
-        chord_degree_label_drawn = true;
+        label_drawn = true;
       }
       static constexpr const char* modifier_labels[] = {
         "", "", "", "SWAP", "", "", "", "7th", "", "sus4", "9th", "M7"
       };
       snprintf(label, sizeof(label), "%s", modifier_labels[order]);
-    } else {
-      snprintf(label, sizeof(label), "%s",
-               beat_format == beat_format_t::pattern ? beat_pad_labels[order] : "");
     }
-    if (!chord_degree_label_drawn) {
+    if (!label_drawn) {
       d.setFont(&fonts::efontJA_16_b);
       d.setTextSize(1);
       d.setTextDatum(m5gfx::textdatum_t::middle_center);
       d.setTextColor(muted ? 0x707078u : 0xFFFFFFu, background);
-      d.drawString(label, x + pad_w / 2, y + cell_h / 2);
+      if (current_page == performance_page_t::drum) {
+        draw_audio_pad_label(d, pad, x, y, background, false);
+      } else {
+        d.drawString(label, x + pad_w / 2, y + cell_h / 2);
+      }
+      d.setFont(current_page == performance_page_t::drum ? &fonts::efontJA_10_b
+                                                          : &fonts::efontJA_16_b);
       d.setTextDatum(m5gfx::textdatum_t::top_left);
       d.setTextColor(0x808090u, background);
       if (current_page != performance_page_t::chord || chord_degree_for_order(order) != 0) {
@@ -6849,60 +8336,14 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
     d.setTextColor(0xFFFFFFu);
     d.drawString("REC", x + pad_w / 2, y + cell_h / 2);
-  } else if (slot.isValid()) {
-    int wx = x + 4;
-    int wy = y + 9;
-    int ww = pad_w - 8;
-    int wh = cell_h - 18;
-    int cy = wy + wh / 2;
-    // ミュート中は波形を減光してひと目で分かるようにする
-    bool muted = loop_is_muted(current_page, (uint8_t)pad);
-    const bool synth_unavailable = synth_sound_chop_unavailable(pad);
-    uint32_t wave_color = synth_unavailable ? 0x505058u
-                        : muted ? 0x686868u : 0xF0D060u;
-    uint32_t center_color = synth_unavailable ? 0x282830u
-                          : muted ? 0x404040u : 0x805020u;
-    d.drawFastHLine(wx, cy, ww, center_color);
-    update_pad_wave_shape(pad, slot);
-    const auto& shape = pad_wave_shape[pad];
-    for (uint8_t column = 0; column < pad_wave_columns; ++column) {
-      int height = shape.bottom[column] - shape.top[column];
-      d.fillRect(wx + column * pad_wave_column_width, y + shape.top[column],
-                 pad_wave_column_width, std::max(1, height), wave_color);
-    }
-    if (synth_unavailable) {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(0.75f);
-      d.setTextDatum(m5gfx::textdatum_t::bottom_center);
-      d.setTextColor(0x888890u, background);
-      d.drawString("CHOP", x + pad_w / 2, y + cell_h - 2);
-    }
-    // 再生方式/ミュートのアイコンバッジ。縁取りを避け、単色面に大きめに描く。
-    int bx = x + pad_w - 10;
-    int by = y + 10;
-    uint32_t plate = 0x08080Cu;
-    d.fillRoundRect(x + pad_w - 19, y + 1, 18, 18, 3, plate);
-    if (muted) {
-      draw_icon(d, icon_t::mute, bx, by, 5, 0xFF7070u, plate);
-    } else {
-      icon_t icon = slot.loop_enabled ? icon_t::loop_arrow
-                  : slot.hold_enabled ? icon_t::hold_gate
-                                      : icon_t::one_shot;
-      draw_icon(d, icon, bx, by, 5, 0xFFFFFFu, plate);
-      if (slot.loop_enabled && slot.hold_enabled) {
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::top_left);
-        d.setTextColor(0x80D0FFu, plate);
-        d.drawString("H", x + pad_w - 19, y + 1);
-      }
-    }
+  } else {
+    draw_audio_pad_label(d, pad, x, y, background, true);
   }
   const bool active = pad_highlighted(pad) || pad_repeat_next_msec[pad];
   const uint32_t frame = sample_delete_targeted(pad) ? 0xFFFFFFu
                        : active ? c.bg_hi
                        : sound_pad_focused(pad) ? 0xFFFFFFu
-                                               : pad_off_background(c);
+                                               : performance_pad_background(c);
   d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
   d.drawRoundRect(x + 1, y + 1, pad_w - 2, cell_h - 2, 5, frame);
 }
@@ -6965,6 +8406,14 @@ static void set_harmony_key(uint8_t key, bool redraw = true)
   melody_settings.key = key;
   bass_settings.key = key;
   refresh_harmony_key_visuals(redraw);
+}
+
+static void set_detected_harmony(uint8_t key, bool minor)
+{
+  harmony_scale = minor ? 5 : 1; // Minor / Major
+  melody_settings.scale = harmony_scale;
+  bass_settings.scale = harmony_scale;
+  set_harmony_key(key); // Refresh key and scale visuals together once.
 }
 
 static void cache_grid_tile(M5Canvas& tile, int x, int y, int pad, int fn)
@@ -7049,108 +8498,132 @@ static void draw_pad(int pad)
   d.endWrite();
 }
 
-static constexpr const uint32_t edit_start_color = 0xFF7050u;
-static constexpr const uint32_t edit_end_color   = 0x50A0FFu;
-static constexpr const uint32_t edit_vol_color   = 0x60E080u;
+static constexpr const uint32_t edit_vol_color   = button_green_label;
 static constexpr const uint32_t edit_pitch_color = 0xB080FFu;
-static constexpr const uint32_t edit_preview_label_color = 0x70E080u;
-static constexpr const uint32_t menu_ok_label_color = 0xB0FFD0u;
-static constexpr const uint32_t menu_back_label_color = 0xFFD0D0u;
+static constexpr const uint32_t edit_preview_label_color = button_green_label;
+// OK is rasterized at its final size so the two letters have smooth
+// edges without loading another full font. Both arrows share a baseline.
+static void draw_menu_label(m5gfx::LovyanGFX& d, const char* label, int cx, int cy,
+                            uint32_t fg, uint32_t bg)
+{
+  if ((label[0] == '+' || label[0] == '-') && !label[1]) {
+    d.fillRect(cx - 8, cy - 2, 16, 4, fg);
+    if (label[0] == '+') { d.fillRect(cx - 2, cy - 8, 4, 16, fg); }
+    return;
+  }
+  const bool chop = !strcmp(label, "CHOP");
+  const bool ok = !strcmp(label, "OK");
+  const bool back = !strcmp(label, "Back") || !strcmp(label, "BACK");
+  const bool exit = !strcmp(label, "Exit") || !strcmp(label, "EXIT");
+  if (ok) {
+    draw_icon(d, icon_t::ok, cx, cy - 8, 8, fg, bg);
+  } else {
+    // Paint the transparent padding of the 24px icon before the text.
+    if (exit) { draw_icon(d, icon_t::exit_door, cx, cy + 8, 8, fg, bg); }
+    d.setFont(&fonts::efontJA_16_b);
+    d.setTextDatum(m5gfx::textdatum_t::middle_center);
+    d.setTextColor(fg, bg);
+    d.setTextSize(1);
+    d.drawString(label, cx, cy - (exit ? 10 : (back || chop) ? 8 : 0));
+  }
+  if (ok || back || chop) {
+    const int dir = back ? -1 : 1;
+    const int y = cy + 9;
+    for (int offset : {-4, 4}) {
+      for (int dy = -4; dy <= 4; ++dy) {
+        d.drawFastHLine(cx + offset + dir * (2 - abs(dy)) - 1, y + dy, 3, fg);
+      }
+    }
+  }
+}
+
+static void draw_mixer_faders(m5gfx::LovyanGFX& d, int cx, int cy, uint32_t fg, uint32_t bg)
+{
+  // Three staggered slider caps with a contrasting index on each cap.
+  static constexpr int8_t positions[] = { -5, 5, -2 };
+  for (int i = 0; i < 3; ++i) {
+    const int x = cx + (i - 1) * 10;
+    const int y = cy + positions[i];
+    d.fillRect(x - 1, cy - 12, 2, 24, fg);
+    d.fillRoundRect(x - 4, y - 3, 8, 7, 2, fg);
+    d.drawFastHLine(x - 3, y, 6, bg);
+  }
+}
 
 static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int origin_y = 0)
 {
   const int x = fn_x - origin_x;
   const int y = grid_y + fn * row_pitch - origin_y;
+  const auto action = fn_action_style(fn);
+  if (action.label) {
+    d.fillRoundRect(x, y, fn_w, cell_h, 6, action.bg);
+    d.drawRoundRect(x, y, fn_w, cell_h, 6, fn_pressed[fn] ? 0xFFFFFFu : 0x606078u);
+    if (chop_prompt.active && fn < 2) {
+      d.setFont(&fonts::efontJA_16_b);
+      d.setTextSize(1);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(action.fg, action.bg);
+      d.drawString("TEMPO", x + fn_w / 2, y + cell_h / 2 - 8);
+      d.drawString(action.label, x + fn_w / 2, y + cell_h / 2 + 8);
+      return;
+    }
+    draw_menu_label(d, action.label, x + fn_w / 2, y + cell_h / 2, action.fg, action.bg);
+    return;
+  }
   bool active = fn_pressed[fn];
   if (current_mode == sampler_mode_t::mode_sound && fn == 0
    && sound_page_preview_active && synth_menu_preview_sample_active) {
     active = true;
   }
-  if (current_mode == sampler_mode_t::mode_fx && fn == 2 && mixer_active) {
-    active = true;
-  }
   if (fn == 1
+   && !(current_page == performance_page_t::melody && current_mode == sampler_mode_t::mode_play)
    && (current_page == performance_page_t::melody
     || current_page == performance_page_t::bass
     || current_page == performance_page_t::chord
     || current_page == performance_page_t::music)
-   && mixer_part_muted[(uint8_t)mixer_part_for_page(current_page)]) {
+   && active_mix().muted[(uint8_t)mixer_part_for_page(current_page)]) {
     active = true;
   }
-  bool modifier_hint = !active && fn_modifier_hint(fn);
-  auto fn_accent = [fn]() -> uint32_t {
-    if (current_mode == sampler_mode_t::mode_sound) {
-      static constexpr uint32_t colors[] = { 0xFFB050u, 0x80D0FFu, 0xFF7070u };
-      return colors[fn];
-    }
-    static constexpr uint32_t colors[] = { 0x70E080u, 0x80D0FFu, 0xB080FFu };
-    return colors[fn];
-  };
   uint32_t bg = active ? fn_color.bg_hi : fn_color.bg;
-  if (modifier_hint) { bg = 0x34344Cu; }
+  const bool free_button = fn == 2 && current_mode == sampler_mode_t::mode_play
+      && has_pattern_play(current_page) && edit_pad < 0
+      && !post_chop_prompt_active && !post_chop_fn2_engaged && !post_chop_fn3_engaged;
+  const bool free_on = free_button && part_in_free_play(current_page);
+  if (free_button) { bg = free_on ? 0x625098u : 0x242432u; }
   d.fillRoundRect(x, y, fn_w, cell_h, 6, bg);
-  if (modifier_hint) {
-    d.drawRoundRect(x, y, fn_w, cell_h, 6, 0x585878u);
-  }
 
   const int cx = x + fn_w / 2;
   const int cy = y + cell_h / 2;
   const int s = 9;
-  uint32_t color = active ? 0xFFFFFFu : modifier_hint ? 0xB0B0D0u : 0x9090C0u;
+  uint32_t color = active ? 0xFFFFFFu : 0x9090C0u;
 
-  if (post_chop_prompt_active || post_chop_fn2_engaged || post_chop_fn3_engaged) {
-    if (fn == 0) {
-      draw_icon(d, icon_t::volume, cx, cy, s,
-                active ? 0xFFFFFFu : edit_preview_label_color, bg);
-    } else {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu
-                     : fn == 1 ? menu_ok_label_color : menu_back_label_color, bg);
-      d.drawString(fn == 1 ? "OK" : "BACK", cx, cy);
-    }
+  // Fn2/Fn3 actions were drawn above. Fn1 remains the preview transport.
+  if (edit_pad >= 0 || post_chop_prompt_active || post_chop_fn2_engaged || post_chop_fn3_engaged) {
+    const bool cutting = edit_pad >= 0 && edit_chop_page && edit_chop_tap_cut_active;
+    draw_icon(d, cutting ? icon_t::stop : icon_t::volume, cx, cy, s,
+              active ? 0xFFFFFFu : edit_preview_label_color, bg);
     return;
   }
 
-  if (edit_pad >= 0) {
-    // EDIT中はFnを確定系へ固定し、編集対象はPad 1〜12で選ぶ。
-    if (edit_chop_page) {
-      if (fn == 0) {
-        draw_icon(d, edit_chop_tap_cut_active ? icon_t::stop : icon_t::volume, cx, cy, s,
-                  active ? 0xFFFFFFu : edit_preview_label_color, bg);
-      } else {
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::middle_center);
-        d.setTextColor(active ? 0xFFFFFFu
-                       : fn == 1 ? menu_ok_label_color : menu_back_label_color, bg);
-        d.drawString(fn == 1 ? "CHOP" : "BACK", cx, cy);
-      }
-    } else if (fn == 0) {
-      draw_icon(d, icon_t::volume, cx, cy, s,
-                active ? 0xFFFFFFu : edit_preview_label_color, bg);
-    } else {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu
-                     : fn == 1 ? menu_ok_label_color : menu_back_label_color, bg);
-      d.drawString(fn == 1 ? "OK" : "EXIT", cx, cy);
-    }
+  if (fn == 0 && sample_record_fn1_available()) {
+    d.setFont(&fonts::efontJA_16_b);
+    d.setTextSize(1);
+    d.setTextDatum(m5gfx::textdatum_t::middle_center);
+    d.setTextColor(active ? 0xFFFFFFu : button_red, bg);
+    d.drawString(recording_via_fn1 ? "STOP" : "REC", cx, cy);
     return;
   }
 
   switch (current_mode) {
   case sampler_mode_t::mode_sound: {
     if (fn == 0) {
-      const bool playing = sound_page_preview_active && synth_menu_preview_sample_active;
+      const bool playing = sound_page_preview_active;
       draw_icon(d, playing ? icon_t::stop : icon_t::volume, cx, cy, s,
-                active ? 0xFFFFFFu : playing ? 0xFF7070u : edit_preview_label_color, bg);
+                active ? 0xFFFFFFu : playing ? button_red : edit_preview_label_color, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else if (current_page == performance_page_t::sample || beat_sound_surface(current_page)) {
-      draw_icon(d, icon_t::trash, cx, cy, s, active ? 0xFFFFFFu : 0xFF7070u, bg);
+      draw_icon(d, icon_t::trash, cx, cy, s, active ? 0xFFFFFFu : button_red, bg);
     }
     break; }
   case sampler_mode_t::mode_play: {
@@ -7159,16 +8632,19 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
         draw_record_button_icon(d, cx, cy, active, bg);
       } else {
         draw_icon(d, loop_playing ? icon_t::stop : icon_t::play, cx, cy, s,
-                  active ? 0xFFFFFFu : loop_playing ? 0xFF7070u : 0x70E080u, bg);
+                  active ? 0xFFFFFFu : loop_playing ? button_red : button_green_label, bg);
       }
+    } else if (fn == 1 && current_page == performance_page_t::melody) {
+      draw_icon(d, icon_t::touch, cx, cy, s, active ? 0xFFFFFFu : 0xB080FFu, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
-    } else if (current_page == performance_page_t::melody || current_page == performance_page_t::bass) {
+    } else if (has_pattern_play(current_page)) {
       d.setFont(&fonts::efontJA_16_b);
       d.setTextSize(1);
       d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu : 0xB080FFu, bg);
-      d.drawString("TOUCH", cx, cy);
+      d.setTextColor(free_on ? 0xFFFFFFu : 0xB6B2C4u, bg);
+      d.drawString("FREE", cx, cy - 8);
+      d.drawString(free_on ? "ON" : "OFF", cx, cy + 8);
     }
     break; }
   case sampler_mode_t::mode_fx: {
@@ -7177,32 +8653,28 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
         draw_record_button_icon(d, cx, cy, active, bg);
       } else {
         draw_icon(d, loop_playing ? icon_t::stop : icon_t::play, cx, cy, s,
-                  active ? 0xFFFFFFu : loop_playing ? 0xFF7070u : 0x70E080u, bg);
+                  active ? 0xFFFFFFu : loop_playing ? button_red : button_green_label, bg);
       }
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu : 0xB080FFu, bg);
-      d.drawString("MIX", cx, cy);
+      draw_mixer_faders(d, cx, cy, active ? 0xFFFFFFu : 0xC8A8FFu, bg);
     }
     break; }
   case sampler_mode_t::mode_rec:
     if (fn == 0) {
       // 未確定: ループを閉じる / 確定後: 再生状態のトグル
       if (!loop_length_fixed) {
-        draw_icon(d, icon_t::loop_end, cx - 2, cy, s, active ? 0xFFFFFFu : 0xFFB050u, bg);
+        draw_icon(d, icon_t::loop_end, cx - 2, cy, s, active ? 0xFFFFFFu : 0xFFBC40u, bg);
       } else if (loop_playing) {
-        draw_icon(d, icon_t::stop, cx, cy, s, active ? 0xFFFFFFu : 0xFF7070u, bg);
+        draw_icon(d, icon_t::stop, cx, cy, s, active ? 0xFFFFFFu : button_red, bg);
       } else {
-        draw_icon(d, icon_t::play, cx, cy, s, active ? 0xFFFFFFu : 0x70E080u, bg);
+        draw_icon(d, icon_t::play, cx, cy, s, active ? 0xFFFFFFu : button_green_label, bg);
       }
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else {
-      draw_icon(d, icon_t::trash, cx, cy, s, color, bg);
+      draw_icon(d, icon_t::trash, cx, cy, s, active ? 0xFFFFFFu : button_red, bg);
     }
     break;
   default:
@@ -7371,12 +8843,20 @@ static void flush_dirty_ui(bool force = false)
       return;
     }
   }
+  if (dirty_tabs && !page_selector_visible && !menu_visible && !physical_input_pending()) {
+    draw_tabs();
+    if (!force) { return; }
+  }
   // Fn3 Delete does not trigger audio. Present its target waveform and
   // confirmation while the modifier is still held instead of leaving the
   // request behind the normal post-touch audio-priority window.
   const bool urgent_sample_delete = sample_delete_confirm_pad >= 0;
+  // FX gestures need their value display while the pad is still down.
+  // Keep the short attack guard and yield to any queued physical edge.
+  const bool defer_display = current_mode == sampler_mode_t::mode_fx
+    ? sound_attack_guard_active(now) : sound_priority_active(now);
   if (!force && !urgent_sample_delete
-   && (sound_priority_active(now) || physical_input_pending())) { return; }
+   && (defer_display || physical_input_pending())) { return; }
 
   if (dirty_header) {
     dirty_header = false;
@@ -7501,11 +8981,13 @@ enum class menu_page_t : uint8_t {
   kit,
   kit_edit,
   loop,
+  loop_section_add,
   loop_bgm,
   beat_select,
   beat_kit,
-  beat_tempo,
+  grid_swing,
   beat_tempo_change,
+  beat_tempo_apply,
   beat_pattern,
   harmony,
   synthesizer,
@@ -7560,6 +9042,8 @@ enum class menu_value_t : uint8_t {
   wifi_auto_update,
   audio_input_source,
   menu_sound,
+  sample_pad_label,
+  beat_pad_label,
   sd_status,
   harmony_key,
   harmony_scale,
@@ -7590,14 +9074,19 @@ enum class menu_value_t : uint8_t {
   language,
 };
 
-static constexpr bool is_part_volume_value(menu_value_t value)
+static constexpr bool menu_value_clamps_at_edges(menu_value_t value)
 {
   return value == menu_value_t::melody_volume
       || value == menu_value_t::bass_volume
       || value == menu_value_t::chord_volume
       || value == menu_value_t::drum_volume
       || value == menu_value_t::sampler_volume
-      || value == menu_value_t::music_volume;
+      || value == menu_value_t::music_volume
+      || value == menu_value_t::loop_swing
+      || value == menu_value_t::loop_note_grid
+      || value == menu_value_t::melody_octave
+      || value == menu_value_t::bass_octave
+      || value == menu_value_t::chord_octave;
 }
 
 enum class menu_action_t : uint8_t {
@@ -7631,12 +9120,20 @@ enum class menu_action_t : uint8_t {
   beat_tap_tempo,
   beat_half_speed,
   beat_double_speed,
+  beat_tempo_apply_all,
+  beat_tempo_apply_section,
   beat_half_time,
   beat_double_time,
   beat_clear_pattern,
+  loop_clear_all,
   background_clear,
   loop_clear,
+  loop_section_duplicate,
+  loop_section_add_blank,
+  loop_section_delete,
   loop_save_as_bgm,
+  part_set_pattern,
+  part_delete_pattern,
   loop_stop,
   input_learn,
   input_assign_list,
@@ -7660,6 +9157,7 @@ enum class menu_action_t : uint8_t {
   wifi_file_editor,
   sd_primary,
   system_info,
+  web_manual,
   reset_all_settings,
 };
 
@@ -7678,48 +9176,67 @@ struct sampler_menu_item_t {
   } visibility = visibility_t::always;
 };
 
+static bool sampler_menu_is_japanese(void)
+{
+  return kp::system_registry != nullptr
+      && kp::system_registry->user_setting.getLanguage() == kp::def::lang::language_t::ja;
+}
+
+static const char* sampler_menu_text(const char* english)
+{
+  if (!sampler_menu_is_japanese() || english == nullptr || english[0] == 0) {
+    return english;
+  }
+  for (const auto& translation : sampler_menu_translations) {
+    if (strcmp(translation.en, english) == 0) { return translation.ja; }
+  }
+  return english;
+}
+
 // The first root item follows the active performance page. This keeps the
 // page's primary settings one menu action away without a Synthesizer detour.
 static const sampler_menu_item_t* menu_root_items_for_current_page(size_t* count)
 {
   static sampler_menu_item_t items[] = {
-    { "Sample",          menu_item_kind_t::submenu, menu_page_t::kit,         menu_value_t::none, menu_action_t::none },
+    { "Sampler Setting", menu_item_kind_t::submenu, menu_page_t::kit,         menu_value_t::none, menu_action_t::none },
     { "Project",         menu_item_kind_t::submenu, menu_page_t::project,     menu_value_t::none, menu_action_t::none },
-    { "Music",           menu_item_kind_t::submenu, menu_page_t::music,       menu_value_t::none, menu_action_t::none },
-    { "Rec",             menu_item_kind_t::submenu, menu_page_t::loop,        menu_value_t::none, menu_action_t::none },
+    { "Music Setting",   menu_item_kind_t::submenu, menu_page_t::music,       menu_value_t::none, menu_action_t::none },
+    { "Loop",            menu_item_kind_t::submenu, menu_page_t::loop,        menu_value_t::none, menu_action_t::none },
     { "External Device", menu_item_kind_t::submenu, menu_page_t::connections, menu_value_t::none, menu_action_t::none },
     { "Wi-Fi",           menu_item_kind_t::submenu, menu_page_t::wifi,        menu_value_t::none, menu_action_t::none },
     { "System",          menu_item_kind_t::submenu, menu_page_t::system,      menu_value_t::none, menu_action_t::none },
+    { "WEB Manual",      menu_item_kind_t::action,  menu_page_t::root,        menu_value_t::none, menu_action_t::web_manual },
   };
 
   // Restore the common tail because the first item is rewritten below. Beat
   // owns its choices through the contextual first item on the Beat page.
   items[1] = { "Project", menu_item_kind_t::submenu, menu_page_t::project, menu_value_t::none, menu_action_t::none };
-  items[2] = { "Music", menu_item_kind_t::submenu, menu_page_t::music, menu_value_t::none, menu_action_t::none };
-  items[3] = { "Rec", menu_item_kind_t::submenu, menu_page_t::loop, menu_value_t::none, menu_action_t::none };
+  items[2] = { "Music Setting", menu_item_kind_t::submenu, menu_page_t::music, menu_value_t::none, menu_action_t::none };
+  items[3] = { "Loop", menu_item_kind_t::submenu, menu_page_t::loop, menu_value_t::none, menu_action_t::none };
   items[4] = { "External Device", menu_item_kind_t::submenu, menu_page_t::connections, menu_value_t::none, menu_action_t::none };
   items[5] = { "Wi-Fi", menu_item_kind_t::submenu, menu_page_t::wifi, menu_value_t::none, menu_action_t::none };
   items[6] = { "System", menu_item_kind_t::submenu, menu_page_t::system, menu_value_t::none, menu_action_t::none };
+  items[7] = { "WEB Manual", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::web_manual };
 
   switch (current_page) {
   case performance_page_t::bass:
-    items[0] = { "Bass", menu_item_kind_t::submenu, menu_page_t::synth_bass, menu_value_t::none, menu_action_t::none };
+    items[0] = { "Bass Setting", menu_item_kind_t::submenu, menu_page_t::synth_bass, menu_value_t::none, menu_action_t::none };
     break;
   case performance_page_t::melody:
-    items[0] = { "Melody", menu_item_kind_t::submenu, menu_page_t::synth_melody, menu_value_t::none, menu_action_t::none };
+    items[0] = { "Melody Setting", menu_item_kind_t::submenu, menu_page_t::synth_melody, menu_value_t::none, menu_action_t::none };
     break;
   case performance_page_t::chord:
-    items[0] = { "Chord", menu_item_kind_t::submenu, menu_page_t::synth_chord, menu_value_t::none, menu_action_t::none };
+    items[0] = { "Chord Setting", menu_item_kind_t::submenu, menu_page_t::synth_chord, menu_value_t::none, menu_action_t::none };
     break;
   case performance_page_t::drum:
-    items[0] = { "Beat", menu_item_kind_t::submenu, menu_page_t::loop_bgm, menu_value_t::none, menu_action_t::none };
+    items[0] = { "Beat Setting", menu_item_kind_t::submenu, menu_page_t::loop_bgm, menu_value_t::none, menu_action_t::none };
     break;
   case performance_page_t::music:
     items[0] = { "Music Track", menu_item_kind_t::submenu, menu_page_t::music_track, menu_value_t::none, menu_action_t::none };
     break;
   case performance_page_t::sample:
   default:
-    items[0] = { "Sample", menu_item_kind_t::submenu, menu_page_t::kit, menu_value_t::none, menu_action_t::none };
+    items[0] = { "Sampler Setting", menu_item_kind_t::submenu, menu_page_t::kit, menu_value_t::none, menu_action_t::none };
     break;
   }
 
@@ -7728,13 +9245,15 @@ static const sampler_menu_item_t* menu_root_items_for_current_page(size_t* count
 }
 
 static constexpr const sampler_menu_item_t menu_synthesizer_items[] = {
-  { "Bass",   menu_item_kind_t::submenu, menu_page_t::synth_bass,   menu_value_t::none, menu_action_t::none },
-  { "Melody", menu_item_kind_t::submenu, menu_page_t::synth_melody, menu_value_t::none, menu_action_t::none },
-  { "Chord",  menu_item_kind_t::submenu, menu_page_t::synth_chord,  menu_value_t::none, menu_action_t::none },
+  { "Bass Setting",   menu_item_kind_t::submenu, menu_page_t::synth_bass,   menu_value_t::none, menu_action_t::none },
+  { "Melody Setting", menu_item_kind_t::submenu, menu_page_t::synth_melody, menu_value_t::none, menu_action_t::none },
+  { "Chord Setting",  menu_item_kind_t::submenu, menu_page_t::synth_chord,  menu_value_t::none, menu_action_t::none },
 };
 
 static constexpr const sampler_menu_item_t menu_music_items[] = {
-  { "Tempo",         menu_item_kind_t::submenu, menu_page_t::beat_tempo, menu_value_t::none, menu_action_t::none },
+  { "Tempo (BPM)",   menu_item_kind_t::submenu, menu_page_t::beat_tempo_change, menu_value_t::none, menu_action_t::none },
+  { "Grid / Swing",  menu_item_kind_t::submenu, menu_page_t::grid_swing, menu_value_t::none, menu_action_t::none },
+  { "Select Beat",   menu_item_kind_t::submenu, menu_page_t::beat_select, menu_value_t::none, menu_action_t::none },
   { "Key / Scale",   menu_item_kind_t::submenu, menu_page_t::harmony, menu_value_t::none, menu_action_t::none },
   { "Music Track",   menu_item_kind_t::submenu, menu_page_t::music_track, menu_value_t::none, menu_action_t::none },
 };
@@ -7752,17 +9271,19 @@ static constexpr const sampler_menu_item_t menu_music_track_items[] = {
 
 static constexpr const sampler_menu_item_t menu_synth_melody_items[] = {
   { "Sound Source", menu_item_kind_t::submenu, menu_page_t::synth_melody_sound, menu_value_t::none, menu_action_t::none },
-  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
-    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
+  { "Volume",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::melody_volume, menu_action_t::none },
   { "Octave",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::melody_octave, menu_action_t::none },
   { "Pitch Bend",   menu_item_kind_t::value,  menu_page_t::root, menu_value_t::melody_pitch_bend_range, menu_action_t::none },
-  { "Volume",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::melody_volume, menu_action_t::none },
+  { "Set as Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_set_pattern },
+  { "Delete Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_delete_pattern },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_melody_sound_items[] = {
   { "General MIDI", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_tone_select },
   { "Sample",       menu_item_kind_t::submenu, menu_page_t::synth_melody_sample, menu_value_t::none, menu_action_t::none },
   { "KANTAN Synth", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_ktsynth_select },
+  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
+    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_melody_midi_items[] = {
@@ -7781,17 +9302,19 @@ static constexpr const sampler_menu_item_t menu_synth_melody_pad_items[] = {
 
 static constexpr const sampler_menu_item_t menu_synth_bass_items[] = {
   { "Sound Source", menu_item_kind_t::submenu, menu_page_t::synth_bass_sound, menu_value_t::none, menu_action_t::none },
-  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
-    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
+  { "Volume",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::bass_volume, menu_action_t::none },
   { "Octave",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::bass_octave, menu_action_t::none },
   { "Pitch Bend",   menu_item_kind_t::value,  menu_page_t::root, menu_value_t::bass_pitch_bend_range, menu_action_t::none },
-  { "Volume",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::bass_volume, menu_action_t::none },
+  { "Set as Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_set_pattern },
+  { "Delete Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_delete_pattern },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_bass_sound_items[] = {
   { "General MIDI", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_tone_select },
   { "Sample",       menu_item_kind_t::submenu, menu_page_t::synth_bass_sample, menu_value_t::none, menu_action_t::none },
   { "KANTAN Synth", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_ktsynth_select },
+  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
+    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_bass_midi_items[] = {
@@ -7810,16 +9333,18 @@ static constexpr const sampler_menu_item_t menu_synth_bass_pad_items[] = {
 
 static constexpr const sampler_menu_item_t menu_synth_chord_items[] = {
   { "Sound Source", menu_item_kind_t::submenu, menu_page_t::synth_chord_sound, menu_value_t::none, menu_action_t::none },
-  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
-    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
-  { "Octave",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::chord_octave, menu_action_t::none },
   { "Volume",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::chord_volume, menu_action_t::none },
+  { "Octave",       menu_item_kind_t::value,  menu_page_t::root, menu_value_t::chord_octave, menu_action_t::none },
+  { "Set as Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_set_pattern },
+  { "Delete Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::part_delete_pattern },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_chord_sound_items[] = {
   { "General MIDI", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_tone_select },
   { "Sample",       menu_item_kind_t::submenu, menu_page_t::synth_chord_sample, menu_value_t::none, menu_action_t::none },
   { "KANTAN Synth", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::synth_ktsynth_select },
+  { "Base Note",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,
+    menu_action_t::synth_pad_base_note_select, sampler_menu_item_t::visibility_t::editable_sample },
 };
 
 static constexpr const sampler_menu_item_t menu_synth_chord_midi_items[] = {
@@ -7852,8 +9377,9 @@ static constexpr const sampler_menu_item_t menu_kit_items[] = {
   { "Save Sample Kit", menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::kit_save },
   { "Import Sample",  menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::kit_assign_wav },
   { "File Editor",    menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::wifi_file_editor },
-  { "New Kit",        menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::kit_new },
+  { "Clear Kit",      menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::kit_new },
   { "Reset Kit",      menu_item_kind_t::action,  menu_page_t::root, menu_value_t::none, menu_action_t::kit_reset_builtin },
+  { "Pad Label", menu_item_kind_t::value, menu_page_t::root, menu_value_t::sample_pad_label, menu_action_t::none },
 };
 
 static constexpr const sampler_menu_item_t menu_kit_edit_items[] = {
@@ -7872,9 +9398,17 @@ static constexpr const sampler_menu_item_t menu_project_items[] = {
 };
 
 static constexpr const sampler_menu_item_t menu_loop_items[] = {
-  { "Quantize",      menu_item_kind_t::value,  menu_page_t::root, menu_value_t::loop_quantize,      menu_action_t::none },
-  { "Save as Beat",  menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,               menu_action_t::loop_save_as_bgm },
-  { "Clear Rec",     menu_item_kind_t::action, menu_page_t::root, menu_value_t::none,               menu_action_t::loop_clear },
+  { "Quantize",          menu_item_kind_t::value,   menu_page_t::root,             menu_value_t::loop_quantize, menu_action_t::none },
+  { "Clear Rec",         menu_item_kind_t::action,  menu_page_t::root,             menu_value_t::none,          menu_action_t::loop_clear },
+  { "Clear Loop",        menu_item_kind_t::action,  menu_page_t::root,             menu_value_t::none,          menu_action_t::loop_clear_all },
+  { "Add Loop Section",  menu_item_kind_t::submenu, menu_page_t::loop_section_add, menu_value_t::none,          menu_action_t::none },
+  { "Delete Loop Section", menu_item_kind_t::action, menu_page_t::root,            menu_value_t::none,          menu_action_t::loop_section_delete },
+  { "Save as Beat",      menu_item_kind_t::action,  menu_page_t::root,             menu_value_t::none,          menu_action_t::loop_save_as_bgm },
+};
+
+static constexpr const sampler_menu_item_t menu_loop_section_add_items[] = {
+  { "Duplicate Current Loop", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::loop_section_duplicate },
+  { "Add Blank Loop",         menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::loop_section_add_blank },
 };
 
 static constexpr const sampler_menu_item_t menu_loop_bgm_items[] = {
@@ -7886,6 +9420,8 @@ static constexpr const sampler_menu_item_t menu_loop_bgm_items[] = {
   { "Beat Volume", menu_item_kind_t::value,  menu_page_t::root, menu_value_t::drum_volume, menu_action_t::none },
   { "Beat Repeat", menu_item_kind_t::value,  menu_page_t::root, menu_value_t::background_repeat, menu_action_t::none },
   { "File Editor", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::wifi_file_editor },
+  { "Pad Label", menu_item_kind_t::value, menu_page_t::root, menu_value_t::beat_pad_label, menu_action_t::none,
+    sampler_menu_item_t::visibility_t::pattern_beat },
 };
 
 static constexpr const sampler_menu_item_t menu_beat_select_items[] = {
@@ -7902,22 +9438,26 @@ static constexpr const sampler_menu_item_t menu_beat_kit_items[] = {
   { "Chiptune", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_kit_chiptune },
 };
 
-static constexpr const sampler_menu_item_t menu_beat_tempo_items[] = {
-  { "Change Tempo",   menu_item_kind_t::submenu, menu_page_t::beat_tempo_change, menu_value_t::none, menu_action_t::none },
-  { "Swing",          menu_item_kind_t::value,   menu_page_t::root, menu_value_t::loop_swing, menu_action_t::none },
+static constexpr const sampler_menu_item_t menu_grid_swing_items[] = {
   { "Note Grid",      menu_item_kind_t::value,   menu_page_t::root, menu_value_t::loop_note_grid, menu_action_t::none },
+  { "Swing",          menu_item_kind_t::value,   menu_page_t::root, menu_value_t::loop_swing, menu_action_t::none },
 };
 
 static constexpr const sampler_menu_item_t menu_beat_tempo_change_items[] = {
-  { "Tap Tempo",    menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_tap_tempo },
+  { "Set BPM",      menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_tap_tempo },
   { "Tempo Half",   menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_half_speed },
   { "Tempo Double", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_double_speed },
+};
+
+static constexpr const sampler_menu_item_t menu_beat_tempo_apply_items[] = {
+  { "All Sections", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_tempo_apply_all },
+  { "This Section", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_tempo_apply_section },
 };
 
 static constexpr const sampler_menu_item_t menu_beat_pattern_items[] = {
   { "Pattern Half",   menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_half_time },
   { "Pattern Double", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_double_time },
-  { "Clear Pattern", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_clear_pattern,
+  { "Clear Patterns", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::beat_clear_pattern,
     sampler_menu_item_t::visibility_t::pattern_beat },
 };
 
@@ -7950,8 +9490,8 @@ static constexpr const sampler_menu_item_t menu_midi_sound_items[] = {
 
 static constexpr const sampler_menu_item_t menu_input_source_items[] = {
   { "Off",                 menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
-  { "USB MIDI Controller", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
-  { "USB MIDI Computer",   menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
+  { "USB MIDI Device",     menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
+  { "USB MIDI PC",         menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
   { "USB Keyboard",        menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
   { "BLE MIDI",            menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
   { "USB Gamepad",         menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::input_source_select },
@@ -7986,7 +9526,6 @@ static constexpr const sampler_menu_item_t menu_sd_card_items[] = {
   { "Eject SD Card", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::sd_primary },
 };
 
-static bool menu_visible = false;
 static void service_surface_sync(uint32_t now)
 {
   if (surface_sync_deadline_msec == 0
@@ -8034,6 +9573,13 @@ static uint8_t menu_keypad_state = 0xFF;
 static bool tap_tempo_active = false;
 static uint16_t tap_tempo_original_bpm_x2 = 0;
 static uint32_t tap_tempo_original_loop_length_msec = 0;
+// Tempo scope exists only for the change that just completed. The selected
+// Section is already previewing the new timing; choosing All Sections applies
+// this exact duration ratio to every other Section without equalising lengths.
+static bool tempo_scope_pending = false;
+static uint16_t tempo_scope_original_bpm_x2 = 0;
+static uint32_t tempo_scope_original_length_msec = 0;
+static uint32_t tempo_scope_target_length_msec = 0;
 static int8_t tap_tempo_pulse_octave = 0;
 static uint32_t tap_tempo_intervals[4] = {};
 static uint8_t tap_tempo_interval_count = 0;
@@ -8047,7 +9593,17 @@ static bool tap_tempo_draw_pending = false;
 static bool tap_tempo_preview_owned = false;
 // NVS writes can briefly stall the UI.  Value changes stay live immediately
 // and are committed after the user pauses, rather than for every encoder tick.
+// A shortcut starts inside the ordinary menu tree. Back from that page
+// returns to SOUND, while Back inside a picker still follows the menu tree.
+static menu_page_t synth_sound_menu_entry = menu_page_t::root;
+static bool synth_sound_save_pending = false;
+static constexpr uint32_t synth_sound_swing_settle_ms = 120;
+static constexpr uint8_t synth_sound_swing_pad = 6;
+static int8_t pending_synth_sound_swing = -1;
+static uint8_t pending_synth_sound_swing_section = 0;
+static uint32_t pending_synth_sound_swing_due = 0;
 static bool menu_settings_save_pending = false;
+static bool menu_groove_save_pending = false;
 static uint32_t menu_settings_save_due_msec = 0;
 static char status_message[96] = { 0 };
 static uint32_t status_message_until = 0;  // 0なら明示的に消すまで表示
@@ -8067,6 +9623,8 @@ static bool wifi_setup_waiting_for_connection = false;
 static uint32_t wifi_setup_connect_deadline_msec = 0;
 static bool wifi_setup_is_wps = false;
 static bool wifi_file_server_qr_active = false;
+static bool web_manual_qr_active = false;
+static constexpr const char* sampler_web_manual_url = "https://kantan-play.com/sampler/manual/";
 static volatile bool wifi_file_server_client_connected = false;
 static uint32_t wifi_file_server_connect_deadline_msec = 0;
 enum class wifi_radio_request_t : uint8_t { none, setup_ap, setup_wps, ota, file_server, update_check };
@@ -8117,6 +9675,7 @@ enum class kit_edit_state_t : uint8_t {
   select_bgm_pad,
   confirm_bgm_pad,
   confirm_beat_rec,
+  select_midi_beat_mapping,
   select_external_tone,
   select_external_pad,
   select_external_pad_base_note,
@@ -8129,7 +9688,7 @@ static menu_page_t music_select_return_page = menu_page_t::project;
 static kit_edit_state_t kit_edit_state = kit_edit_state_t::idle;
 static std::vector<kp::file_info_string_t> kit_wav_list;
 static char kit_wav_dir[96] = { 0 };
-static constexpr const char* builtin_project_disco = "builtin-project:DISCO Beat";
+static constexpr const char* builtin_factory_project = "builtin-project:KANTAN_01";
 static char kit_pending_wav_path[96] = { 0 };
 static char kit_pending_wav_name[40] = { 0 };
 static size_t sample_browser_category_cursor = 0;
@@ -8158,9 +9717,31 @@ enum class pending_beat_source_t : uint8_t {
 static pending_beat_source_t pending_beat_source = pending_beat_source_t::none;
 static char pending_beat_path[96] = {};
 static char pending_beat_name[40] = {};
+static bool pending_midi_beat_notes[128] = {};
+static midi_file_settings_t pending_midi_settings;
+static uint8_t pending_midi_beat_mapping = 0;
+static uint8_t pending_midi_beat_file_cursor = 0;
+
+static uint8_t suggest_midi_beat_mapping(bool has_channel_10)
+{
+  // Prefer GM when a compact pad layout could also be a conventional GM Beat.
+  const bool below_gm = std::any_of(pending_midi_beat_notes, pending_midi_beat_notes + 35,
+                                     [](bool used) { return used; });
+  if (!below_gm && (has_channel_10 || pending_midi_beat_notes[36]
+                 || pending_midi_beat_notes[38] || pending_midi_beat_notes[42])) { return 0; }
+  for (uint8_t i = 1; i < std::size(midi_beat_start_notes); ++i) {
+    const uint8_t start = midi_beat_start_notes[i];
+    if (std::none_of(pending_midi_beat_notes, pending_midi_beat_notes + start,
+                     [](bool used) { return used; })
+     && std::none_of(pending_midi_beat_notes + start + 16, pending_midi_beat_notes + 128,
+                     [](bool used) { return used; })
+     && std::any_of(pending_midi_beat_notes + start, pending_midi_beat_notes + start + 12,
+                    [](bool used) { return used; })) { return i; }
+  }
+  return 0;
+}
+
 static uint8_t pending_beat_pattern = beat_preset_disco;
-static beat_rec_load_mode_t pending_beat_recommended_mode =
-  beat_rec_load_mode_t::follow_new_beat;
 struct beat_rec_snapshot_t {
   uint32_t length_msec = 0;
   bool length_fixed = false;
@@ -8169,6 +9750,7 @@ struct beat_rec_snapshot_t {
 // Return a file picker to the source branch that opened it.  This keeps the
 // Select Beat hierarchy legible without adding another picker state.
 static uint8_t beat_select_return_cursor = 0;
+static menu_page_t beat_select_parent = menu_page_t::loop_bgm;
 static char sampler_sd_folders[3][80] = { "/sampler/samples", "/sampler/loops", "/sampler/kits" };
 static constexpr const char* sampler_default_kit_dir = "/sampler/kits/Default";
 static constexpr const char* sampler_default_kit_path = "/sampler/kits/Default/Default_Kit.ktkit";
@@ -8180,6 +9762,13 @@ static constexpr const char* sampler_music_dir = "/sampler/music";
 static char current_kit_path[96] = {};
 static char current_beat_kit_path[96] = {};
 static char current_project_path[96] = {};
+
+enum class source_save_t : uint8_t { none, tempo, half, twice, preview, commit, leave };
+static source_save_t source_save = source_save_t::none;
+static bool source_save_active() { return source_save != source_save_t::none; }
+static uint16_t edit_original_pitch = 256;
+static void answer_source_save(bool save);
+
 static bool kit_dialog_is_beat = false;
 struct kit_save_candidate_t {
   char label[48] = {};
@@ -8188,15 +9777,10 @@ struct kit_save_candidate_t {
 static kit_save_candidate_t kit_save_candidates[4];
 static uint8_t kit_save_candidate_count = 0;
 
-enum class learn_state_t : uint8_t {
-  idle,
-  waiting_target,
-  waiting_external,
-};
-static learn_state_t learn_state = learn_state_t::idle;
-static char learn_target_label[16] = { 0 };
-static uint32_t learn_target_deadline_msec = 0;
-static constexpr uint32_t learn_target_timeout_ms = 5000;
+using learn_state_t = kp::input_learn_session_t::phase_t;
+static kp::input_learn_session_t learn_session;
+static kp::input_learn_note_gate_t learn_note_gate;
+static char learn_target_label[32] = { 0 };
 
 enum class midi_assign_target_t : int16_t {
   none = -1,
@@ -8205,7 +9789,58 @@ enum class midi_assign_target_t : int16_t {
   stop_all = 24,
   // Keep the existing target IDs stable so saved Kits and resume data remain valid.
   fn_base = 25,
+  side_left = 28,
+  side_right = 29,
+  lever_down = 30,
+  lever_up = 31,
+  dial_1_left = 32,
+  dial_1_right = 33,
+  dial_1_push = 34,
+  dial_2_left = 35,
+  dial_2_right = 36,
+  dial_2_push = 37,
+  jog_left = 38,
+  jog_right = 39,
+  end = 40,
 };
+
+static bool midi_assign_target_valid(int target)
+{
+  return (target >= (int)midi_assign_target_t::pad_base
+       && target < (int)midi_assign_target_t::pad_base + (int)def::pad::pad_count)
+      || (target >= (int)midi_assign_target_t::mode_base
+       && target < (int)midi_assign_target_t::mode_base + (int)sampler_mode_t::mode_max)
+      || target == (int)midi_assign_target_t::stop_all
+      || (target >= (int)midi_assign_target_t::fn_base
+       && target < (int)midi_assign_target_t::fn_base + 3)
+      || (target >= (int)midi_assign_target_t::side_left
+       && target < (int)midi_assign_target_t::end);
+}
+
+static bool midi_assign_target_is_local_control(int16_t target)
+{
+  return target >= (int16_t)midi_assign_target_t::side_left
+      && target < (int16_t)midi_assign_target_t::end;
+}
+
+static const char* midi_assign_local_control_name(int16_t target)
+{
+  switch ((midi_assign_target_t)target) {
+  case midi_assign_target_t::side_left: return "Side L";
+  case midi_assign_target_t::side_right: return "Side R";
+  case midi_assign_target_t::lever_down: return "Lever Down";
+  case midi_assign_target_t::lever_up: return "Lever Up";
+  case midi_assign_target_t::dial_1_left: return "Dial 1 Left";
+  case midi_assign_target_t::dial_1_right: return "Dial 1 Right";
+  case midi_assign_target_t::dial_1_push: return "Dial 1 Push";
+  case midi_assign_target_t::dial_2_left: return "Dial 2 Left";
+  case midi_assign_target_t::dial_2_right: return "Dial 2 Right";
+  case midi_assign_target_t::dial_2_push: return "Dial 2 Push";
+  case midi_assign_target_t::jog_left: return "Jog Left";
+  case midi_assign_target_t::jog_right: return "Jog Right";
+  default: return nullptr;
+  }
+}
 static int16_t midi_note_assign[128] = { 0 };
 static int16_t midi_cc_assign[128] = { 0 };
 static int16_t external_button_assign[32] = { 0 };
@@ -8266,7 +9901,6 @@ static bool ble_midi_cache_guard_active(void)
   return external_input_mode == external_input_mode_t::ble_midi
       && !wifi_ble_suspended;
 }
-static bool usb_host_disabled_on_boot = false;
 #if !defined(M5UNIFIED_PC_BUILD)
 static constexpr uint32_t external_input_restart_magic_value = 0x4B50494Du;
 RTC_NOINIT_ATTR static uint32_t external_input_restart_magic;
@@ -8594,11 +10228,13 @@ static const sampler_menu_item_t* menu_raw_items(menu_page_t page, size_t* count
   case menu_page_t::kit:          *count = sizeof(menu_kit_items) / sizeof(menu_kit_items[0]); return menu_kit_items;
   case menu_page_t::kit_edit:     *count = sizeof(menu_kit_edit_items) / sizeof(menu_kit_edit_items[0]); return menu_kit_edit_items;
   case menu_page_t::loop:         *count = sizeof(menu_loop_items) / sizeof(menu_loop_items[0]); return menu_loop_items;
+  case menu_page_t::loop_section_add: *count = sizeof(menu_loop_section_add_items) / sizeof(menu_loop_section_add_items[0]); return menu_loop_section_add_items;
   case menu_page_t::loop_bgm:     *count = sizeof(menu_loop_bgm_items) / sizeof(menu_loop_bgm_items[0]); return menu_loop_bgm_items;
   case menu_page_t::beat_select:  *count = sizeof(menu_beat_select_items) / sizeof(menu_beat_select_items[0]); return menu_beat_select_items;
   case menu_page_t::beat_kit:     *count = sizeof(menu_beat_kit_items) / sizeof(menu_beat_kit_items[0]); return menu_beat_kit_items;
-  case menu_page_t::beat_tempo:   *count = sizeof(menu_beat_tempo_items) / sizeof(menu_beat_tempo_items[0]); return menu_beat_tempo_items;
+  case menu_page_t::grid_swing:   *count = sizeof(menu_grid_swing_items) / sizeof(menu_grid_swing_items[0]); return menu_grid_swing_items;
   case menu_page_t::beat_tempo_change: *count = sizeof(menu_beat_tempo_change_items) / sizeof(menu_beat_tempo_change_items[0]); return menu_beat_tempo_change_items;
+  case menu_page_t::beat_tempo_apply: *count = sizeof(menu_beat_tempo_apply_items) / sizeof(menu_beat_tempo_apply_items[0]); return menu_beat_tempo_apply_items;
   case menu_page_t::beat_pattern: *count = sizeof(menu_beat_pattern_items) / sizeof(menu_beat_pattern_items[0]); return menu_beat_pattern_items;
   case menu_page_t::harmony:      *count = sizeof(menu_harmony_items) / sizeof(menu_harmony_items[0]); return menu_harmony_items;
   case menu_page_t::synthesizer:  *count = sizeof(menu_synthesizer_items) / sizeof(menu_synthesizer_items[0]); return menu_synthesizer_items;
@@ -8677,61 +10313,67 @@ static const sampler_menu_item_t* menu_items(menu_page_t page, size_t* count)
 
 static const char* menu_page_title(menu_page_t page)
 {
+  const char* title = "Menu";
   switch (page) {
   default:
-  case menu_page_t::root: return "Menu";
-  case menu_page_t::music: return "Music";
-  case menu_page_t::music_track: return "Music Track";
-  case menu_page_t::project: return "Project";
-  case menu_page_t::kit: return "Sample Kit";
-  case menu_page_t::kit_edit: return "Edit Pad";
-  case menu_page_t::loop: return "Rec";
-  case menu_page_t::loop_bgm: return "Beat";
-  case menu_page_t::beat_select: return "Select Beat";
-  case menu_page_t::beat_kit: return "Select Kit";
-  case menu_page_t::beat_tempo: return "Tempo";
-  case menu_page_t::beat_tempo_change: return "Change Tempo";
-  case menu_page_t::beat_pattern: return "Pattern";
-  case menu_page_t::harmony: return "Key/Scale";
-  case menu_page_t::synthesizer: return "Synthesizer";
-  case menu_page_t::synth_melody: return "Melody";
-  case menu_page_t::synth_melody_sound: return "Melody Sound Source";
-  case menu_page_t::synth_melody_midi: return melody_tone_page_title;
-  case menu_page_t::synth_melody_sample: return "Melody Sample";
-  case menu_page_t::synth_melody_pad: return "Melody Pad";
-  case menu_page_t::synth_bass: return "Bass";
-  case menu_page_t::synth_bass_sound: return "Bass Sound Source";
-  case menu_page_t::synth_bass_midi: return bass_tone_page_title;
-  case menu_page_t::synth_bass_sample: return "Bass Sample";
-  case menu_page_t::synth_bass_pad: return "Bass Pad";
-  case menu_page_t::synth_chord: return "Chord";
-  case menu_page_t::synth_chord_sound: return "Chord Sound Source";
-  case menu_page_t::synth_chord_midi: return chord_tone_page_title;
-  case menu_page_t::synth_chord_sample: return "Chord Sample";
-  case menu_page_t::synth_chord_pad: return "Chord Pad";
-  case menu_page_t::synth_drum: return "Beat";
-  case menu_page_t::input_assign: return "Input Assign";
-  case menu_page_t::connections: return "External Device";
-  case menu_page_t::midi_sound: return "MIDI Sound";
-  case menu_page_t::ble_device: return "BLE MIDI Connection";
-  case menu_page_t::connection_info: return "Connected Device Info";
-  case menu_page_t::input_source: return "Input Source";
-  case menu_page_t::wifi: return "Wi-Fi";
-  case menu_page_t::wifi_setup: return "Wi-Fi Setup";
-  case menu_page_t::system: return "System";
-  case menu_page_t::sd_card: return "SD Card";
+  case menu_page_t::root: break;
+  case menu_page_t::music: title = "Music Setting"; break;
+  case menu_page_t::music_track: title = "Music Track"; break;
+  case menu_page_t::project: title = "Project"; break;
+  case menu_page_t::kit: title = "Sampler Setting"; break;
+  case menu_page_t::kit_edit: title = "Edit Pad"; break;
+  case menu_page_t::loop: title = "Loop"; break;
+  case menu_page_t::loop_section_add: title = "Add Loop Section"; break;
+  case menu_page_t::loop_bgm: title = "Beat Setting"; break;
+  case menu_page_t::beat_select: title = "Select Beat"; break;
+  case menu_page_t::beat_kit: title = "Select Kit"; break;
+  case menu_page_t::grid_swing: title = "Grid / Swing"; break;
+  case menu_page_t::beat_tempo_change: title = "Tempo (BPM)"; break;
+  case menu_page_t::beat_tempo_apply: title = "Apply Tempo Change"; break;
+  case menu_page_t::beat_pattern: title = "Pattern"; break;
+  case menu_page_t::harmony: title = "Key / Scale"; break;
+  case menu_page_t::synthesizer: title = "Synthesizer"; break;
+  case menu_page_t::synth_melody: title = "Melody Setting"; break;
+  case menu_page_t::synth_melody_sound: title = "Melody Sound Source"; break;
+  case menu_page_t::synth_melody_midi: title = melody_tone_page_title; break;
+  case menu_page_t::synth_melody_sample: title = "Melody Sample"; break;
+  case menu_page_t::synth_melody_pad: title = "Melody Pad"; break;
+  case menu_page_t::synth_bass: title = "Bass Setting"; break;
+  case menu_page_t::synth_bass_sound: title = "Bass Sound Source"; break;
+  case menu_page_t::synth_bass_midi: title = bass_tone_page_title; break;
+  case menu_page_t::synth_bass_sample: title = "Bass Sample"; break;
+  case menu_page_t::synth_bass_pad: title = "Bass Pad"; break;
+  case menu_page_t::synth_chord: title = "Chord Setting"; break;
+  case menu_page_t::synth_chord_sound: title = "Chord Sound Source"; break;
+  case menu_page_t::synth_chord_midi: title = chord_tone_page_title; break;
+  case menu_page_t::synth_chord_sample: title = "Chord Sample"; break;
+  case menu_page_t::synth_chord_pad: title = "Chord Pad"; break;
+  case menu_page_t::synth_drum: title = "Beat Setting"; break;
+  case menu_page_t::input_assign: title = "Input Assign"; break;
+  case menu_page_t::connections: title = "External Device"; break;
+  case menu_page_t::midi_sound: title = "MIDI Sound"; break;
+  case menu_page_t::ble_device: title = "BLE MIDI Connection"; break;
+  case menu_page_t::connection_info: title = "Connected Device Info"; break;
+  case menu_page_t::input_source: title = "Input Source"; break;
+  case menu_page_t::wifi: title = "Wi-Fi"; break;
+  case menu_page_t::wifi_setup: title = "Wi-Fi Setup"; break;
+  case menu_page_t::system: title = "System"; break;
+  case menu_page_t::sd_card: title = "SD Card"; break;
   }
+  return sampler_menu_text(title);
 }
 
 static menu_page_t menu_parent_page(menu_page_t page)
 {
   switch (page) {
   case menu_page_t::kit_edit: return menu_page_t::kit;
+  case menu_page_t::loop_section_add: return menu_page_t::loop;
   case menu_page_t::loop_bgm: return menu_page_t::root;
-  case menu_page_t::beat_select: return menu_page_t::loop_bgm;
+  case menu_page_t::beat_select: return beat_select_parent;
   case menu_page_t::beat_kit: return menu_page_t::loop_bgm;
-  case menu_page_t::beat_tempo: return menu_page_t::music;
-  case menu_page_t::beat_tempo_change: return menu_page_t::beat_tempo;
+  case menu_page_t::grid_swing: return menu_page_t::music;
+  case menu_page_t::beat_tempo_change: return menu_page_t::music;
+  case menu_page_t::beat_tempo_apply: return menu_page_t::beat_tempo_change;
   case menu_page_t::beat_pattern: return menu_page_t::loop_bgm;
   case menu_page_t::harmony: return menu_page_t::music;
   case menu_page_t::music_track: return menu_page_t::music;
@@ -8794,9 +10436,11 @@ static uint8_t menu_page_depth(menu_page_t page)
   switch (page) {
   case menu_page_t::root: return 0;
   case menu_page_t::kit_edit:
+  case menu_page_t::loop_section_add:
   case menu_page_t::beat_select:
   case menu_page_t::beat_kit:
-  case menu_page_t::beat_tempo:
+  case menu_page_t::beat_tempo_change:
+  case menu_page_t::grid_swing:
   case menu_page_t::beat_pattern:
   case menu_page_t::harmony:
   case menu_page_t::music_track:
@@ -8806,7 +10450,7 @@ static uint8_t menu_page_depth(menu_page_t page)
   case menu_page_t::ble_device:
   case menu_page_t::connection_info:
   case menu_page_t::wifi_setup: return 2;
-  case menu_page_t::beat_tempo_change: return 3;
+  case menu_page_t::beat_tempo_apply: return 3;
   case menu_page_t::synth_melody_sound:
   case menu_page_t::synth_bass_sound:
   case menu_page_t::synth_chord_sound: return 3;
@@ -8851,6 +10495,7 @@ static uint8_t menu_dynamic_depth(void)
   case kit_edit_state_t::confirm_bgm_pad:
     return 4;
   case kit_edit_state_t::confirm_beat_rec:
+  case kit_edit_state_t::select_midi_beat_mapping:
     return 4;
   case kit_edit_state_t::select_external_tone:
   case kit_edit_state_t::select_external_pad:
@@ -8944,6 +10589,21 @@ static void apply_external_input_mode(void)
   // USBホストを明示的に選んだ場合は通信を開始し、VBUS出力だけを電圧に応じて抑制する。
   const bool external_vbus_present = M5.Power.getVBUSVoltage() > 4000;
 
+  const bool usb_host_requested = external_input_mode == external_input_mode_t::usb_midi_host
+                               || external_input_mode == external_input_mode_t::usb_keyboard
+                               || external_input_mode == external_input_mode_t::usb_gamepad;
+  if (usb_host_requested && external_vbus_present) {
+    // Preserve the selected Host source, but keep this boot in the safe,
+    // bidirectional Device role while a computer owns USB-C.  Once VBUS goes
+    // away the service loop presents the normal restart notice and rebuilds
+    // the USB stack as Host.
+    usb_host_waiting_for_pc_disconnect = true;
+    reg->midi_port_setting.setUSBMode(usb_device);
+    reg->midi_port_setting.setUSBMIDI(static_cast<ex_midi_mode_t>(midi_input | midi_output));
+    reg->midi_port_setting.setInstaChordLinkPort(instachord_link_port_t::iclp_off);
+    return;
+  }
+
   switch (external_input_mode) {
   case external_input_mode_t::usb_midi_host:
     reg->midi_port_setting.setUSBMode(usb_host);
@@ -8954,7 +10614,7 @@ static void apply_external_input_mode(void)
     break;
   case external_input_mode_t::usb_midi_device:
     reg->midi_port_setting.setUSBMode(usb_device);
-    reg->midi_port_setting.setUSBMIDI(midi_input);
+    reg->midi_port_setting.setUSBMIDI(static_cast<ex_midi_mode_t>(midi_input | midi_output));
     break;
   case external_input_mode_t::usb_keyboard:
     reg->midi_port_setting.setUSBMode(usb_host);
@@ -8989,6 +10649,8 @@ static void apply_external_input_mode(void)
   // Ch1, so doing this during boot overwrote the tone restored from the Kit.
 }
 
+static void restart_for_external_input_mode(void);
+
 static void service_usb_host_after_pc_disconnect(uint32_t now)
 {
   static uint32_t next_check = 0;
@@ -8996,9 +10658,11 @@ static void service_usb_host_after_pc_disconnect(uint32_t now)
   next_check = now + 250;
   if (M5.Power.getVBUSVoltage() > 4000) { return; }
 
-  // The host stack has not been started while the PC owned USB-C.  It is now
-  // safe to enable the selected controller or keyboard without a reboot.
-  apply_external_input_mode();
+  // Device mode kept the computer/updater available while VBUS was present.
+  // TinyUSB Device and USB Host cannot be dismantled in place, so rebuild the
+  // stack using the same explicit restart UI as a menu-driven source change.
+  usb_host_waiting_for_pc_disconnect = false;
+  restart_for_external_input_mode();
 }
 
 static void service_usb_host_vbus_power(void)
@@ -9198,7 +10862,10 @@ static bool load_resume_ble_boot_config(bool preserve_input_mode)
   // that early decision; the normal resume loader restores everything later.
   if (!kp::storage_littlefs.beginStorage()) { return false; }
   const int size = kp::storage_littlefs.getFileSize(sampler_resume_path);
-  if (size <= 0 || size > 128 * 1024) { return false; }
+  // Four pages can legally contain 2048 compact Rec events. Keep the bound
+  // finite, but large enough for the v11 object representation plus Project
+  // settings and paths. Temporary JSON storage uses the app's PSRAM allocator.
+  if (size <= 0 || size > 512 * 1024) { return false; }
 
   uint8_t* data = temp_alloc((size_t)size + 1);
   if (!data) { return false; }
@@ -9283,6 +10950,7 @@ static void restart_for_external_input_mode(void)
 
 static void set_external_input_mode(external_input_mode_t next)
 {
+  release_assigned_local_controls();
   const bool needs_restart = external_input_mode_needs_restart(next);
   external_input_mode = next;
   if (needs_restart) {
@@ -9408,9 +11076,11 @@ static void begin_ble_connect_resource_guard(void)
   // are accelerators rather than source data, so release only idle entries
   // while Bluedroid performs its allocation-heavy encrypted GATT discovery.
   sampler_audio_t::releaseUnusedSynthSustainCacheMemory();
+#if !defined(M5UNIFIED_PC_BUILD)
   printf("BLE_GUARD free=%u largest=%u\n",
          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#endif
   // Let the render task observe the pause before Bluedroid opens the link.
   M5.delay(6);
 }
@@ -9470,7 +11140,7 @@ static void suspend_performance_ui_arena(void)
   if (recording_pad >= 0) { finish_pad_recording(); }
   performance_ui_arena_suspended = true;
   clear_menu_preview();
-  stop_all_audio(false);
+  stop_all_audio();
   sampler_audio_t::stopAll();
   M5.delay(4);
 
@@ -9481,10 +11151,12 @@ static void suspend_performance_ui_arena(void)
   // This block exists only to guarantee contiguous DMA memory for a later
   // recording. Wi-Fi owns the foreground now, so lend it to the radio and
   // rebuild the reservation after Wi-Fi has fully stopped.
+#if !defined(M5UNIFIED_PC_BUILD)
   if (recording_internal_dma_reserve != nullptr) {
     free(recording_internal_dma_reserve);
     recording_internal_dma_reserve = nullptr;
   }
+#endif
 
   // Empty Rec storage normally retains room for 512 events. Lend only that
   // unused reservation to Wi-Fi. A non-empty vector is never moved or
@@ -9698,6 +11370,7 @@ static void begin_wifi_radio_request(wifi_radio_request_t request)
   using namespace kp::def::command;
   auto reg = kp::system_registry;
   if (reg == nullptr) { return; }
+  espnow::suspendForWiFi();
   suspend_performance_ui_arena();
   draw_wifi_compact_status(request);
   // A new Wi-Fi request supersedes any pending end-of-session UI restore.
@@ -9829,6 +11502,8 @@ static int menu_value_count(menu_value_t value)
   case menu_value_t::usb_keyboard:
   case menu_value_t::wifi_auto_update:
   case menu_value_t::menu_sound:
+  case menu_value_t::sample_pad_label:
+  case menu_value_t::beat_pad_label:
   case menu_value_t::language:
   case menu_value_t::melody_source:
   case menu_value_t::melody_key_follow:
@@ -9918,6 +11593,8 @@ static int menu_value_get(menu_value_t value)
   case menu_value_t::wifi_auto_update: return wifi_auto_update_check ? 1 : 0;
   case menu_value_t::audio_input_source: return (int)recording_source_mode;
   case menu_value_t::menu_sound: return menu_sound_enabled ? 1 : 0;
+  case menu_value_t::sample_pad_label: return pad_labels.sample_name;
+  case menu_value_t::beat_pad_label: return pad_labels.beat_name;
   case menu_value_t::display_brightness: return reg->user_setting.getDisplayBrightness();
   case menu_value_t::led_brightness: return reg->user_setting.getLedBrightness();
   case menu_value_t::language: return reg->user_setting.getLanguage() == kp::def::lang::language_t::ja ? 1 : 0;
@@ -9958,25 +11635,25 @@ static const char* menu_value_text(menu_value_t value, int index)
 {
   static char buf[16];
   static constexpr const char* off_on[] = { "Off", "On" };
-  static constexpr const char* external_inputs[] = { "Off", "USB MIDI Controller", "USB MIDI Computer", "USB Keyboard", "BLE MIDI", "USB Gamepad" };
+  static constexpr const char* external_inputs[] = { "Off", "USB MIDI Device", "USB MIDI PC", "USB Keyboard", "BLE MIDI", "USB Gamepad" };
   static constexpr const char* grids[] = { "8", "16", "32", "64", "128" };
   static constexpr const char* beat_repeats[] = { "1", "2", "4" };
   static constexpr const char* midi_inputs[] = { "Off", "USB", "BLE", "PortC", "All" };
   static constexpr const char* midi_note_actions[] = { "Auto", "Play", "Control" };
   static constexpr const char* usb_modes[] = { "Host", "Device" };
   static constexpr const char* input_sources[] = { "Auto", "Internal", "External" };
-  static constexpr const char* langs[] = { "EN", "JP" };
+  static constexpr const char* langs[] = { "English", "日本語" };
   switch (value) {
   case menu_value_t::sd_status: {
-    if (sampler_sd_busy_reason()) { return "BUSY"; }
+    if (sampler_sd_busy_reason()) { return sampler_menu_text("BUSY"); }
     switch (kp::storage_sd.mediaState()) {
-    case kp::sd_media_state_t::mounted: return "READY";
-    case kp::sd_media_state_t::ejecting: return "BUSY";
-    case kp::sd_media_state_t::safe_to_remove: return "SAFE TO REMOVE";
-    case kp::sd_media_state_t::error: return "ERROR";
+    case kp::sd_media_state_t::mounted: return sampler_menu_text("READY");
+    case kp::sd_media_state_t::ejecting: return sampler_menu_text("BUSY");
+    case kp::sd_media_state_t::safe_to_remove: return sampler_menu_text("SAFE TO REMOVE");
+    case kp::sd_media_state_t::error: return sampler_menu_text("ERROR");
     case kp::sd_media_state_t::uninitialized:
     case kp::sd_media_state_t::missing:
-    default: return "NOT INSERTED";
+    default: return sampler_menu_text("NOT INSERTED");
     }
   }
   case menu_value_t::loop_quantize:
@@ -9986,14 +11663,17 @@ static const char* menu_value_text(menu_value_t value, int index)
   case menu_value_t::menu_sound:
   case menu_value_t::melody_key_follow:
   case menu_value_t::performance_recording:
-    return off_on[index ? 1 : 0];
+    return sampler_menu_text(off_on[index ? 1 : 0]);
+  case menu_value_t::sample_pad_label:
+  case menu_value_t::beat_pad_label:
+    return sampler_menu_text(index ? "Name" : "Wave");
   case menu_value_t::melody_source:
   case menu_value_t::bass_source:
   case menu_value_t::chord_source:
-    return index ? "Pad" : internal_synth_source_label;
+    return index ? sampler_menu_text("Pad") : internal_synth_source_label;
   case menu_value_t::melody_pitch_bend_range:
   case menu_value_t::bass_pitch_bend_range:
-    return index ? "1 Octave" : "1 Semitone";
+    return sampler_menu_text(index ? "1 Octave" : "1 Semitone");
   case menu_value_t::melody_key:
   case menu_value_t::bass_key:
   case menu_value_t::chord_key:
@@ -10002,7 +11682,7 @@ static const char* menu_value_text(menu_value_t value, int index)
   case menu_value_t::melody_scale:
   case menu_value_t::bass_scale:
   case menu_value_t::harmony_scale:
-    return sampler_scale_names[std::min<int>(index, sampler_scale_count - 1)];
+    return sampler_menu_text(sampler_scale_names[std::min<int>(index, sampler_scale_count - 1)]);
   case menu_value_t::harmony_tuning:
     snprintf(buf, sizeof(buf), "A=%d Hz",
              harmony_tuning_min_hz + std::clamp(index, 0,
@@ -10025,9 +11705,9 @@ static const char* menu_value_text(menu_value_t value, int index)
     snprintf(buf, sizeof(buf), "%d%%", part_volume_percent_from_step(index));
     return buf;
   case menu_value_t::external_input_mode:
-    return external_inputs[std::min<int>(index, 5)];
+    return sampler_menu_text(external_inputs[std::min<int>(index, 5)]);
   case menu_value_t::midi_note_action:
-    return midi_note_actions[std::min<int>(index, 2)];
+    return sampler_menu_text(midi_note_actions[std::min<int>(index, 2)]);
   case menu_value_t::loop_note_grid:
   case menu_value_t::loop_note_off_grid:
     return grids[std::min<int>(index, 4)];
@@ -10037,11 +11717,11 @@ static const char* menu_value_text(menu_value_t value, int index)
   case menu_value_t::background_repeat:
     return beat_repeats[std::min<int>(index, 2)];
   case menu_value_t::midi_input:
-    return midi_inputs[std::min<int>(index, 4)];
+    return sampler_menu_text(midi_inputs[std::min<int>(index, 4)]);
   case menu_value_t::usb_mode:
-    return usb_modes[index ? 1 : 0];
+    return sampler_menu_text(usb_modes[index ? 1 : 0]);
   case menu_value_t::audio_input_source:
-    return input_sources[std::min<int>(index, 2)];
+    return sampler_menu_text(input_sources[std::min<int>(index, 2)]);
   case menu_value_t::display_brightness:
   case menu_value_t::led_brightness:
     snprintf(buf, sizeof(buf), "%d", index + 1);
@@ -10086,7 +11766,7 @@ static void menu_value_set(menu_value_t value, int index)
   auto reg = kp::system_registry;
   int count = menu_value_count(value);
   if (count <= 0) { return; }
-  const bool clamp_edges = is_part_volume_value(value);
+  const bool clamp_edges = menu_value_clamps_at_edges(value);
   if (clamp_edges) {
     index = std::clamp(index, 0, count - 1);
   } else {
@@ -10110,6 +11790,7 @@ static void menu_value_set(menu_value_t value, int index)
     break; }
   case menu_value_t::loop_quantize:
     set_loop_quantize_enabled(index != 0);
+    menu_groove_save_pending = true;
     break;
   case menu_value_t::melody_source:
     stop_synth_page(performance_page_t::melody);
@@ -10216,9 +11897,11 @@ static void menu_value_set(menu_value_t value, int index)
     break;
   case menu_value_t::loop_note_grid:
     set_loop_quantize_option((uint8_t)index, false);
+    menu_groove_save_pending = true;
     break;
   case menu_value_t::loop_swing:
     set_loop_swing_amount((uint8_t)(std::clamp(index, 0, 4) * 25), true);
+    menu_groove_save_pending = true;
     break;
   case menu_value_t::loop_note_off_grid:
     set_loop_note_off_quantize_option((uint8_t)index, false);
@@ -10267,6 +11950,16 @@ static void menu_value_set(menu_value_t value, int index)
   case menu_value_t::audio_input_source:
     recording_source_mode = (recording_source_mode_t)index;
     break;
+  case menu_value_t::sample_pad_label:
+  case menu_value_t::beat_pad_label: {
+    const bool beat = value == menu_value_t::beat_pad_label;
+    bool& name = beat ? pad_labels.beat_name : pad_labels.sample_name;
+    if (name == (index != 0)) { return; }
+    name = index != 0;
+    reset_grid_cache((uint8_t)(beat ? performance_page_t::drum : performance_page_t::sample));
+    save_sampler_folder_settings();
+    return;
+  }
   case menu_value_t::menu_sound:
     menu_sound_enabled = index != 0;
     if (!menu_sound_enabled) { stop_menu_feedback(); }
@@ -10291,15 +11984,25 @@ static void menu_value_set(menu_value_t value, int index)
 
 static void service_menu_settings_save(uint32_t now)
 {
-  if (!menu_settings_save_pending
+  if ((!menu_settings_save_pending && !menu_groove_save_pending && !synth_sound_save_pending)
    || (int32_t)(now - menu_settings_save_due_msec) < 0
-   || !menu_visible
+   || (!menu_visible && !synth_sound_save_pending)
    || sound_priority_active(now)
    || kp::system_registry == nullptr) {
     return;
   }
-  kp::system_registry->save();
-  menu_settings_save_pending = false;
+  if (menu_settings_save_pending) {
+    kp::system_registry->save();
+    menu_settings_save_pending = false;
+  }
+  if (menu_groove_save_pending) {
+    save_sampler_groove_resume();
+    menu_groove_save_pending = false;
+  }
+  if (synth_sound_save_pending) {
+    synth_sound_save_pending = false;
+    session_state_save_pending = true;
+  }
 }
 
 static void clear_status_message(bool redraw = true);
@@ -10331,6 +12034,7 @@ static bool menu_current_value(menu_value_t* value)
 static bool menu_file_preview_available(void)
 {
   if (!menu_visible) { return false; }
+  if (kit_edit_state == kit_edit_state_t::select_midi_beat_mapping) { return true; }
   if (kit_edit_state == kit_edit_state_t::select_bgm_pad) {
     return menu_cursor < beat_pad_source_list.size()
         && sampler_pool_t::slot[beat_pad_source_list[menu_cursor]].isValid();
@@ -10369,6 +12073,9 @@ static bool play_selected_menu_file_preview(void)
 {
   static constexpr uint32_t preview_ms = 2000;
   if (!menu_file_preview_available()) { return false; }
+  if (kit_edit_state == kit_edit_state_t::select_midi_beat_mapping) {
+    return play_menu_pattern_preview(pending_beat_path, midi_beat_start_notes[menu_cursor]);
+  }
 
   if (kit_edit_state == kit_edit_state_t::select_bgm_pad) {
     const uint8_t pad = beat_pad_source_list[menu_cursor];
@@ -10382,6 +12089,8 @@ static bool play_selected_menu_file_preview(void)
                                slot.volume_q8, 256, start)) {
       return false;
     }
+    sampler_audio_t::setVoicePitchScaleQ12(menu_preview_voice,
+                                            sample_synth_pitch_scale_q12(slot));
     synth_menu_preview_sample_active = true;
     const uint32_t source_ms = (uint32_t)(((uint64_t)preview_frames * 1000u
                                         + slot.sample_rate - 1u) / slot.sample_rate);
@@ -10410,6 +12119,9 @@ static bool play_selected_menu_file_preview(void)
   if (has_lower_suffix(source, ".mid") || has_lower_suffix(source, ".midi")) {
     return play_menu_pattern_preview(path.c_str());
   }
+  if (kit_edit_state == kit_edit_state_t::select_bgm_wav && is_audio_file_name(source)) {
+    return start_menu_audio_beat(path.c_str());
+  }
   return play_menu_audio_preview(path.c_str(), preview_ms);
 }
 
@@ -10429,7 +12141,8 @@ static bool toggle_menu_file_preview(void)
   }
   menu_file_preview_owned = true;
   const bool beat_preview = kit_edit_state == kit_edit_state_t::select_bgm_wav
-                         || kit_edit_state == kit_edit_state_t::select_bgm_pad;
+                         || kit_edit_state == kit_edit_state_t::select_bgm_pad
+                         || kit_edit_state == kit_edit_state_t::select_midi_beat_mapping;
   menu_beat_preview_sampler_muted = beat_preview;
   if (beat_preview) {
     // Stop only sequencer-owned Sample voices already in flight. Live voices
@@ -10465,7 +12178,7 @@ static bool menu_adjust_current_value(int delta)
   menu_value_t value = menu_value_t::none;
   if (delta == 0 || !menu_current_value(&value)) { return false; }
   const int current = menu_value_get(value);
-  const bool clamp_edges = is_part_volume_value(value);
+  const bool clamp_edges = menu_value_clamps_at_edges(value);
   const int next = clamp_edges
     ? std::clamp(current + delta, 0, menu_value_count(value) - 1)
     : current + delta;
@@ -10483,7 +12196,7 @@ static bool status_message_visible(uint32_t now = M5.millis())
 
 static bool performance_status_message_visible(uint32_t now)
 {
-  return !menu_visible && learn_state == learn_state_t::idle
+  return !menu_visible && learn_session.phase() == learn_state_t::idle
       && !ui_surface_exclusive && !performance_ui_arena_suspended
       && status_message_visible(now);
 }
@@ -10495,17 +12208,11 @@ static const char* post_chop_prompt_action_text(void)
 
 static void service_performance_status_overlay(uint32_t now)
 {
-  if (menu_visible || learn_state != learn_state_t::idle) {
+  if (menu_visible || learn_session.phase() != learn_state_t::idle) {
     performance_status_overlay_drawn = false;
     return;
   }
   if (!status_message_visible(now)) {
-    if (status_message[0] && status_message_until
-     && (int32_t)(now - status_message_until) >= 0) {
-      status_message[0] = 0;
-      status_message_until = 0;
-      status_message_busy = false;
-    }
     if (performance_status_overlay_drawn) {
       performance_status_overlay_drawn = false;
       request_wave_draw();
@@ -10645,9 +12352,16 @@ static void draw_wait_screen_frame(bool& static_drawn, uint8_t& frame,
     d.drawRect(1, 1, d.width() - 2, d.height() - 2, accent);
     d.setFont(&fonts::efontJA_16_b);
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
-    d.setTextSize(1, 2);
-    d.setTextColor(0xFFFFFFu, bg);
-    d.drawString(def::app::app_name, cx, cy - 58);
+    // drawPng aligns inside a destination rectangle, unlike drawString.
+    // Use the top-left corner of the native 196 x 26 logo explicitly.
+    const int logo_x = cx - 196 / 2;
+    const int logo_y = cy - 58 - 26 / 2;
+    if (!d.drawPng(sampler_logo_png, sizeof(sampler_logo_png), logo_x, logo_y)) {
+      d.setTextSize(1, 2);
+      d.setTextColor(0xFFFFFFu, bg);
+      d.drawString(def::app::app_name, cx, cy - 58);
+    }
+    d.releasePngMemory();
     d.setTextSize(1);
     d.setTextColor(0xA0C8E8u, bg);
     char version[20];
@@ -10710,8 +12424,24 @@ static void clear_status_message(bool redraw)
   status_message_until = 0;
   status_message_busy = false;
   performance_status_overlay_drawn = false;
-  if (restore_performance_wave) { request_wave_draw(); }
+  if (restore_performance_wave) {
+    if (uses_incremental_wave_transfer()) { reset_live_wave(); }
+    request_wave_draw();
+  }
   if (redraw && menu_visible) { draw_menu(); }
+}
+
+// Timed notices can be started immediately before a menu closes (for example
+// after assigning a sample to a Pad).  Expire them before any UI-mode early
+// return so the notice is cleared consistently on both menu and performance
+// surfaces.
+static void service_status_message_timeout(uint32_t now)
+{
+  if (!status_message[0] || !status_message_until
+   || (int32_t)(now - status_message_until) < 0) {
+    return;
+  }
+  clear_status_message(true);
 }
 
 static void draw_learn_overlay(void)
@@ -10724,22 +12454,22 @@ static void draw_learn_overlay(void)
   d.setTextSize(1);
   d.setTextDatum(m5gfx::textdatum_t::middle_center);
   d.setTextColor(0xFFFFFFu, 0x08080Cu);
-  d.drawString("LEARN", 120, wave_y + 22);
-  if (learn_state == learn_state_t::waiting_target) {
+  d.drawString(sampler_menu_text("LEARN"), 120, wave_y + 22);
+  if (learn_session.phase() == learn_state_t::waiting_target) {
     d.setTextColor(0xC0C0D0u, 0x08080Cu);
-    d.drawString("Select target", 120, wave_y + 64);
+    d.drawString(sampler_menu_text("Select target"), 120, wave_y + 64);
     d.setTextSize(0.75f);
-    d.drawString("Pads / Fn / Mode / Stop", 120, wave_y + 88);
-  } else if (learn_state == learn_state_t::waiting_external) {
+    d.drawString(sampler_menu_text("Pads / Buttons / Dials / Lever"), 120, wave_y + 88);
+  } else if (learn_session.phase() == learn_state_t::waiting_external) {
     d.setTextColor(0xC0C0D0u, 0x08080Cu);
-    d.drawString("Press MIDI or EXT button", 120, wave_y + 52);
+    d.drawString(sampler_menu_text("Operate external input"), 120, wave_y + 52);
     d.setTextColor(0x80D0FFu, 0x08080Cu);
     d.drawString(learn_target_label, 120, wave_y + 76);
   }
   d.endWrite();
-  if (learn_state == learn_state_t::waiting_target) {
+  if (learn_session.phase() == learn_state_t::waiting_target) {
     draw_learn_target_keypad();
-  } else if (learn_state == learn_state_t::waiting_external) {
+  } else if (learn_session.phase() == learn_state_t::waiting_external) {
     // External-input wait returns the familiar menu Back / Exit affordances.
     draw_menu_keypad();
   }
@@ -10752,18 +12482,18 @@ static const char* menu_button_label(int btn)
     const int pad = button_to_pad(btn);
     const int fn = button_to_fn(btn);
     if (pad >= 0) { return "TAP"; }
-    if (fn == 1) { return "OK"; }
-    if (fn == 2) { return "BACK"; }
+    if (fn == 1) { return sampler_menu_text("OK"); }
+    if (fn == 2) { return sampler_menu_text("BACK"); }
     return "";
   }
   if (input_assignment_list_active && btn == 14) { return "Del"; }
   if (kit_edit_state == kit_edit_state_t::assign_confirm_shortcut) {
-    if (btn == 4) { return "Back"; }
-    if (btn == 9) { return "OK"; }
+    if (btn == 4) { return sampler_menu_text("Back"); }
+    if (btn == 9) { return sampler_menu_text("OK"); }
     return "";
   }
   if (kit_edit_state == kit_edit_state_t::assign_wait_pad || kit_edit_state == kit_edit_state_t::clear_wait_pad) {
-    if (btn == 4) { return "Back"; }
+    if (btn == 4) { return sampler_menu_text("Back"); }
     int pad = button_to_pad(btn);
     if (pad >= 0) {
       snprintf(wait_pad_labels[btn], sizeof(wait_pad_labels[btn]), "%u", (unsigned)pad_display_number((uint8_t)pad));
@@ -10782,7 +12512,7 @@ static const char* menu_button_label(int btn)
     "4", "5", "6", "Back", "OK",
     "7", "8", "9", "", "",
   };
-  return (btn >= 0 && btn < 15) ? labels[btn] : "";
+  return (btn >= 0 && btn < 15) ? sampler_menu_text(labels[btn]) : "";
 }
 
 // Menu buttons are a separate control surface, not sample pads.  Feed the
@@ -10797,8 +12527,8 @@ static void update_menu_keypad_leds()
       const int fn = button_to_fn(btn);
       const uint32_t bg = pad >= 0 ? 0x203040u
                         : fn == 0 ? (loop_playing ? 0x4088C0u : 0x263848u)
-                        : fn == 1 ? 0x304838u
-                        : fn == 2 ? 0x483030u : 0x202028u;
+                        : fn == 1 ? menu_ok_bg
+                        : fn == 2 ? menu_back_bg : 0x202028u;
       kp::system_registry->rgbled_control.setColor(btn, led_from_rgb24(bg));
     }
     return;
@@ -10818,15 +12548,15 @@ static void update_menu_keypad_leds()
       || adjust || preview || (input_assignment_list_active && btn == 14));
     uint32_t bg = command ? 0x263048u : 0x202028u;
     if (input_assignment_list_active && btn == 14) {
-      bg = 0x483030u;
+      bg = menu_stop_bg;
     } else if ((!wait_pad || confirm_import) && btn == 9) {
-      bg = 0x304838u;
+      bg = menu_ok_bg;
     } else if (adjust) {
-      bg = btn == 14 ? 0x304838u : 0x364058u;
+      bg = btn == 14 ? menu_ok_bg : 0x364058u;
     } else if (preview) {
-      bg = file_preview_playing ? 0x483030u : 0x263848u;
+      bg = file_preview_playing ? menu_stop_bg : 0x263848u;
     } else if (command) {
-      bg = 0x483030u;
+      bg = btn == 4 && !wait_pad && !confirm_import ? menu_exit_bg : menu_back_bg;
     }
     kp::system_registry->rgbled_control.setColor(btn, led_from_rgb24(bg));
   }
@@ -10857,8 +12587,8 @@ static void draw_menu_keypad(bool force)
       const int fn = button_to_fn(btn);
       const uint32_t bg = pad >= 0 ? 0x203040u
                         : fn == 0 ? (loop_playing ? 0x4088C0u : 0x263848u)
-                        : fn == 1 ? 0x304838u
-                        : fn == 2 ? 0x483030u : 0x202028u;
+                        : fn == 1 ? menu_ok_bg
+                        : fn == 2 ? menu_back_bg : 0x202028u;
       const uint32_t fg = pad >= 0 ? 0x80D0FFu
                         : fn == 0 ? 0xFFFFFFu
                         : fn == 1 ? menu_ok_label_color
@@ -10866,14 +12596,10 @@ static void draw_menu_keypad(bool force)
       const int width = col == 4 ? fn_w : pad_w;
       d.fillRoundRect(x, y, width, cell_h, 6, bg);
       d.drawRoundRect(x, y, width, cell_h, 6, 0x606078u);
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(fg, bg);
       if (fn == 0) {
         draw_icon(d, icon_t::volume, x + width / 2, y + cell_h / 2, 8, fg, bg);
       } else {
-        d.drawString(menu_button_label(btn), x + width / 2, y + cell_h / 2);
+        draw_menu_label(d, menu_button_label(btn), x + width / 2, y + cell_h / 2, fg, bg);
       }
     }
     d.endWrite();
@@ -10894,16 +12620,12 @@ static void draw_menu_keypad(bool force)
       int y = grid_y + fn * row_pitch;
       const bool back = btn == 4;
       const bool ok = confirm_import && btn == 9;
-      uint32_t bg = back ? 0x483030u : ok ? 0x304838u : 0x202028u;
+      uint32_t bg = back ? menu_back_bg : ok ? menu_ok_bg : 0x202028u;
       uint32_t fg = back ? menu_back_label_color : ok ? menu_ok_label_color : 0x606078u;
       d.fillRoundRect(fn_x, y, fn_w, cell_h, 6, bg);
       d.drawRoundRect(fn_x, y, fn_w, cell_h, 6, 0x606078u);
       if (back || ok) {
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::middle_center);
-        d.setTextColor(fg, bg);
-        d.drawString(back ? "Back" : "OK", fn_x + fn_w / 2, y + cell_h / 2);
+        draw_menu_label(d, back ? "Back" : "OK", fn_x + fn_w / 2, y + cell_h / 2, fg, bg);
       }
     }
     const int focused_pad = confirm_import ? kit_shortcut_target_pad : kit_assign_loading_pad;
@@ -10939,32 +12661,28 @@ static void draw_menu_keypad(bool force)
     uint32_t bg = command ? 0x263048u : 0x202028u;
     uint32_t fg = command ? 0xC8D8FFu : 0xFFFFFFu;
     if (input_assignment_list_active && btn == 14) {
-      bg = 0x483030u;
-      fg = 0xFFD0D0u;
+      bg = menu_stop_bg;
+      fg = menu_stop_label_color;
     } else if ((!wait_pad || confirm_import) && btn == 9) {
-      bg = 0x304838u;
-      fg = 0xB0FFD0u;
+      bg = menu_ok_bg;
+      fg = menu_ok_label_color;
     } else if (adjust) {
-      bg = btn == 14 ? 0x304838u : 0x364058u;
-      fg = btn == 14 ? 0xB0FFD0u : 0xC8D8FFu;
+      bg = btn == 14 ? menu_ok_bg : 0x364058u;
+      fg = btn == 14 ? menu_ok_label_color : 0xC8D8FFu;
     } else if (preview) {
-      bg = file_preview_playing ? 0x483030u : 0x263848u;
-      fg = file_preview_playing ? 0xFFD0D0u : 0xB0FFD0u;
+      bg = file_preview_playing ? menu_stop_bg : 0x263848u;
+      fg = file_preview_playing ? menu_stop_label_color : menu_ok_label_color;
     } else if (command) {
-      bg = 0x483030u;
-      fg = 0xFFD0D0u;
+      bg = btn == 4 ? menu_exit_bg : menu_back_bg;
+      fg = btn == 4 ? menu_exit_label_color : menu_back_label_color;
     }
     d.fillRoundRect(x, y, pad_w, cell_h, 6, bg);
     d.drawRoundRect(x, y, pad_w, cell_h, 6, 0x606078u);
-    d.setFont(&fonts::efontJA_16_b);
-    d.setTextSize(1);
-    d.setTextDatum(m5gfx::textdatum_t::middle_center);
-    d.setTextColor(fg, bg);
     if (preview) {
       draw_icon(d, file_preview_playing ? icon_t::stop : icon_t::volume,
                 x + pad_w / 2, y + cell_h / 2, 8, fg, bg);
     } else {
-      d.drawString(menu_button_label(btn), x + pad_w / 2, y + cell_h / 2);
+      draw_menu_label(d, menu_button_label(btn), x + pad_w / 2, y + cell_h / 2, fg, bg);
     }
   }
   d.endWrite();
@@ -11011,47 +12729,63 @@ static int menu_first_visible(uint8_t cursor)
 
 static const char* menu_dynamic_title(void)
 {
-  static char import_target_title[24];
-  if (tap_tempo_active) { return "Tap Tempo"; }
-  if (input_assignment_list_active) { return "Assign List"; }
-  if (ble_device_ui_state == ble_device_ui_state_t::list) { return "BLE Devices"; }
-  if (ble_device_ui_state == ble_device_ui_state_t::confirm) { return "Allow Connection"; }
+  static char import_target_title[64];
+  if (tap_tempo_active) { return sampler_menu_text("Set BPM"); }
+  if (input_assignment_list_active) { return sampler_menu_text("Assign List"); }
+  if (ble_device_ui_state == ble_device_ui_state_t::list) { return sampler_menu_text("BLE Devices"); }
+  if (ble_device_ui_state == ble_device_ui_state_t::confirm) { return sampler_menu_text("Allow Connection"); }
   switch (kit_edit_state) {
-  case kit_edit_state_t::select_music_file: return "Select Track";
-  case kit_edit_state_t::select_kit_file: return kit_dialog_is_beat ? "Load Beat Kit" : "Load Sample Kit";
-  case kit_edit_state_t::select_kit_save: return kit_dialog_is_beat ? "Save Beat Kit" : "Save Sample Kit";
-  case kit_edit_state_t::select_project_file: return "Load Project";
-  case kit_edit_state_t::select_project_save: return "Save Project";
-  case kit_edit_state_t::select_sample_category: return "Sample Category";
-  case kit_edit_state_t::select_wav: return "Import Sample";
+  case kit_edit_state_t::select_music_file: return sampler_menu_text("Select Track");
+  case kit_edit_state_t::select_kit_file:
+    return sampler_menu_text(kit_dialog_is_beat ? "Load Beat Kit" : "Load Sample Kit");
+  case kit_edit_state_t::select_kit_save:
+    return sampler_menu_text(kit_dialog_is_beat ? "Save Beat Kit" : "Save Sample Kit");
+  case kit_edit_state_t::select_project_file: return sampler_menu_text("Load Project");
+  case kit_edit_state_t::select_project_save: return sampler_menu_text("Save Project");
+  case kit_edit_state_t::select_sample_category: return sampler_menu_text("Sample Category");
+  case kit_edit_state_t::select_wav: return sampler_menu_text("Import Sample");
   case kit_edit_state_t::select_synth_file:
     snprintf(import_target_title, sizeof(import_target_title), "%s %s",
-      synth_menu_target == performance_page_t::chord ? "Chord"
-      : synth_menu_target == performance_page_t::bass ? "Bass" : "Melody",
-      synth_file_kind == synth_file_kind_t::kantan_synth ? "KANTAN Synth" : "Sample File");
+      sampler_menu_text(synth_menu_target == performance_page_t::chord ? "Chord"
+        : synth_menu_target == performance_page_t::bass ? "Bass" : "Melody"),
+      sampler_menu_text(synth_file_kind == synth_file_kind_t::kantan_synth
+        ? "KANTAN Synth" : "Sample File"));
     return import_target_title;
   case kit_edit_state_t::assign_confirm_shortcut:
-    snprintf(import_target_title, sizeof(import_target_title), "Import to P%u",
-             kit_shortcut_target_pad >= 0
-               ? (unsigned)pad_display_number((uint8_t)kit_shortcut_target_pad) : 0u);
+    if (sampler_menu_is_japanese()) {
+      snprintf(import_target_title, sizeof(import_target_title), "P%uへ取り込み",
+               kit_shortcut_target_pad >= 0
+                 ? (unsigned)pad_display_number((uint8_t)kit_shortcut_target_pad) : 0u);
+    } else {
+      snprintf(import_target_title, sizeof(import_target_title), "Import to P%u",
+               kit_shortcut_target_pad >= 0
+                 ? (unsigned)pad_display_number((uint8_t)kit_shortcut_target_pad) : 0u);
+    }
     return import_target_title;
-  case kit_edit_state_t::select_bgm_wav: return "Select Beat";
-  case kit_edit_state_t::select_bgm_pad: return "Sampler Pad";
-  case kit_edit_state_t::confirm_bgm_pad: return "Make Beat";
-  case kit_edit_state_t::confirm_beat_rec: return "New Beat Timing";
+  case kit_edit_state_t::select_bgm_wav: return sampler_menu_text("Select Beat");
+  case kit_edit_state_t::select_bgm_pad: return sampler_menu_text("Sampler Pad");
+  case kit_edit_state_t::confirm_bgm_pad: return sampler_menu_text("Make Beat");
+  case kit_edit_state_t::select_midi_beat_mapping:
+    return sampler_menu_is_japanese() ? "MIDI割り当て" : "MIDI Mapping";
+  case kit_edit_state_t::confirm_beat_rec: return sampler_menu_text("New Beat Timing");
   case kit_edit_state_t::select_external_tone:
-    if (!synth_sound_select_active) { return "MIDI Tone"; }
-    return synth_menu_target == performance_page_t::chord ? "Chord General MIDI"
-      : synth_menu_target == performance_page_t::bass ? "Bass General MIDI" : "Melody General MIDI";
+    if (!synth_sound_select_active) { return sampler_menu_text("MIDI Tone"); }
+    snprintf(import_target_title, sizeof(import_target_title), "%s General MIDI",
+             sampler_menu_text(synth_menu_target == performance_page_t::chord ? "Chord"
+               : synth_menu_target == performance_page_t::bass ? "Bass" : "Melody"));
+    return import_target_title;
   case kit_edit_state_t::select_external_pad:
-    if (!synth_sound_select_active) { return "MIDI Pad"; }
-    return synth_menu_target == performance_page_t::chord ? "Chord Pad Sample"
-      : synth_menu_target == performance_page_t::bass ? "Bass Pad Sample" : "Melody Pad Sample";
+    if (!synth_sound_select_active) { return sampler_menu_text("MIDI Pad"); }
+    snprintf(import_target_title, sizeof(import_target_title), "%s %s",
+             sampler_menu_text(synth_menu_target == performance_page_t::chord ? "Chord"
+               : synth_menu_target == performance_page_t::bass ? "Bass" : "Melody"),
+             sampler_menu_text("Pad Sample"));
+    return import_target_title;
   case kit_edit_state_t::select_external_pad_base_note:
-    return synth_sound_select_active ? "Base Note" : "MIDI Pad Base Note";
-  case kit_edit_state_t::assign_wait_pad: return "Select Pad";
-  case kit_edit_state_t::clear_wait_pad: return "Clear Pad";
-  case kit_edit_state_t::pad_list: return "Pad List";
+    return sampler_menu_text(synth_sound_select_active ? "Base Note" : "MIDI Pad Base Note");
+  case kit_edit_state_t::assign_wait_pad: return sampler_menu_text("Select Pad");
+  case kit_edit_state_t::clear_wait_pad: return sampler_menu_text("Clear Pad");
+  case kit_edit_state_t::pad_list: return sampler_menu_text("Pad List");
   default: return menu_page_title(menu_page);
   }
 }
@@ -11098,6 +12832,7 @@ static size_t menu_dynamic_count(void)
   case kit_edit_state_t::select_bgm_wav: return kit_wav_list.size();
   case kit_edit_state_t::select_bgm_pad: return beat_pad_source_list.size();
   case kit_edit_state_t::confirm_bgm_pad: return 2;
+  case kit_edit_state_t::select_midi_beat_mapping: return std::size(midi_beat_start_notes);
   case kit_edit_state_t::confirm_beat_rec: return 3;
   case kit_edit_state_t::select_external_tone:
 #if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
@@ -11128,6 +12863,7 @@ static bool menu_dynamic_list_active(void)
       || kit_edit_state == kit_edit_state_t::select_bgm_wav
       || kit_edit_state == kit_edit_state_t::select_bgm_pad
       || kit_edit_state == kit_edit_state_t::confirm_bgm_pad
+      || kit_edit_state == kit_edit_state_t::select_midi_beat_mapping
       || kit_edit_state == kit_edit_state_t::confirm_beat_rec
       || kit_edit_state == kit_edit_state_t::select_external_tone
       || kit_edit_state == kit_edit_state_t::select_external_pad
@@ -11148,16 +12884,17 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
   }
   if (ble_device_ui_state == ble_device_ui_state_t::confirm) {
     if (index == 0) {
-      snprintf(out, out_len, "Cancel");
+      snprintf(out, out_len, "%s", sampler_menu_text("Cancel"));
     } else if (ble_device_selected < ble_device_count) {
-      snprintf(out, out_len, "Connect %.22s", ble_device_list[ble_device_selected].name);
+      snprintf(out, out_len, sampler_menu_is_japanese() ? "接続 %.22s" : "Connect %.22s",
+               ble_device_list[ble_device_selected].name);
     }
     return;
   }
   if (input_assignment_list_active) {
     if (index >= input_assignment_list.size()) { return; }
     const auto& entry = input_assignment_list[index];
-    char target[16];
+    char target[32];
     if (entry.target >= (int16_t)midi_assign_target_t::pad_base
      && entry.target < (int16_t)midi_assign_target_t::pad_base + (int)def::pad::pad_count) {
       snprintf(target, sizeof(target), "P%u", (unsigned)pad_display_number((uint8_t)(entry.target - (int16_t)midi_assign_target_t::pad_base)));
@@ -11169,6 +12906,8 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
     } else if (entry.target >= (int16_t)midi_assign_target_t::fn_base
             && entry.target < (int16_t)midi_assign_target_t::fn_base + 3) {
       snprintf(target, sizeof(target), "Fn%u", (unsigned)(entry.target - (int16_t)midi_assign_target_t::fn_base + 1));
+    } else if (const char* control = midi_assign_local_control_name(entry.target)) {
+      snprintf(target, sizeof(target), "%s", sampler_menu_text(control));
     } else {
       snprintf(target, sizeof(target), "-");
     }
@@ -11181,9 +12920,10 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
   }
   if (kit_edit_state == kit_edit_state_t::select_sample_category) {
     if (index < sample_browser_category_count) {
-      snprintf(out, out_len, "%s", sample_category_name(sample_browser_categories[index]));
+      snprintf(out, out_len, "%s",
+               sampler_menu_text(sample_category_name(sample_browser_categories[index])));
     } else if (index == sample_browser_category_count) {
-      snprintf(out, out_len, "SD Card");
+      snprintf(out, out_len, "%s", sampler_menu_text("SD Card"));
     }
     return;
   }
@@ -11195,8 +12935,8 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
    || kit_edit_state == kit_edit_state_t::select_project_file) {
     if (index >= kit_wav_list.size()) { return; }
     if (kit_edit_state == kit_edit_state_t::select_project_file
-     && kit_wav_list[index].filename == builtin_project_disco) {
-      snprintf(out, out_len, "DISCO Beat");
+     && kit_wav_list[index].filename == builtin_factory_project) {
+      snprintf(out, out_len, "KANTAN_01");
       return;
     }
     const std::string label = sampler_file_display_name(kit_wav_list[index].filename, kit_wav_dir);
@@ -11211,9 +12951,25 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
     return;
   }
   if (kit_edit_state == kit_edit_state_t::confirm_bgm_pad) {
-    if (index == 0) { snprintf(out, out_len, "Cancel"); }
+    if (index == 0) { snprintf(out, out_len, "%s", sampler_menu_text("Cancel")); }
     else if (beat_pending_source_pad >= 0) {
-      snprintf(out, out_len, "Make Beat: P%u", (unsigned)pad_display_number((uint8_t)beat_pending_source_pad));
+      if (sampler_menu_is_japanese()) {
+        snprintf(out, out_len, "P%uからビート作成",
+                 (unsigned)pad_display_number((uint8_t)beat_pending_source_pad));
+      } else {
+        snprintf(out, out_len, "Make Beat: P%u",
+                 (unsigned)pad_display_number((uint8_t)beat_pending_source_pad));
+      }
+    }
+    return;
+  }
+  if (kit_edit_state == kit_edit_state_t::select_midi_beat_mapping) {
+    if (index >= std::size(midi_beat_start_notes)) { return; }
+    const uint8_t start_note = midi_beat_start_notes[index];
+    if (start_note == 0) { snprintf(out, out_len, "GM"); }
+    else {
+      snprintf(out, out_len, sampler_menu_is_japanese() ? "半音順 %u" : "Chromatic %u",
+               (unsigned)start_note);
     }
     return;
   }
@@ -11223,7 +12979,9 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
       "Keep Current Tempo",
       "Clear Rec",
     };
-    if (index < std::size(labels)) { snprintf(out, out_len, "%s", labels[index]); }
+    if (index < std::size(labels)) {
+      snprintf(out, out_len, "%s", sampler_menu_text(labels[index]));
+    }
     return;
   }
   if (kit_edit_state == kit_edit_state_t::select_kit_save
@@ -11271,17 +13029,19 @@ static void draw_menu_wait_pad(M5Canvas& d, const char* title, const char* line1
   if (title && title[0]) {
     d.setTextDatum(m5gfx::textdatum_t::top_left);
     d.setTextColor(0xFFFFFFu, 0x08080Cu);
-    d.drawString(title, 8, 5);
+    d.drawString(sampler_menu_text(title), 8, 5);
     d.setTextDatum(m5gfx::textdatum_t::top_right);
     d.setTextColor(0x9090B0u, 0x08080Cu);
-    d.drawString("Back", M5.Display.width() - 8, 5);
+    d.drawString(sampler_menu_text("Back"), M5.Display.width() - 8, 5);
     d.drawFastHLine(6, 25, M5.Display.width() - 12, 0x303048u);
   }
   d.setTextDatum(m5gfx::textdatum_t::middle_center);
   d.setTextColor(0xFFFFFFu, 0x08080Cu);
-  d.drawString(line1, 120, 62);
+  d.drawString(sampler_menu_text(line1), 120, 62);
   d.setTextColor(0x80D0FFu, 0x08080Cu);
-  d.drawString(line2, 120, 96);
+  const char* shown_line2 = strcmp(line2, "sample will be removed") == 0
+    ? sampler_menu_text(line2) : line2;
+  d.drawString(shown_line2, 120, 96);
 }
 
 static void prepare_wifi_setup_qr(bool web_page)
@@ -11296,6 +13056,42 @@ static void reset_wifi_qr_canvas(void)
   // QR is rendered directly to the LCD. Keeping a scaled 1-bit sprite across
   // the Wi-Fi/PSRAM hand-off left its palette vulnerable to invalidation.
   wifi_setup_qr_dirty = true;
+}
+
+static void draw_web_manual_qr(void)
+{
+  auto& d = M5.Display;
+  static constexpr int qr_size = 154;
+  const int x = (d.width() - qr_size) / 2;
+  static constexpr int y = 30;
+  const uint32_t background = 0x08080Cu;
+  d.startWrite();
+  d.fillScreen(background);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextSize(1);
+  d.setTextDatum(m5gfx::textdatum_t::top_left);
+  d.setTextColor(0xFFFFFFu, background);
+  d.drawString(sampler_menu_text("WEB Manual"), 8, 5);
+  d.setTextDatum(m5gfx::textdatum_t::top_right);
+  d.setTextColor(0xA0B0C0u, background);
+  d.drawString(sampler_menu_text("Back"), d.width() - 8, 5);
+  d.drawFastHLine(6, 25, d.width() - 12, 0x303048u);
+
+  d.fillRect(x - 4, y - 4, qr_size + 8, qr_size + 8, TFT_WHITE);
+  d.qrcode(sampler_web_manual_url, x, y, qr_size);
+  d.drawRect(x - 5, y - 5, qr_size + 10, qr_size + 10, 0x606078u);
+
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  d.setTextSize(0.75f);
+  d.setTextColor(0xB8C8D8u, background);
+  d.drawString(sampler_menu_text("Scan this QR code"), d.width() / 2, 191);
+  // The full URL does not fit legibly on one line. Split only at the path
+  // boundary so it remains easy to type when the QR cannot be scanned.
+  d.setTextSize(1);
+  d.setTextColor(0x80D0FFu, background);
+  d.drawString("https://kantan-play.com", d.width() / 2, 208);
+  d.drawString("/sampler/manual/", d.width() / 2, 226);
+  d.endWrite();
 }
 
 static void draw_wifi_setup_qr(void)
@@ -11360,7 +13156,8 @@ static void draw_wifi_setup_qr(void)
     // 2行を分離して、接続中・接続済みの長い文言も枠内に収める。
     d.setTextSize(1, 1);
     d.drawString(file_server ? (!file_server_connected ? "Connecting Wi-Fi..."
-                               : client_connected ? "File Editor Connected" : "Scan for File Editor")
+                               : client_connected ? sampler_menu_text("File Editor Connected")
+                                                  : sampler_menu_text("Scan for File Editor"))
                               : "Scan QR or type URL", cx, y + window_h - 4);
   } else {
     d.setTextSize(1, 1);
@@ -11613,6 +13410,7 @@ static void cancel_startup_update_check(void)
 
 static void stop_file_server_session(const char* reason)
 {
+  stop_web_beat_preview();
   M5.Log.printf("[wifi-ui] stop file server: %s\r\n", reason ? reason : "unknown");
   auto reg = kp::system_registry;
   reg->wifi_control.setWebServerMode(kp::def::command::webserver_mode_t::ws_disable);
@@ -11691,13 +13489,13 @@ static void service_wifi_update(void)
 static const char* connected_input_name(void)
 {
   switch (external_input_mode) {
-  case external_input_mode_t::usb_midi_host: return "USB MIDI Controller";
-  case external_input_mode_t::usb_midi_device: return "USB MIDI Computer";
+  case external_input_mode_t::usb_midi_host: return "USB MIDI Device";
+  case external_input_mode_t::usb_midi_device: return "USB MIDI PC";
   case external_input_mode_t::usb_keyboard: return "USB Keyboard";
   case external_input_mode_t::ble_midi: return "BLE MIDI";
   case external_input_mode_t::usb_gamepad: return "USB Gamepad";
   case external_input_mode_t::off:
-  default: return "Off";
+  default: return sampler_menu_text("Off");
   }
 }
 
@@ -11725,20 +13523,20 @@ static void draw_connected_device_info(M5Canvas& d)
   d.setTextSize(1);
   d.setTextDatum(m5gfx::textdatum_t::middle_left);
   d.setTextColor(0xA0B0C8u, 0x08080Cu);
-  d.drawString("INPUT", 12, 20);
+  d.drawString(sampler_menu_text("INPUT"), 12, 20);
   d.setTextColor(0xFFFFFFu, 0x08080Cu);
   d.drawString(connected_input_name(), 12, 40);
   d.setTextColor(connected ? 0x80FFD0u : 0xD0B080u, 0x08080Cu);
-  d.drawString(state, 12, 66);
+  d.drawString(sampler_menu_text(state), 12, 66);
 
   d.drawFastHLine(12, 78, 216, 0x303048u);
   d.setTextColor(0xA0B0C8u, 0x08080Cu);
   d.setTextSize(1);
-  d.drawString("DEVICE", 12, 94);
+  d.drawString(sampler_menu_text("DEVICE"), 12, 94);
 
   const char* shown_device_name = device_name[0] ? device_name
                                 : (is_ble && ble_preferred_name[0]) ? ble_preferred_name
-                                : (is_ble ? "No device selected"
+                                : (is_ble ? sampler_menu_text("No device selected")
                                 : usb_connected ? "USB MIDI device" : "-");
   d.setTextColor(0x80D0FFu, 0x08080Cu);
   d.setTextSize(1, 2);
@@ -11747,6 +13545,16 @@ static void draw_connected_device_info(M5Canvas& d)
 }
 
 static constexpr int menu_row_h = 32;
+
+static void format_menu_bpm(char* out, size_t size, uint32_t bpm_x100)
+{
+  if (!bpm_x100) { snprintf(out, size, "--"); return; }
+  const unsigned whole = bpm_x100 / 100u;
+  const unsigned fraction = bpm_x100 % 100u;
+  if (!fraction) { snprintf(out, size, "%u", whole); }
+  else if (fraction % 10u == 0) { snprintf(out, size, "%u.%u", whole, fraction / 10u); }
+  else { snprintf(out, size, "%u.%02u", whole, fraction); }
+}
 
 static void render_menu_item_row(M5Canvas& d, int index, int y, size_t count,
                                  const sampler_menu_item_t* items, bool dynamic,
@@ -11767,13 +13575,14 @@ static void render_menu_item_row(M5Canvas& d, int index, int y, size_t count,
   };
   set_row_color(selected ? 0xFFFFFFu : 0xC0C0D0u);
   d.setTextDatum(m5gfx::textdatum_t::middle_left);
-  char label[48];
+  char label[72];
   if (dynamic) {
-    char item_label[40];
+    char item_label[64];
     menu_dynamic_label(index, item_label, sizeof(item_label));
     snprintf(label, sizeof(label), "%u %s", (unsigned)(index + 1), item_label);
   } else {
-    snprintf(label, sizeof(label), "%u %s", (unsigned)(index + 1), items[index].label);
+    snprintf(label, sizeof(label), "%u %s", (unsigned)(index + 1),
+             sampler_menu_text(items[index].label));
   }
   d.drawString(label, 10, y + menu_row_h / 2);
   if (dynamic) {
@@ -11793,7 +13602,7 @@ static void render_menu_item_row(M5Canvas& d, int index, int y, size_t count,
             && index < (int)kit_wav_list.size()) {
       d.setTextDatum(m5gfx::textdatum_t::middle_right);
       set_row_color(0x80D0FFu);
-      d.drawString(kit_wav_list[index].filename == builtin_project_disco
+      d.drawString(kit_wav_list[index].filename == builtin_factory_project
                      ? "BUILT-IN" : "SD",
                    230, y + menu_row_h / 2);
     } else if (kit_edit_state == kit_edit_state_t::select_synth_file
@@ -11844,6 +13653,12 @@ static void render_menu_item_row(M5Canvas& d, int index, int y, size_t count,
     } else {
       d.drawString(">", 230, y + menu_row_h / 2);
     }
+  } else if (menu_page == menu_page_t::music && items[index].child == menu_page_t::beat_tempo_change) {
+    char bpm[16];
+    format_menu_bpm(bpm, sizeof(bpm), transport_bpm_x100());
+    d.setTextDatum(m5gfx::textdatum_t::middle_right);
+    set_row_color(0x80D0FFu);
+    d.drawString(bpm, 230, y + menu_row_h / 2);
   } else if (items[index].kind == menu_item_kind_t::submenu) {
     d.setTextDatum(m5gfx::textdatum_t::middle_right);
     performance_page_t target;
@@ -11905,9 +13720,11 @@ static void render_tap_tempo_content(m5gfx::LovyanGFX& d)
   d.setTextColor(0x90A0B8u, bg);
   const uint8_t taps = tap_tempo_interval_count == 0 && tap_tempo_last_tap_msec == 0
     ? 0 : (uint8_t)std::min<int>(4, tap_tempo_interval_count + 1);
-  char hint[28];
+  char hint[48];
   if (taps > 0 && taps < 4) {
     snprintf(hint, sizeof(hint), "TAP %u / 4", (unsigned)taps);
+  } else if (sampler_menu_is_japanese()) {
+    snprintf(hint, sizeof(hint), "パッドをタップ／ダイヤルで調整");
   } else {
     snprintf(hint, sizeof(hint), "TAP PAD  /  TURN ENC");
   }
@@ -11985,7 +13802,7 @@ static bool render_menu_content(M5Canvas& d, int scroll_px = 0)
 
 static void draw_menu_content(int scroll_px = 0, int x_offset = 0)
 {
-  if (learn_state != learn_state_t::idle) {
+  if (learn_session.phase() != learn_state_t::idle) {
     draw_all();
     draw_learn_overlay();
     return;
@@ -11993,6 +13810,10 @@ static void draw_menu_content(int scroll_px = 0, int x_offset = 0)
   if (wifi_setup_qr_active || wifi_file_server_qr_active) {
     if (wifi_qr_preparing) { draw_wifi_qr_preparing(); }
     else { draw_wifi_setup_qr(); }
+    return;
+  }
+  if (web_manual_qr_active) {
+    draw_web_manual_qr();
     return;
   }
   draw_menu_header();
@@ -12004,7 +13825,8 @@ static void draw_menu_content(int scroll_px = 0, int x_offset = 0)
 static void draw_menu(bool redraw_keypad)
 {
   draw_menu_content();
-  if (redraw_keypad && !wifi_setup_qr_active && !wifi_file_server_qr_active) { draw_menu_keypad(true); }
+  if (redraw_keypad && !wifi_setup_qr_active && !wifi_file_server_qr_active
+   && !web_manual_qr_active) { draw_menu_keypad(true); }
 }
 
 static void service_wifi_setup_qr(void)
@@ -12269,8 +14091,8 @@ static void draw_menu_scroll(int old_cursor, int new_cursor)
 static void draw_menu_page_transition(int direction)
 {
   if (!menu_visible || !menu_transition_canvas_ready
-   || wifi_setup_qr_active || wifi_file_server_qr_active
-   || learn_state != learn_state_t::idle || ble_midi_cache_guard_active()) {
+   || wifi_setup_qr_active || wifi_file_server_qr_active || web_manual_qr_active
+   || learn_session.phase() != learn_state_t::idle || ble_midi_cache_guard_active()) {
     draw_menu(true);
     return;
   }
@@ -12314,15 +14136,45 @@ static void draw_menu_page_transition(int direction)
   draw_menu_keypad();
 }
 
-static void menu_open(void)
+static void apply_pending_synth_sound_swing()
 {
+  if (pending_synth_sound_swing < 0) { return; }
+  const int index = pending_synth_sound_swing;
+  pending_synth_sound_swing = -1;
+  if (pending_synth_sound_swing_section != current_loop_section) {
+    request_urgent_pad_draw(display_order_to_pad(synth_sound_swing_pad - 1));
+    request_wave_draw();
+    return;
+  }
+  if (index != menu_value_get(menu_value_t::loop_swing)) {
+    menu_value_set(menu_value_t::loop_swing, index);
+    synth_sound_save_pending = true;
+  }
+}
+
+static void service_pending_synth_sound_swing(uint32_t now)
+{
+  if (pending_synth_sound_swing >= 0
+   && (int32_t)(now - pending_synth_sound_swing_due) >= 0) {
+    apply_pending_synth_sound_swing();
+  }
+}
+
+static void menu_open(menu_page_t entry = menu_page_t::root)
+{
+  if (recording_via_fn1) { finish_pad_recording(); }
+  cancel_sample_add();
+  apply_pending_synth_sound_swing();
+  synth_sound_selected_pad = 0;
   clear_menu_preview();
   wave_transfer_active = false;
   wave_transfer_full_frame = false;
   menu_visible = true;
-  menu_page = menu_page_t::root;
+  web_manual_qr_active = false;
+  synth_sound_menu_entry = entry;
+  menu_page = entry;
   menu_cursor = 0;
-  menu_depth = 0;
+  menu_depth = menu_page_depth(entry);
   new_project_confirm_until_msec = 0;
   input_assignment_list_active = false;
   input_assignment_list.clear();
@@ -12336,6 +14188,7 @@ static void menu_open(void)
 
 static void menu_close(bool redraw = true)
 {
+  bass_confirm_section = -1;
   new_project_confirm_until_msec = 0;
   sd_eject_confirm_until_msec = 0;
   if (tap_tempo_active) {
@@ -12345,7 +14198,12 @@ static void menu_close(bool redraw = true)
     tap_tempo_draw_pending = false;
     tap_tempo_preview_owned = false;
   }
+  if (tempo_scope_pending) { cancel_pending_tempo_scope(); }
   clear_menu_preview();
+  if (web_manual_qr_active) {
+    web_manual_qr_active = false;
+    ui_surface_exclusive = false;
+  }
   if (ble_device_ui_state == ble_device_ui_state_t::scanning
    || ble_device_ui_state == ble_device_ui_state_t::list
    || ble_device_ui_state == ble_device_ui_state_t::confirm) {
@@ -12364,6 +14222,8 @@ static void menu_close(bool redraw = true)
     reset_wifi_qr_canvas();
   }
   menu_visible = false;
+  synth_sound_menu_entry = menu_page_t::root;
+  synth_sound_select_active = false;
   // The menu has its own keypad palette. Restore the underlying page palette
   // before returning to the performance surface.
   update_all_leds();
@@ -12372,6 +14232,10 @@ static void menu_close(bool redraw = true)
   if (menu_settings_save_pending && kp::system_registry != nullptr) {
     kp::system_registry->save();
     menu_settings_save_pending = false;
+  }
+  if (menu_groove_save_pending) {
+    save_sampler_groove_resume();
+    menu_groove_save_pending = false;
   }
   input_assignment_list_active = false;
   input_assignment_list.clear();
@@ -12390,12 +14254,215 @@ static void menu_close(bool redraw = true)
   }
 }
 
+struct synth_sound_control_t {
+  const char* label;
+  uint32_t accent = 0;
+  menu_value_t value = menu_value_t::none;
+  menu_page_t submenu = menu_page_t::root;
+};
+
+static synth_sound_control_t synth_sound_control(uint8_t number)
+{
+  using V = menu_value_t;
+  using P = menu_page_t;
+  const bool bass = current_page == performance_page_t::bass;
+  const bool chord = current_page == performance_page_t::chord;
+  switch (number) {
+  case 1: return {"Key", 0x60C8FFu, V::harmony_key};
+  case 2: return {"Scale", 0xE0A4FFu, V::harmony_scale};
+  case 3: return {"Tune", 0xFFC46Au, V::harmony_tuning};
+  case 5: return {"Tempo", button_orange, V::none, P::beat_tempo_change};
+  case synth_sound_swing_pad: return {"Swing", 0xFB8CCEu, V::loop_swing};
+  case 7: return {"Grid", 0xADC5FFu, V::loop_note_grid};
+  case 8: return {"Loop", button_red, V::none, P::loop};
+  case 9: return {"Sound", 0xF4DC74u, V::none,
+                  bass ? P::synth_bass_sound : chord ? P::synth_chord_sound : P::synth_melody_sound};
+  case 10: return {"Vol", edit_vol_color, bass ? V::bass_volume : chord ? V::chord_volume : V::melody_volume};
+  case 11: return {"Oct", 0x6CE2E0u, bass ? V::bass_octave : chord ? V::chord_octave : V::melody_octave};
+  case 12:
+    if (!chord) {
+      return {"Bend", edit_pitch_color, bass ? V::bass_pitch_bend_range : V::melody_pitch_bend_range};
+    }
+    break;
+  default: break;
+  }
+  return {nullptr};
+}
+
+static uint32_t synth_sound_pad_led(uint8_t number)
+{
+  const auto control = synth_sound_control(number);
+  return scale_rgb24(control.accent, number == synth_sound_selected_pad ? 3 : 1, 8);
+}
+
+static int synth_sound_value_index(menu_value_t value)
+{
+  if (value == menu_value_t::loop_swing && pending_synth_sound_swing >= 0
+   && pending_synth_sound_swing_section == current_loop_section) {
+    return pending_synth_sound_swing;
+  }
+  return menu_value_get(value);
+}
+
+static void draw_synth_sound_pad(m5gfx::LovyanGFX& d, uint8_t number, int x, int y)
+{
+  const auto control = synth_sound_control(number);
+  const bool selected = number == synth_sound_selected_pad;
+  const uint32_t bg = control.label
+    ? scale_rgb24(control.accent, selected ? 3 : 2, 10)
+    : 0x18181Eu;
+  d.fillRoundRect(x, y, pad_w, cell_h, 6, bg);
+  d.drawRoundRect(x, y, pad_w, cell_h, 6,
+                  control.label ? (selected ? 0xFFFFFFu : control.accent) : 0x282830u);
+  if (!control.label) { return; }
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextSize(1);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  if (control.submenu != menu_page_t::root) {
+    d.setTextColor(0xFFFFFFu, bg);
+    d.drawString(control.label, x + pad_w / 2, y + cell_h / 2 - 9);
+    draw_pad_submenu_arrow(d, x, y, control.accent);
+    return;
+  }
+  d.setTextColor(control.accent, bg);
+  const char* value = nullptr;
+  char tuning[8];
+  if (control.value != menu_value_t::none) {
+    const int index = synth_sound_value_index(control.value);
+    if (control.value == menu_value_t::bass_pitch_bend_range
+       || control.value == menu_value_t::melody_pitch_bend_range) {
+      value = index ? "Oct" : "Semi";
+    } else if (control.value == menu_value_t::harmony_tuning) {
+      snprintf(tuning, sizeof(tuning), "%d", harmony_tuning_min_hz + index);
+      value = tuning;
+    } else {
+      value = menu_value_text(control.value, index);
+    }
+  }
+  const bool show_value = value && d.textWidth(value) <= pad_w - 6;
+  const int cx = x + pad_w / 2;
+  const int cy = y + cell_h / 2;
+  d.drawString(control.label, cx, cy - (show_value ? 9 : 0));
+  if (show_value) {
+    d.setTextColor(0xFFFFFFu, bg);
+    d.drawString(value, cx, cy + 9);
+  }
+}
+
+static void draw_synth_sound_details(M5Canvas& canvas)
+{
+  constexpr int gap = 4;
+  constexpr int row_h = 20;
+  const int width = canvas.width() - 2 * gap;
+  const auto& settings = page_settings(current_page);
+  const auto* source = synth_sample_slot_const(current_page);
+  const char* sound = source ? source->name : pitched_tone_name(current_page, settings.program);
+  const uint32_t bpm = transport_bpm_x100();
+  char tempo[12];
+  snprintf(tempo, sizeof(tempo), "%lu", (unsigned long)((bpm + 50) / 100));
+
+  canvas.setFont(&fonts::efontJA_16_b);
+  auto draw_field = [&](uint8_t number, int row, int x, int w, const char* value = nullptr) {
+    const auto control = synth_sound_control(number);
+    if (!control.label) { return; }
+    if (!value) { value = menu_value_text(control.value, synth_sound_value_index(control.value)); }
+    const bool selected = number == synth_sound_selected_pad;
+    const int y = gap + row * (row_h + 1);
+    const uint32_t bg = selected ? control.accent : 0x18181Eu;
+    canvas.fillRoundRect(x, y, w, row_h, 3, bg);
+    canvas.setTextSize(1);
+    canvas.setTextDatum(m5gfx::textdatum_t::middle_left);
+    canvas.setTextColor(selected ? 0x080810u : control.accent, bg);
+    const int label_width = canvas.drawString(control.label, x + gap, y + row_h / 2);
+
+    const int value_width = w - label_width - 3 * gap;
+    const int text_width = canvas.textWidth(value);
+    if (text_width > value_width) {
+      canvas.setTextSize((float)value_width / text_width, 1);
+    }
+    canvas.setTextDatum(m5gfx::textdatum_t::middle_right);
+    canvas.setTextColor(selected ? 0x080810u : 0xFFFFFFu, bg);
+    canvas.drawString(value, x + w - gap, y + row_h / 2);
+  };
+
+  const int half = width / 2;
+  const int third = width / 3;
+  draw_field(9, 0, gap, width, sound);
+  draw_field(2, 1, gap, width);
+  draw_field(1, 2, gap, half - gap);
+  draw_field(3, 2, gap + half, width - half);
+  draw_field(10, 3, gap, third - gap);
+  draw_field(11, 3, gap + third, third - gap);
+  const auto bend = synth_sound_control(12);
+  if (bend.label) {
+    draw_field(12, 3, gap + 2 * third, width - 2 * third,
+               synth_sound_value_index(bend.value) ? "Oct" : "Semi");
+  }
+  draw_field(5, 4, gap, third - gap, bpm ? tempo : "—");
+  draw_field(6, 4, gap + third, third - gap);
+  draw_field(7, 4, gap + 2 * third, width - 2 * third);
+}
+
+static void synth_sound_pad_press(uint8_t number)
+{
+  const auto control = synth_sound_control(number);
+  if (!control.label) { return; }
+  apply_pending_synth_sound_swing();
+  const uint8_t previous = synth_sound_selected_pad;
+  if (control.value == menu_value_t::bass_pitch_bend_range
+       || control.value == menu_value_t::melody_pitch_bend_range) {
+    menu_value_set(control.value, 1 - synth_sound_value_index(control.value));
+    synth_sound_save_pending = true;
+  }
+  synth_sound_selected_pad = control.submenu != menu_page_t::root || previous == number ? 0 : number;
+  if (control.submenu != menu_page_t::root) {
+    menu_open(control.submenu);
+    return;
+  }
+  if (previous && previous != number) { request_pad_draw(display_order_to_pad(previous - 1)); }
+  if (control.value == menu_value_t::loop_swing || control.value == menu_value_t::loop_note_grid) {
+    request_urgent_pad_draw(display_order_to_pad(number - 1));
+  }
+  else { request_pad_draw(display_order_to_pad(number - 1)); }
+  request_wave_draw();
+}
+
+static bool adjust_synth_sound_value(int delta)
+{
+  const auto value = synth_sound_control(synth_sound_selected_pad).value;
+  if (value == menu_value_t::none) { return false; }
+  const int current = synth_sound_value_index(value);
+  const int next = menu_value_clamps_at_edges(value)
+    ? std::clamp(current + delta, 0, menu_value_count(value) - 1)
+    : current + delta;
+  if (next == current) { return true; }
+
+  // Show the requested value first. The current groove stays in use until
+  // the dial settles, so every note is moved once from the applied groove.
+  if (value == menu_value_t::loop_swing && pending_loop_section < 0
+   && pending_loop_section_delete < 0) {
+    pending_synth_sound_swing = next;
+    pending_synth_sound_swing_section = current_loop_section;
+    pending_synth_sound_swing_due = M5.millis() + synth_sound_swing_settle_ms;
+  } else {
+    menu_value_set(value, next);
+    synth_sound_save_pending = true;
+  }
+  const uint8_t pad = display_order_to_pad(synth_sound_selected_pad - 1);
+  if (value == menu_value_t::loop_swing || value == menu_value_t::loop_note_grid) {
+    request_urgent_pad_draw(pad);
+  } else {
+    request_pad_draw(pad);
+  }
+  request_wave_draw();
+  return true;
+}
+
 static void cancel_learn(bool exit_menu)
 {
-  learn_state = learn_state_t::idle;
+  learn_session.cancel();
   learn_target = (int16_t)midi_assign_target_t::none;
   learn_target_label[0] = 0;
-  learn_target_deadline_msec = 0;
   if (exit_menu) {
     menu_close();
     return;
@@ -12412,14 +14479,10 @@ static void cancel_learn(bool exit_menu)
 
 static void service_learn_target_timeout(uint32_t now)
 {
-  if (learn_state == learn_state_t::idle || learn_target_deadline_msec == 0
-   || (int32_t)(now - learn_target_deadline_msec) < 0) {
-    return;
-  }
-  learn_state = learn_state_t::idle;
+  if (!learn_session.expire(now) && learn_session.phase() != learn_state_t::timed_out) { return; }
+  learn_session.cancel();
   learn_target = (int16_t)midi_assign_target_t::none;
   learn_target_label[0] = 0;
-  learn_target_deadline_msec = 0;
   menu_visible = true;
   menu_page = menu_page_t::input_assign;
   menu_cursor = 0;
@@ -12514,19 +14577,42 @@ static void service_ble_device_ui(uint32_t now)
 
 static void menu_back(void)
 {
+  bass_confirm_section = -1;
   sd_eject_confirm_until_msec = 0;
   if (new_project_confirm_until_msec != 0) {
     new_project_confirm_until_msec = 0;
     clear_status_message(false);
   }
-  if (learn_state != learn_state_t::idle) {
+  if (learn_session.phase() != learn_state_t::idle) {
     cancel_learn(false);
     return;
   }
   if (!menu_visible) { return; }
+  if (web_manual_qr_active) {
+    web_manual_qr_active = false;
+    ui_surface_exclusive = false;
+    menu_sound_navigate(2);
+    // The QR screen is drawn directly across the whole LCD, while menu pads
+    // only repaint their rounded rectangles. Clear the complete surface first
+    // so QR pixels cannot remain visible in the gaps between menu controls.
+    M5.Display.fillScreen(0x08080Cu);
+    draw_menu_header(true);
+    draw_menu(true);
+    return;
+  }
   if (menu_file_preview_owned) { clear_menu_preview(); }
   if (tap_tempo_active) {
     finish_tap_tempo(false);
+    return;
+  }
+  if (menu_page == menu_page_t::beat_tempo_apply && tempo_scope_pending) {
+    cancel_pending_tempo_scope();
+    menu_page = menu_page_t::beat_tempo_change;
+    menu_cursor = 0;
+    menu_depth = menu_page_depth(menu_page);
+    menu_sound_navigate(2);
+    draw_menu_header(true);
+    draw_menu(true);
     return;
   }
   if (ble_device_ui_state == ble_device_ui_state_t::scanning) {
@@ -12643,19 +14729,19 @@ static void menu_back(void)
     if (!page_sound_select) {
       menu_page = menu_page_t::midi_sound;
     } else if (synth_menu_target == performance_page_t::chord) {
-      menu_page = selecting_base_note ? menu_page_t::synth_chord
+      menu_page = selecting_base_note ? menu_page_t::synth_chord_sound
         : selecting_pad ? menu_page_t::synth_chord_sample
         : menu_page_t::synth_chord_sound;
     } else if (synth_menu_target == performance_page_t::bass) {
-      menu_page = selecting_base_note ? menu_page_t::synth_bass
+      menu_page = selecting_base_note ? menu_page_t::synth_bass_sound
         : selecting_pad ? menu_page_t::synth_bass_sample
         : menu_page_t::synth_bass_sound;
     } else {
-      menu_page = selecting_base_note ? menu_page_t::synth_melody
+      menu_page = selecting_base_note ? menu_page_t::synth_melody_sound
         : selecting_pad ? menu_page_t::synth_melody_sample
         : menu_page_t::synth_melody_sound;
     }
-    menu_cursor = selecting_base_note ? 1 : 0;
+    menu_cursor = selecting_base_note ? (page_sound_select ? 3 : 2) : 0;
     menu_depth = menu_page_depth(menu_page);
     menu_sound_navigate(2);
     draw_menu_page_transition(-1);
@@ -12713,8 +14799,21 @@ static void menu_back(void)
     draw_menu_keypad();
     return;
   }
+  if (kit_edit_state == kit_edit_state_t::select_midi_beat_mapping) {
+    kit_edit_state = kit_edit_state_t::select_bgm_wav;
+    pending_beat_source = pending_beat_source_t::none;
+    menu_cursor = pending_midi_beat_file_cursor;
+    menu_depth = menu_dynamic_depth();
+    menu_sound_navigate(2);
+    draw_menu_page_transition(-1);
+    return;
+  }
   if (kit_edit_state == kit_edit_state_t::confirm_beat_rec) {
-    if (pending_beat_source == pending_beat_source_t::sampler_pad) {
+    clear_menu_preview();
+    if (pending_beat_source == pending_beat_source_t::sd_midi) {
+      kit_edit_state = kit_edit_state_t::select_midi_beat_mapping;
+      menu_cursor = pending_midi_beat_mapping;
+    } else if (pending_beat_source == pending_beat_source_t::sampler_pad) {
       kit_edit_state = kit_edit_state_t::confirm_bgm_pad;
       menu_cursor = 1;
     } else {
@@ -12750,7 +14849,7 @@ static void menu_back(void)
     draw_menu_keypad();
     return;
   }
-  if (menu_page == menu_page_t::root) {
+  if (menu_page == menu_page_t::root || menu_page == synth_sound_menu_entry) {
     menu_close();
   } else {
     menu_page_t current_page = menu_page;
@@ -12798,6 +14897,11 @@ static std::string sampler_file_display_name(const std::string& source_name, con
   }
   const bool builtin = source_name.rfind("builtin:", 0) == 0;
   std::string name = builtin ? source_name.substr(8) : source_name;
+  if (builtin && kit_shortcut_target_beat && kit_edit_state == kit_edit_state_t::select_wav) {
+    if (const auto* source = find_builtin_sample_source(name.c_str())) {
+      return builtin_drum_display_name(*source);
+    }
+  }
   const size_t dot = name.find_last_of('.');
   if (dot != std::string::npos) { name.resize(dot); }
   if (builtin) { return normalize_japanese_display_text(name); }
@@ -12875,6 +14979,19 @@ static bool load_menu_sample_file_list_from(const char* dir)
   return true;
 }
 
+// Sort only the built-in portion. Use the same labels shown in the selector:
+// Beat pads can display an authored drum filename instead of the sample ID.
+static void sort_builtin_menu_files(size_t count)
+{
+  std::sort(kit_wav_list.begin(), kit_wav_list.begin() + count,
+    [](const auto& a, const auto& b) {
+      const auto left = sampler_file_display_name(a.filename, kit_wav_dir);
+      const auto right = sampler_file_display_name(b.filename, kit_wav_dir);
+      const int order = strcasecmp(left.c_str(), right.c_str());
+      return order != 0 ? order < 0 : a.filename < b.filename;
+    });
+}
+
 static bool begin_synth_file_select(synth_file_kind_t kind)
 {
   synth_menu_target = synth_target_for_menu_page(menu_page);
@@ -12913,6 +15030,7 @@ static bool begin_synth_file_select(synth_file_kind_t kind)
     return false;
   }
   kit_edit_state = kit_edit_state_t::select_synth_file;
+  if (kind == synth_file_kind_t::kantan_synth) { sort_builtin_menu_files(builtin_ktsynth_count); }
   menu_cursor = 0;
   menu_depth = menu_dynamic_depth();
   menu_sound_navigate(1);
@@ -12978,6 +15096,7 @@ static void select_sample_category(void)
     return;
   }
   kit_edit_state = kit_edit_state_t::select_wav;
+  if (menu_cursor < sample_browser_category_count) { sort_builtin_menu_files(kit_wav_list.size()); }
   menu_cursor = 0;
   menu_depth = menu_dynamic_depth();
   menu_sound_navigate(1);
@@ -12985,50 +15104,32 @@ static void select_sample_category(void)
   draw_menu_keypad();
 }
 
-static bool begin_kit_file_select(void)
+static bool begin_kit_file_select(ktkit_kind_t expected)
 {
   if (!kp::storage_sd.beginStorage()) {
     show_status_message("No SD", 1600, true);
     return false;
   }
   ensure_sampler_sd_dirs();
-  kit_dialog_is_beat = false;
+  kit_dialog_is_beat = expected == ktkit_kind_t::beat;
   kit_wav_list.clear();
   snprintf(kit_wav_dir, sizeof(kit_wav_dir), "%s", sampler_sd_folders[2]);
-  kp::storage_sd.getFileList(kit_wav_list, sampler_sd_folders[2], "");
+  kp::storage_sd.getFileList(kit_wav_list, kit_wav_dir, "");
   kit_wav_list.erase(std::remove_if(kit_wav_list.begin(), kit_wav_list.end(),
-    [](const kp::file_info_string_t& file) {
-      return !has_lower_suffix(file.filename, ".ktkit")
-          && !has_lower_suffix(file.filename, ".json");
+    [expected](const kp::file_info_string_t& file) {
+      // Legacy JSON Kits are supported only by the Sample loader.
+      if (has_lower_suffix(file.filename, ".json")) { return expected != ktkit_kind_t::sampler; }
+      if (!has_lower_suffix(file.filename, ".ktkit")) { return true; }
+      const std::string path = std::string(kit_wav_dir) + "/" + file.filename;
+      ktkit_kind_t kind;
+      return !ktkit_read_kind(path.c_str(), kind) || kind != expected;
     }), kit_wav_list.end());
   std::sort(kit_wav_list.begin(), kit_wav_list.end(),
     [](const kp::file_info_string_t& a, const kp::file_info_string_t& b) {
       return a.filename < b.filename;
     });
   if (kit_wav_list.empty()) {
-    show_status_message("No kit", 1600, true);
-    return false;
-  }
-  kit_edit_state = kit_edit_state_t::select_kit_file;
-  menu_cursor = 0;
-  menu_depth = menu_dynamic_depth();
-  menu_sound_cursor(1);
-  draw_menu_page_transition(1);
-  draw_menu_keypad();
-  return true;
-}
-
-static bool begin_beat_kit_file_select(void)
-{
-  if (!kp::storage_sd.beginStorage()) {
-    show_status_message("No SD", 1600, true);
-    return false;
-  }
-  ensure_sampler_sd_dirs();
-  kit_dialog_is_beat = true;
-  load_menu_file_list_from(sampler_sd_folders[2], ".ktkit");
-  if (kit_wav_list.empty()) {
-    show_status_message("No Beat Kit", 1600, true);
+    show_status_message(kit_dialog_is_beat ? "No Beat Kit" : "No Sample Kit", 1600, true);
     return false;
   }
   kit_edit_state = kit_edit_state_t::select_kit_file;
@@ -13049,7 +15150,7 @@ static bool begin_project_file_select(void)
     load_menu_file_list_from(sampler_projects_dir, ".json");
   }
   // A built-in Project is always available, even without an SD card.
-  kit_wav_list.insert(kit_wav_list.begin(), { builtin_project_disco, 0 });
+  kit_wav_list.insert(kit_wav_list.begin(), { builtin_factory_project, 0 });
   kit_edit_state = kit_edit_state_t::select_project_file;
   menu_cursor = 0;
   menu_depth = menu_dynamic_depth();
@@ -13249,7 +15350,7 @@ static bool begin_background_wav_select(bool include_builtin, bool include_sd)
   // Select Beat is an exclusive audition surface. Stop the performance
   // transport once on entry; Pattern preview then uses only its isolated PCM
   // voice and cannot compete with Loop playback or live input.
-  stop_all_audio(false);
+  stop_all_audio();
   set_audio_beat_error("");
   kit_wav_list.clear();
   kit_wav_dir[0] = 0;
@@ -13258,12 +15359,14 @@ static bool begin_background_wav_select(bool include_builtin, bool include_sd)
     load_menu_beat_file_list_from(sampler_sd_folders[1]);
   }
   if (include_builtin) {
-    for (size_t i = 0; i < std::size(builtin_beat_patterns); ++i) {
-      kit_wav_list.insert(kit_wav_list.begin() + i,
-        { std::string("pattern:") + builtin_beat_patterns[i].token, 0 });
+    size_t count = 0;
+    for (const auto& entry : beat_catalog) {
+      if (!entry.available()) { continue; }
+      kit_wav_list.insert(kit_wav_list.begin() + count, { std::string("pattern:") + entry.name, 0 });
+      ++count;
     }
     for (size_t i = 0; i < builtin_audio_beat_count; ++i) {
-      kit_wav_list.insert(kit_wav_list.begin() + std::size(builtin_beat_patterns) + i,
+      kit_wav_list.insert(kit_wav_list.begin() + count + i,
                           { std::string("builtin:") + builtin_audio_beats[i].file, 0 });
     }
   }
@@ -13301,74 +15404,139 @@ static bool begin_beat_pad_select(void)
   return true;
 }
 
-static bool beat_rec_has_user_events(bool* has_chopped_sample)
+static bool beat_rec_has_user_events(bool include_drums, bool replace_patterns)
 {
-  bool has_events = false;
-  bool has_chop = false;
-  {
-    loop_events_guard_t guard;
-    for (const auto& event : loop_events) {
-      if (event.layer == 0 || event.page == performance_page_t::drum) { continue; }
-      has_events = true;
-      if (event.page == performance_page_t::sample && event.pad < def::pad::pad_count
-       && sampler_pool_t::slot[event.pad].isChopSlice()) { has_chop = true; }
-    }
-  }
-  if (has_chopped_sample) { *has_chopped_sample = has_chop; }
-  return has_events;
-}
-
-static bool beat_lengths_are_compatible(uint32_t candidate_length_msec,
-                                        uint8_t candidate_repeats)
-{
-  if (!loop_length_fixed || loop_length_msec == 0 || candidate_length_msec == 0) { return false; }
-  const uint32_t old_repeats = std::max<uint8_t>(1, audio_beat.loop_repeats);
-  const uint32_t new_repeats = std::max<uint8_t>(1, candidate_repeats);
-  const float old_cycle = (float)loop_length_msec / old_repeats;
-  if (old_cycle <= 0.0f) { return false; }
-  // A source can contain one, two or four repetitions of the same phrase
-  // before its explicit Beat Repeat is applied. Test those compact musical
-  // candidates rather than treating the full file as one indivisible loop.
-  for (uint8_t phrase_count : { 1u, 2u, 4u }) {
-    const float new_cycle = (float)candidate_length_msec / (new_repeats * phrase_count);
-    if (new_cycle <= 0.0f) { continue; }
-    const float ratio = new_cycle / old_cycle;
-    // A 25% tempo drift is still plausibly the same phrase.
-    if (ratio >= 0.75f && ratio <= 1.3334f) { return true; }
+  loop_events_guard_t guard;
+  for (const auto& event : loop_events) {
+    if (event.layer != 0 && (include_drums || event.page != performance_page_t::drum)
+     && !(replace_patterns ? is_part_pattern_event(event) : is_bass_pattern_event(event))) { return true; }
   }
   return false;
 }
 
-static uint32_t pending_audio_beat_length_msec(void)
+struct audio_beat_wav_stream_t {
+  uint32_t frames = 0;
+  uint32_t sample_rate = 0;
+  uint32_t data_offset = 0;
+  uint16_t channels = 0;
+  uint16_t audio_format = 0;
+  uint16_t bits_per_sample = 0;
+  uint16_t bytes_per_frame = 0;
+};
+
+static bool read_audio_beat_stream_bytes(kp::storage_read_stream_t* stream,
+                                         uint8_t* data, size_t size)
 {
-  if (pending_beat_source == pending_beat_source_t::sampler_pad
-   && beat_pending_source_pad >= 0 && beat_pending_source_pad < (int)def::pad::pad_count) {
-    const auto& slot = sampler_pool_t::slot[beat_pending_source_pad];
-    uint32_t start = slot.playStart();
-    uint32_t end = slot.playEnd();
-    correct_chop_source_range(slot, &start, &end);
-    return end > start && slot.sample_rate
-      ? (uint32_t)(((uint64_t)(end - start) * 1000u) / slot.sample_rate) : 0;
+  for (size_t done = 0; done < size;) {
+    const int got = kp::storage_sd.readStream(stream, data + done, size - done);
+    if (got <= 0) { return false; }
+    done += (size_t)got;
   }
-  if (pending_beat_source != pending_beat_source_t::sd_audio
-   || has_lower_suffix(pending_beat_path, ".mp3") || !kp::storage_sd.beginStorage()) {
-    return 0;
-  }
-  const int size = kp::storage_sd.getFileSize(pending_beat_path);
-  if (size <= 44 || (size_t)size > audio_beat_max_wav_file_size) { return 0; }
-  uint8_t* data = temp_alloc((size_t)size);
-  if (!data) { return 0; }
-  const int loaded = kp::storage_sd.loadFromFileToMemory(pending_beat_path, data, (size_t)size);
-  wav_info_t info;
-  const bool valid = loaded == size && parse_wav(data, (size_t)loaded, &info);
-  free(data);
-  if (!valid || !info.sample_rate) { return 0; }
-  const uint32_t target_rate = info.sample_rate == 44100 ? sampler_audio_t::sample_rate : info.sample_rate;
-  const uint32_t frames = resampled_frame_count(info.frames, info.sample_rate, target_rate);
-  return (uint32_t)(((uint64_t)frames * 1000u) / target_rate);
+  return true;
 }
 
-static void capture_beat_rec(beat_rec_snapshot_t& snapshot)
+static bool parse_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
+                                         audio_beat_wav_stream_t* info)
+{
+  if (!stream || !info || stream->size < 44 || !kp::storage_sd.seekStream(stream, 0)) {
+    return false;
+  }
+  uint8_t riff[12] = {};
+  if (!read_audio_beat_stream_bytes(stream, riff, sizeof(riff))
+   || memcmp(riff, "RIFF", 4) || memcmp(riff + 8, "WAVE", 4)) { return false; }
+  *info = {};
+  uint32_t data_bytes = 0;
+  for (size_t cursor = 12; cursor + 8 <= stream->size;) {
+    uint8_t chunk[8] = {};
+    if (!kp::storage_sd.seekStream(stream, cursor)
+     || !read_audio_beat_stream_bytes(stream, chunk, sizeof(chunk))) { return false; }
+    uint32_t chunk_bytes = 0;
+    memcpy(&chunk_bytes, chunk + 4, 4);
+    const size_t body = cursor + 8;
+    if (body > stream->size) { return false; }
+    if (!memcmp(chunk, "fmt ", 4) && chunk_bytes >= 16) {
+      uint8_t fmt[40] = {};
+      const size_t count = std::min<size_t>(chunk_bytes, sizeof(fmt));
+      if (body + count > stream->size
+       || !read_audio_beat_stream_bytes(stream, fmt, count)) { return false; }
+      memcpy(&info->audio_format, fmt, 2);
+      memcpy(&info->channels, fmt + 2, 2);
+      memcpy(&info->sample_rate, fmt + 4, 4);
+      memcpy(&info->bits_per_sample, fmt + 14, 2);
+      if (info->audio_format == 0xFFFE && chunk_bytes >= 40) {
+        memcpy(&info->audio_format, fmt + 24, 2);
+      }
+    } else if (!memcmp(chunk, "data", 4)) {
+      info->data_offset = (uint32_t)body;
+      data_bytes = (uint32_t)std::min<size_t>(chunk_bytes, stream->size - body);
+    }
+    const size_t next = body + chunk_bytes + (chunk_bytes & 1u);
+    if (next <= cursor || next > stream->size) { break; }
+    cursor = next;
+  }
+  if (!((info->audio_format == 1 && (info->bits_per_sample == 16
+                                      || info->bits_per_sample == 24
+                                      || info->bits_per_sample == 32))
+     || (info->audio_format == 3 && info->bits_per_sample == 32))
+   || info->channels < 1 || info->channels > 2
+   || info->sample_rate == 0 || info->sample_rate > 48000
+   || info->data_offset == 0) { return false; }
+  info->bytes_per_frame = info->channels * (info->bits_per_sample / 8);
+  info->frames = info->bytes_per_frame ? data_bytes / info->bytes_per_frame : 0;
+  return info->frames != 0;
+}
+
+static bool decode_audio_beat_wav_stream(kp::storage_read_stream_t* stream,
+                                          const audio_beat_wav_stream_t& info,
+                                          uint32_t output_rate, int16_t* output,
+                                          uint32_t output_frames, uint32_t first_frame = 0,
+                                          uint32_t base = 0, uint32_t mask = UINT32_MAX)
+{
+  static constexpr size_t cache_bytes = 8192;
+  auto* cache = temp_alloc(cache_bytes);
+  if (!cache) { return false; }
+  uint32_t cache_first = 0;
+  uint32_t cache_count = 0;
+  const auto mono_at = [&](uint32_t frame, int16_t* sample) -> bool {
+    frame = std::min<uint32_t>(frame, info.frames - 1);
+    if (frame < cache_first || frame - cache_first >= cache_count) {
+      cache_first = frame;
+      cache_count = std::min<uint32_t>(info.frames - frame,
+                                       cache_bytes / info.bytes_per_frame);
+      if (!kp::storage_sd.seekStream(stream,
+            (size_t)info.data_offset + (size_t)frame * info.bytes_per_frame)
+       || !read_audio_beat_stream_bytes(stream, cache,
+                                        (size_t)cache_count * info.bytes_per_frame)) {
+        return false;
+      }
+    }
+    wav_info_t chunk = {cache, cache_count, info.sample_rate, info.channels,
+                        info.audio_format, info.bits_per_sample, info.bytes_per_frame};
+    *sample = wav_mono_frame(chunk, frame - cache_first);
+    return true;
+  };
+  bool ok = true;
+  for (uint32_t i = first_frame; i < output_frames; ++i) {
+    const uint64_t position = ((uint64_t)i * info.sample_rate << 16) / output_rate;
+    const uint32_t source = (uint32_t)(position >> 16);
+    const uint32_t fraction = (uint32_t)position & 0xFFFFu;
+    int16_t a = 0;
+    int16_t b = 0;
+    if (!mono_at(source, &a)
+     || (fraction && source + 1 < info.frames && !mono_at(source + 1, &b))) {
+      ok = false;
+      break;
+    }
+    output[(base + i) & mask] = fraction && source + 1 < info.frames
+      ? (int16_t)((int32_t)a + (((int64_t)b - a) * fraction >> 16)) : a;
+    if (!first_frame && (i & 0x07FFu) == 0) { draw_busy_status_dots_tick(); }
+  }
+  free(cache);
+  return ok;
+}
+
+static void capture_beat_rec(beat_rec_snapshot_t& snapshot, bool include_drums = false,
+                             const midi_beat_selection_t& selection = {}, bool replace_patterns = false)
 {
   snapshot.length_msec = loop_length_msec;
   snapshot.length_fixed = loop_length_fixed;
@@ -13376,30 +15544,14 @@ static void capture_beat_rec(beat_rec_snapshot_t& snapshot)
   loop_events_guard_t guard;
   snapshot.events.reserve(loop_events.size());
   for (const auto& event : loop_events) {
-    if (event.layer != 0 && event.page != performance_page_t::drum) {
+    if (is_part_pattern_event(event)
+     && (replace_patterns || (event.page == performance_page_t::melody && selection.melody_track >= 0)
+      || (event.page == performance_page_t::chord && selection.chord_track >= 0))) { continue; }
+    if (event.layer != 0 && (include_drums || event.page != performance_page_t::drum)
+     && !is_bass_pattern_event(event)) {
       snapshot.events.push_back(event);
     }
   }
-}
-
-static void restore_beat_rec(const beat_rec_snapshot_t& snapshot)
-{
-  if (snapshot.events.empty() || snapshot.length_msec == 0 || loop_length_msec == 0) { return; }
-  uint16_t max_layer = 0;
-  {
-    loop_events_guard_t guard;
-    for (auto event : snapshot.events) {
-      event.pos_ms = (uint32_t)(((uint64_t)event.pos_ms * loop_length_msec
-                               + snapshot.length_msec / 2u) / snapshot.length_msec)
-                   % loop_length_msec;
-      max_layer = std::max(max_layer, event.layer);
-      if (loop_events.size() < loop_event_max) { loop_events.push_back(event); }
-    }
-    normalize_synth_note_off_positions_unlocked(loop_length_msec);
-  }
-  loop_layer_seq = std::max<uint16_t>(1, max_layer + 1);
-  advance_loop_events_revision();
-  invalidate_loop_timeline_cache();
 }
 
 static bool sampler_has_chop_groups(void)
@@ -13410,20 +15562,58 @@ static bool sampler_has_chop_groups(void)
   return false;
 }
 
-static uint16_t chop_tempo_for_loop(uint32_t native_loop_msec,
-                                    uint32_t target_loop_msec)
+static uint16_t chop_tempo_for_beat(const sample_slot_t& slot, uint32_t bpm_x100)
 {
-  if (!native_loop_msec || !target_loop_msec) { return 256; }
-  uint32_t tempo_q8 = (uint32_t)(((uint64_t)native_loop_msec * 256u
-                                + target_loop_msec / 2u) / target_loop_msec);
-  // Follow New Beat scales the retained Rec timeline to the new cycle. Apply
-  // that exact ratio to Slice playback as well; treating a half-length cycle
-  // as merely "one bar instead of two" leaves playback at 1x, so the next
-  // Choke cuts every Slice halfway through.
-  return (uint16_t)std::clamp<uint32_t>(tempo_q8, 128u, 512u);
+  if (!bpm_x100 || !slot.chop_native_loop_msec) { return 256; }
+  // Prefer the file tag, even for a partial phrase or irregular tap cuts.
+  // For untagged/legacy slices infer a pulse from the original four/eight slots.
+  const double fit = slot.chop_fit_q16 / 65536.0;
+  const uint32_t source = slot.source_bpm_x100 ? slot.source_bpm_x100
+    : (uint32_t)std::clamp(24000000.0 * fit / slot.chop_native_loop_msec + 0.5, 1.0, 24000000.0);
+  const auto ratio = sample_tempo_ratio_t::closest(bpm_x100, source);
+  // Convert the original-file rate to a read rate for the stored FIT asset.
+  return (uint16_t)std::clamp((double)ratio.target * fit * 256.0 / ratio.source + 0.5,
+                              128.0, 512.0);
 }
 
-static void follow_key_to_chop_tempo(uint16_t previous_q8, uint16_t next_q8)
+static uint32_t retained_chop_duration(uint32_t old_ms, uint32_t new_ms,
+                                      uint32_t old_bpm, uint32_t new_bpm)
+{
+  if (!old_bpm || !new_bpm) { return new_ms; }
+  // Leave spare bars empty rather than stretching Rec across them. Keep
+  // all paired events inside the loop even when the new section is shorter.
+  const auto rate = sample_tempo_ratio_t::closest(new_bpm, old_bpm);
+  return (uint32_t)std::min<uint64_t>(new_ms,
+    ((uint64_t)old_ms * rate.source + rate.target / 2u) / rate.target);
+}
+
+static void restore_beat_rec(const beat_rec_snapshot_t& snapshot, uint32_t previous_bpm)
+{
+  if (snapshot.events.empty() || snapshot.length_msec == 0 || loop_length_msec == 0) { return; }
+  const bool has_chop_events = previous_bpm && std::any_of(snapshot.events.begin(), snapshot.events.end(),
+    [](const loop_event_t& e) {
+      return e.page == performance_page_t::sample && e.pad < def::pad::pad_count
+          && sampler_pool_t::slot[e.pad].isChopSlice();
+    });
+  const uint32_t duration = has_chop_events
+    ? retained_chop_duration(snapshot.length_msec, loop_length_msec, previous_bpm, transport_bpm_x100())
+    : loop_length_msec;
+  {
+    loop_events_guard_t guard;
+    for (auto event : snapshot.events) {
+      event.pos_ms = (uint32_t)(((uint64_t)event.pos_ms * duration
+                               + snapshot.length_msec / 2u) / snapshot.length_msec)
+                   % loop_length_msec;
+      if (loop_events.size() < loop_event_max) { loop_events.push_back(event); }
+    }
+    normalize_synth_note_off_positions_unlocked(loop_length_msec);
+  }
+  update_loop_layer_sequence();
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+}
+
+static void follow_key_to_audio_tempo(uint16_t previous_q8, uint16_t next_q8)
 {
   if (!previous_q8 || !next_q8 || previous_q8 == next_q8) { return; }
   const float ratio = (float)next_q8 / (float)previous_q8;
@@ -13443,64 +15633,26 @@ static void follow_key_to_chop_tempo(uint16_t previous_q8, uint16_t next_q8)
   set_harmony_tuning_cents_x10(residual_cents_x10);
 }
 
-static void finish_chop_fit_screen(bool shown)
+static void update_chop_speeds(uint32_t bpm_x100)
 {
-  if (!shown) { return; }
-  processing_screen_visible = false;
-  recording_processing_static_drawn = false;
-  recording_processing_frame = 0;
-  // PROCESSING owns the complete LCD. Dirty-region requests cannot restore
-  // portions that were never retained, so rebuild the normal surface once.
-  draw_all();
-  update_all_leds();
-}
-
-static bool fit_chop_groups_to_loop(uint32_t target_loop_msec, bool show_wait)
-{
-  if (!target_loop_msec || !sampler_has_chop_groups()) { return false; }
-  if (show_wait) {
-    recording_processing_static_drawn = false;
-    recording_processing_frame = 0;
-    draw_recording_processing_frame("FITTING CHOPS");
-  }
+  if (!bpm_x100) { return; }
   bool changed = false;
-  uint16_t key_previous_q8 = 0;
-  uint16_t key_next_q8 = 0;
-  uint16_t key_group_id = 0;
   for (auto& slot : sampler_pool_t::slot) {
     if (!slot.isValid() || !slot.isChopSlice()) { continue; }
-    const uint16_t tempo_q8 = chop_tempo_for_loop(slot.chop_native_loop_msec,
-                                                   target_loop_msec);
-    changed |= tempo_q8 != slot.chop_tempo_q8;
-    // The newest changed Chop group represents the current sampled phrase
-    // when several historical groups coexist. Its pitch delta drives the
-    // shared instrument Key exactly once, not once per Slice.
-    if (tempo_q8 != slot.chop_tempo_q8 && slot.chop_group_id >= key_group_id) {
-      key_group_id = slot.chop_group_id;
-      key_previous_q8 = slot.chop_tempo_q8;
-      key_next_q8 = tempo_q8;
-    }
+    const uint16_t next = chop_tempo_for_beat(slot, bpm_x100);
+    if (slot.chop_tempo_q8 == next) { continue; }
+    slot.chop_tempo_q8 = next;
+    changed = true;
   }
-  if (!changed) {
-    finish_chop_fit_screen(show_wait);
-    return false;
-  }
-  for (auto& slot : sampler_pool_t::slot) {
-    if (slot.isValid() && slot.isChopSlice()) {
-      slot.chop_tempo_q8 = chop_tempo_for_loop(slot.chop_native_loop_msec,
-                                               target_loop_msec);
-    }
-  }
-  follow_key_to_chop_tempo(key_previous_q8, key_next_q8);
+  if (!changed) { return; }
   refresh_sample_grid_loop_intervals();
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
-  if (show_wait) { draw_recording_processing_frame("FITTING CHOPS"); }
-  finish_chop_fit_screen(show_wait);
-  return true;
 }
 
-static bool fit_loaded_beat_to_length(uint32_t target_length_msec)
+static bool fit_chop_groups_to_beat(bool show_wait);
+
+static bool fit_loaded_beat_to_length(uint32_t target_length_msec, uint32_t target_bpm_x100)
 {
   if (!target_length_msec || !loop_length_fixed || !loop_length_msec) { return false; }
   const uint32_t old_length = loop_length_msec;
@@ -13529,7 +15681,13 @@ static bool fit_loaded_beat_to_length(uint32_t target_length_msec)
     audio_beat.tempo_q8 = (uint16_t)std::clamp<uint64_t>(
       (musical_length * 256u + target_length_msec / 2u)
         / target_length_msec, 32u, 2048u);
-    follow_key_to_chop_tempo(previous_tempo_q8, audio_beat.tempo_q8);
+    if (audio_beat.source_bpm_x100 && target_bpm_x100) {
+      audio_beat_runtime_tempo_q16 = (uint32_t)std::clamp<uint64_t>(
+        (((uint64_t)target_bpm_x100 << 16) + audio_beat.source_bpm_x100 / 2u)
+          / audio_beat.source_bpm_x100, 8192u, 524288u);
+      audio_beat.tempo_q8 = (uint16_t)((audio_beat_runtime_tempo_q16 + 128u) >> 8);
+    }
+    follow_key_to_audio_tempo(previous_tempo_q8, audio_beat.tempo_q8);
     audio_beat.fitted_length_msec = target_length_msec;
     loop_length_msec = target_length_msec;
   } else if (beat_format == beat_format_t::pattern) {
@@ -13550,6 +15708,9 @@ static bool fit_loaded_beat_to_length(uint32_t target_length_msec)
     beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
   } else {
     return false;
+  }
+  if (beat_format == beat_format_t::audio) {
+    scale_inactive_loop_sections(old_length, target_length_msec);
   }
   loop_prev_pos_ms = 0;
   loop_start_msec = M5.millis();
@@ -13587,6 +15748,7 @@ static bool expand_loaded_audio_beat_toward(uint32_t reference_length_msec)
     (uint64_t)native_transport * best_multiplier, UINT32_MAX);
   audio_beat.fitted_length_msec = expanded_length;
   loop_length_msec = expanded_length;
+  scale_inactive_loop_sections(native_transport, expanded_length);
   loop_prev_pos_ms = 0;
   loop_start_msec = M5.millis();
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(expanded_length));
@@ -13621,7 +15783,9 @@ static void select_kit_wav(void)
   std::string name = f.filename;
   if (name.rfind("builtin:", 0) == 0) {
     snprintf(kit_pending_wav_path, sizeof(kit_pending_wav_path), "%s", name.c_str());
-    snprintf(kit_pending_wav_name, sizeof(kit_pending_wav_name), "%s", name.c_str() + 8);
+    const auto* source = kit_shortcut_target_beat ? find_builtin_sample_source(name.c_str() + 8) : nullptr;
+    const std::string label = source ? builtin_drum_display_name(*source) : name.substr(8);
+    snprintf(kit_pending_wav_name, sizeof(kit_pending_wav_name), "%s", label.c_str());
     clear_menu_preview();
     kit_edit_state = kit_shortcut_target_pad >= 0
       ? kit_edit_state_t::assign_confirm_shortcut : kit_edit_state_t::assign_wait_pad;
@@ -13650,45 +15814,56 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
   const pending_beat_source_t source = pending_beat_source;
   if (source == pending_beat_source_t::none) { return; }
   const uint8_t previous_swing_amount = loop_swing_amount;
+  const uint32_t previous_bpm = transport_bpm_x100();
   beat_rec_snapshot_t snapshot;
   const bool keep_rec = mode != beat_rec_load_mode_t::clear_rec;
-  if (keep_rec) { capture_beat_rec(snapshot); }
+  if (keep_rec) {
+    capture_beat_rec(snapshot, source == pending_beat_source_t::sd_midi,
+                     source == pending_beat_source_t::sd_midi ? pending_midi_settings.selection : midi_beat_selection_t{},
+                     source == pending_beat_source_t::builtin_pattern);
+  }
 
-  clear_menu_preview();
+  clear_menu_preview(source == pending_beat_source_t::sd_audio);
   kit_edit_state = kit_edit_state_t::idle;
-  menu_page = menu_page_t::loop_bgm;
-  menu_cursor = 0;
+  menu_page = menu_parent_page(menu_page_t::beat_select);
+  menu_cursor = menu_parent_cursor(menu_page_t::beat_select);
   menu_depth = menu_page_depth(menu_page);
   menu_sound_navigate(1);
   show_loading_message(source == pending_beat_source_t::sampler_pad ? "MAKING BEAT" : "LOADING BEAT");
 
   bool ok = false;
   bool midi_pattern = false;
+  bool midi_skipped_notes = false;
   switch (source) {
   case pending_beat_source_t::builtin_pattern:
-    ok = load_builtin_beat_pattern(pending_beat_pattern);
+    ok = load_builtin_beat_pattern(pending_beat_pattern, snapshot.events.size());
     break;
   case pending_beat_source_t::builtin_audio:
     ok = load_builtin_audio_beat(pending_beat_path);
     break;
   case pending_beat_source_t::sd_midi:
     midi_pattern = true;
-    ok = load_midi_beat_file(pending_beat_path, pending_beat_name);
+    ok = load_midi_beat_file(pending_beat_path, pending_beat_name,
+                            pending_midi_settings.selection.bars ? pending_midi_settings.start_note
+                              : midi_beat_start_notes[pending_midi_beat_mapping],
+                            &midi_skipped_notes, pending_midi_settings.bass_channel,
+                            snapshot.events.size(), pending_midi_settings.selection);
     break;
   case pending_beat_source_t::sd_audio:
-    ok = load_audio_beat_file(pending_beat_path, pending_beat_name);
+    ok = load_audio_beat_file(pending_beat_path, pending_beat_name, true, true);
+    clear_menu_preview();
     break;
   case pending_beat_source_t::sampler_pad:
     ok = beat_pending_source_pad >= 0 && make_beat_from_sample_pad((uint8_t)beat_pending_source_pad);
     break;
   default: break;
   }
-  if (ok && mode == beat_rec_load_mode_t::follow_new_beat
+  if (ok && mode == beat_rec_load_mode_t::follow_new_beat && !sampler_has_chop_groups()
    && snapshot.length_fixed && beat_format == beat_format_t::audio) {
     expand_loaded_audio_beat_toward(snapshot.length_msec);
   }
   if (ok && mode == beat_rec_load_mode_t::keep_current_tempo) {
-    ok = fit_loaded_beat_to_length(snapshot.length_msec);
+    ok = fit_loaded_beat_to_length(snapshot.length_msec, previous_bpm);
   }
   uint8_t detected_swing_amount = previous_swing_amount;
   bool swing_analyzed = false;
@@ -13703,7 +15878,7 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
     swing_analyzed = true;
   }
   if (ok && keep_rec) {
-    restore_beat_rec(snapshot);
+    restore_beat_rec(snapshot, mode == beat_rec_load_mode_t::follow_new_beat ? previous_bpm : 0);
     if (mode != beat_rec_load_mode_t::keep_current_tempo) {
       // The freshly loaded Pattern already contains its source timing. Move
       // only retained user layers from the old groove to the detected one.
@@ -13711,9 +15886,8 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
                                         detected_swing_amount, false);
     }
   }
-  if (ok && mode != beat_rec_load_mode_t::keep_current_tempo) {
-    fit_chop_groups_to_loop(loop_length_msec, true);
-  }
+  const bool chop_ready = !ok || mode == beat_rec_load_mode_t::keep_current_tempo
+                       || fit_chop_groups_to_beat(true);
   if (ok) { save_resume_kit(); }
 
   processing_screen_visible = false;
@@ -13721,35 +15895,44 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
   // Audio/Pattern and tempo-follow are implementation details after the
   // choice has succeeded. Keep one completion message for the Beat part.
   char completion[32] = {};
-  if (ok && swing_analyzed) {
+  if (ok && audio_beat.source_bpm_x100 && beat_format == beat_format_t::audio) {
+    snprintf(completion, sizeof(completion), "Beat Loaded  %.2f BPM", transport_bpm_x100() / 100.0);
+  } else if (ok && swing_analyzed) {
     snprintf(completion, sizeof(completion), "Beat Loaded  SWING %u%%",
              (unsigned)detected_swing_amount);
   }
-  show_status_message(ok ? (swing_analyzed ? completion : "Beat Loaded")
-                         : (midi_pattern ? "Bad MIDI pattern" : audio_beat_error),
-                      1800, false);
+  if (!chop_ready) {
+    show_status_message("Beat Loaded - NO CHOP LOCK", 3500, false);
+  } else if (ok && midi_skipped_notes) {
+    show_status_message(sampler_menu_is_japanese() ? "一部ノートは未取込" : "Some notes skipped",
+                        3200, false);
+  } else {
+    show_status_message(ok ? (swing_analyzed ? completion : "Beat Loaded")
+                           : (midi_pattern ? "Bad MIDI pattern" : audio_beat_error),
+                        1800, false);
+  }
   pending_beat_source = pending_beat_source_t::none;
   pending_beat_path[0] = 0;
   pending_beat_name[0] = 0;
   beat_pending_source_pad = -1;
+  // Key analysis or a save may have occupied the whole LCD. The menu's
+  // canvases cover only their own regions, so clear their intervening gaps.
+  M5.Display.fillScreen(0x08080Cu);
   draw_menu(true);
 }
 
 static void begin_pending_beat_load(void)
 {
-  bool has_chop = false;
-  if (!beat_rec_has_user_events(&has_chop)) {
+  // A preset alone already has a tempo worth keeping, even before any overdub.
+  const bool has_tempo = loop_length_fixed && loop_length_msec && transport_bpm_x100();
+  if (!has_tempo && !beat_rec_has_user_events(
+        pending_beat_source == pending_beat_source_t::sd_midi,
+        pending_beat_source == pending_beat_source_t::builtin_pattern)) {
     execute_pending_beat_load(beat_rec_load_mode_t::follow_new_beat);
     return;
   }
-  has_chop |= sampler_has_chop_groups();
-  const uint32_t candidate_length = pending_audio_beat_length_msec();
-  pending_beat_recommended_mode = has_chop
-    && (!candidate_length || !beat_lengths_are_compatible(candidate_length, 1))
-      ? beat_rec_load_mode_t::keep_current_tempo
-      : beat_rec_load_mode_t::follow_new_beat;
   kit_edit_state = kit_edit_state_t::confirm_beat_rec;
-  menu_cursor = (size_t)pending_beat_recommended_mode;
+  menu_cursor = (size_t)beat_rec_load_mode_t::follow_new_beat;
   menu_depth = menu_dynamic_depth();
   menu_sound_navigate(1);
   draw_menu_page_transition(1);
@@ -13759,7 +15942,7 @@ static void begin_pending_beat_load(void)
 static void select_background_wav(void)
 {
   if (menu_cursor >= kit_wav_list.size()) { return; }
-  clear_menu_preview();
+  clear_menu_preview(true);
   const auto& f = kit_wav_list[menu_cursor];
   std::string name = f.filename;
   if (name.rfind("pattern:", 0) == 0) {
@@ -13781,6 +15964,29 @@ static void select_background_wav(void)
   pending_beat_source = midi_pattern ? pending_beat_source_t::sd_midi : pending_beat_source_t::sd_audio;
   snprintf(pending_beat_path, sizeof(pending_beat_path), "%s", path.c_str());
   snprintf(pending_beat_name, sizeof(pending_beat_name), "%s", name.c_str());
+  if (midi_pattern) {
+    parsed_beat_pattern_t pattern;
+    bool has_channel_10 = false;
+    if (!parse_midi_beat_file(pending_beat_path, &pattern, 0, pending_midi_beat_notes,
+                             &has_channel_10, -1, {}, &pending_midi_settings)) {
+      pending_beat_source = pending_beat_source_t::none;
+      show_status_message(pattern.too_long
+        ? (sampler_menu_is_japanese() ? "パターンは20秒まで" : "Pattern max 20 sec")
+        : "Bad MIDI pattern", 2000, true);
+      return;
+    }
+    if (pending_midi_settings.selection.bars) {
+      execute_pending_beat_load(beat_rec_load_mode_t::follow_new_beat);
+      return;
+    }
+    pending_midi_beat_file_cursor = menu_cursor;
+    menu_cursor = suggest_midi_beat_mapping(has_channel_10);
+    kit_edit_state = kit_edit_state_t::select_midi_beat_mapping;
+    menu_depth = menu_dynamic_depth();
+    menu_sound_navigate(1);
+    draw_menu_page_transition(1);
+    return;
+  }
   begin_pending_beat_load();
 }
 
@@ -13805,12 +16011,13 @@ static void select_project_file(void)
 {
   if (menu_cursor >= kit_wav_list.size()) { return; }
   const auto& f = kit_wav_list[menu_cursor];
-  if (f.filename == builtin_project_disco) {
+  if (f.filename == builtin_factory_project) {
     const uint32_t now = M5.millis();
     if (new_project_confirm_until_msec == 0
      || (int32_t)(new_project_confirm_until_msec - now) <= 0) {
       new_project_confirm_until_msec = now + 3200;
-      show_status_message("LOAD DISCO BEAT? TAP AGAIN", 3200, false);
+      show_status_message(sampler_menu_is_japanese()
+        ? "読込む? もう一度OK" : "LOAD? OK AGAIN", 3200, true);
       return;
     }
     new_project_confirm_until_msec = 0;
@@ -13820,13 +16027,17 @@ static void select_project_file(void)
     menu_cursor = 0;
     menu_depth = menu_page_depth(menu_page);
     menu_sound_navigate(1);
-    show_loading_message("LOADING DISCO BEAT");
-    load_factory_start_project();
+    show_loading_message("LOADING KANTAN_01");
+    if (!load_factory_start_project()) {
+      show_status_message("Project load failed", 2000, false);
+      draw_menu(true);
+      return;
+    }
     save_resume_kit();
     repair_pitched_pad_sources();
     apply_synth_tones(true);
     schedule_internal_synth_restore(120);
-    show_status_message("DISCO Beat loaded", 1800, false);
+    show_status_message("KANTAN_01 loaded", 1800, false);
     draw_menu(true);
     return;
   }
@@ -13896,28 +16107,6 @@ static void select_project_save(void)
   draw_menu(true);
 }
 
-static bool synth_sound_surface_active(void)
-{
-  return current_mode == sampler_mode_t::mode_sound
-      && (current_page == performance_page_t::bass
-       || current_page == performance_page_t::melody
-       || current_page == performance_page_t::chord);
-}
-
-static void arm_synth_sound_pad(uint8_t pad)
-{
-  if (!synth_sound_surface_active() || pad >= def::pad::pad_count
-   || !sample_is_synth_eligible(pad)) { return; }
-  sample_edit_armed_pad = pad;
-  sample_edit_pending_pad = -1;
-  shared_sample_assign_pad = (int8_t)pad;
-  shared_sample_assign_page = current_page;
-  sound_pad_release_action = sound_pad_release_action_t::none;
-  set_rec_wave_pad(pad);
-  request_wave_draw();
-  request_pad_state_draw(pad);
-}
-
 static void assign_pending_wav_to_pad(uint8_t pad)
 {
   const bool shortcut_import = kit_edit_state == kit_edit_state_t::assign_confirm_shortcut
@@ -13936,27 +16125,22 @@ static void assign_pending_wav_to_pad(uint8_t pad)
                         error, sizeof(error), beat_target);
   char msg[48];
   if (ok) {
-    snprintf(msg, sizeof(msg), "Assigned P%u", (unsigned)pad_display_number(pad));
+    const uint16_t bpm = beat_target ? 0 : sampler_pool_t::slot[pad].source_bpm_x100;
+    const unsigned label = pad_display_number(pad);
+    if (bpm) { stretch_preferred_pad = pad; }
+    if (bpm) { snprintf(msg, sizeof(msg), "Assigned P%u  %.2f BPM", label, bpm / 100.0); }
+    else { snprintf(msg, sizeof(msg), "Assigned P%u", label); }
     save_resume_kit();
   } else {
     snprintf(msg, sizeof(msg), "%s", error[0] ? error : "Assign failed");
   }
   if (shortcut_import && ok) {
-    const bool arm_for_synth = synth_sound_surface_active();
     kit_shortcut_target_pad = -1;
     kit_shortcut_target_beat = false;
     kit_assign_loading_pad = -1;
     kit_edit_state = kit_edit_state_t::idle;
     menu_close();
-    if (arm_for_synth) {
-      arm_synth_sound_pad(pad);
-      char ready[32];
-      snprintf(ready, sizeof(ready), "SAMPLE READY: P%u",
-               (unsigned)pad_display_number(pad));
-      show_status_message(ready, 1200, false);
-    } else {
-      show_status_message(msg, 1600, false);
-    }
+    show_status_message(msg, 1600, false);
     request_wave_draw();
     return;
   }
@@ -14004,11 +16188,8 @@ static void reset_sampler_preferences(void)
   beat_drum_kit = default_beat_drum_kit;
   sampler_volume = 100;
   music_track_volume = music_track_default_volume;
-  std::fill(mixer_part_volume, mixer_part_volume + mixer_part_count, 100);
-  std::fill(mixer_part_muted, mixer_part_muted + mixer_part_count, false);
-  for (auto& snapshot : mixer_snapshot) { snapshot = mixer_snapshot_t{}; }
-  mixer_pending_snapshot = -1;
-  mixer_applied_snapshot = -1;
+  for (auto& section : loop_sections) { section.mix = {}; }
+  for (auto& snapshot : mixer_snapshot) { snapshot = {}; }
   mixer_active = false;
   mixer_held_part = -1;
   std::fill(mixer_pad_armed, mixer_pad_armed + def::pad::pad_count, false);
@@ -14016,16 +16197,15 @@ static void reset_sampler_preferences(void)
 
   // FX parameters are Kit state, but Reset All must leave neither a held
   // effect nor an old mixer scene audible after the kit has been restored.
-  fx_param[fx_tempo_index] = 0;
   fx_param[fx_filter_index] = -25;
   fx_param[fx_gater_index] = 50;
   fx_param[fx_crusher_index] = 50;
   fx_param[fx_repeat_index] = 0;
   fx_param[fx_delay_index] = 1; // 2 Grid
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
     sampler_audio_t::setFx(i, false, fx_param[i]);
   }
-  fx_selected = fx_tempo_index;
+  fx_selected = fx_filter_index;
   fx_target_mask = sampler_audio_t::fx_target_live;
   fx_target_pending_mask = 0;
   sampler_audio_t::setFxTargetMask(fx_target_mask);
@@ -14033,18 +16213,6 @@ static void reset_sampler_preferences(void)
   sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
   sampler_audio_t::setTapeStop(false);
   fx_pad_active = -1;
-  fx_speed_active = false;
-  fx_speed_pressed = false;
-  fx_speed_returning = false;
-  fx_speed_reference_active = false;
-  fx_speed_reference_origin_msec = 0;
-  fx_speed_reference_origin_pos_ms = 0;
-  fx_speed_reference_length_ms = 0;
-  fx_speed_return_started_msec = 0;
-  fx_speed_return_duration_msec = 0;
-  fx_speed_ratio_current_q8 = 256;
-  fx_speed_ratio_target_q8 = 256;
-  sampler_audio_t::setFxSpeedRatioQ8(256);
   loop_repeat_armed = false;
   loop_repeat_running = false;
   loop_repeat_release_confirm_msec = 0;
@@ -14061,7 +16229,8 @@ static void start_new_project(void)
 {
   // Project content is independent from device preferences. Keep Wi-Fi,
   // external input, assignments, brightness and folder choices untouched.
-  stop_all_audio(false);
+  stop_all_audio();
+  bass_free = melody_free = chord_free = true;
   clear_kit(false);
   reset_sampler_preferences();
   // A blank Project still opens with the beginner-facing default Beat kit. Keep the
@@ -14103,7 +16272,7 @@ static const char* sampler_sd_busy_reason(void)
 {
   if (performance_record_active || performance_record_finishing) { return "RECORDING"; }
   if (performance_record_confirm_active) { return "SAVE RECORDING"; }
-  if (wifi_file_server_qr_active || sampler_web_storage_stop_requested) { return "FILE EDITOR"; }
+  if (wifi_file_server_qr_active || sampler_web_storage_stop_requested) { return sampler_menu_text("FILE EDITOR"); }
   if (processing_screen_visible || music_load_processing) { return "FILE OPERATION"; }
   return nullptr;
 }
@@ -14205,6 +16374,152 @@ static void service_sampler_sd_error(void)
   show_status_message("SD CARD ERROR - LOAD IN SYSTEM", 3200, true);
 }
 
+static void draw_confirmation_buttons()
+{
+  auto& d = M5.Display;
+  for (int fn = 1; fn <= 2; ++fn) {
+    const int y = grid_y + fn * row_pitch;
+    const bool ok = fn == 1;
+    const uint32_t color = ok ? menu_ok_bg : menu_back_bg;
+    d.fillRoundRect(fn_x, y, fn_w, cell_h, 6, color);
+    d.drawRoundRect(fn_x, y, fn_w, cell_h, 6, 0x606078u);
+    draw_menu_label(d, ok ? "OK" : "Back", fn_x + fn_w / 2, y + cell_h / 2,
+                    ok ? menu_ok_label_color : menu_back_label_color, color);
+  }
+}
+
+// A session WAV is already a valid source. Built-ins do not require SD.
+// Check storage only at a user decision, never on every encoder step.
+static bool source_is_backed(const sample_slot_t& slot)
+{
+  if (!strncmp(slot.file_path, "builtin:", 8)) { return true; }
+  const char* path = !strncmp(slot.file_path, "ktkit:", 6) ? current_kit_path : slot.file_path;
+  return path[0] == '/' && kp::storage_sd.isMounted() && kp::storage_sd.getFileSize(path) > 0;
+}
+
+static bool tempo_needs_source_save(uint32_t bpm)
+{
+  for (const auto& slot : sampler_pool_t::slot) {
+    if (!slot.beat_sync_enabled || !slot.beatSyncAvailable()) { continue; }
+    const auto length = stretch_target_frames(slot, bpm);
+    if (length && length != slot.frames && !stretch_ready(slot, bpm) && !source_is_backed(slot)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool pitch_needs_source_save(const sample_slot_t& slot, uint16_t original)
+{
+  if (slot.isChopSlice() || slot.pitch_q8 == original) { return false; }
+  const uint32_t length = stretch_target_frames(slot, transport_bpm_x100());
+  return length && length != slot.frames && !source_is_backed(slot);
+}
+
+static int source_save_button_at(int x, int y)
+{
+  if (x < fn_x || x >= fn_x + fn_w) { return -1; }
+  for (int fn = 1; fn <= 2; ++fn) {
+    const int top = grid_y + fn * row_pitch;
+    if (y >= top && y < top + cell_h) { return fn; }
+  }
+  return -1;
+}
+
+static void draw_source_save(bool failed = false)
+{
+  const bool ja = sampler_menu_is_japanese();
+  const bool missing = !kp::storage_sd.isMounted();
+  auto& d = M5.Display;
+  const int cx = d.width() / 2;
+  const int cy = grid_y / 2;
+  const uint32_t bg = 0x101018u;
+  wait_ui_dirty_transfers();
+  d.startWrite();
+  d.fillScreen(bg);
+  d.setTextSize(1);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  d.setTextColor(0xFFFFFFu, bg);
+  if (ja) {
+    d.drawString("プロジェクトを", cx, cy - 12);
+    d.drawString("SDに保存しますか？", cx, cy + 12);
+  } else {
+    d.drawString("Save project to SD?", cx, cy);
+  }
+  if (missing || failed) {
+    d.setTextColor(0xFFB050u, bg);
+    d.drawString(missing ? (ja ? "SDカードを挿入してください" : "Insert SD card")
+                         : (ja ? "保存に失敗しました" : "Save failed"), cx, cy + 48);
+  }
+  draw_confirmation_buttons();
+  d.endWrite();
+}
+
+static void ask_source_save(source_save_t action)
+{
+  if (loop_playing) { tap_tempo_stop_playback(); }
+  source_save = action;
+  ui_surface_exclusive = true;
+  if (!kp::storage_sd.isMounted()) { kp::storage_sd.beginStorage(); }
+  draw_source_save();
+}
+
+struct loop_clear_prompt_t {
+  bool active = false;
+  bool whole = false;
+  uint8_t section = 0;
+  uint8_t count = 0;
+  uint32_t revision = 0;
+  bool audio = false;
+};
+static loop_clear_prompt_t loop_clear_prompt;
+
+static void ask_loop_clear(bool whole)
+{
+  auto& prompt = loop_clear_prompt;
+  {
+    loop_events_guard_t guard;
+    prompt = {true, whole, current_loop_section, loop_section_count, loop_events_revision,
+              audio_beat.isValid()};
+  }
+  const bool ja = sampler_menu_is_japanese();
+  ui_surface_exclusive = true;
+  wait_wave_transfer_job();
+  wait_ui_dirty_transfers();
+  auto& d = M5.Display;
+  const int cx = d.width() / 2;
+  d.startWrite();
+  d.fillScreen(0x101018u);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextSize(1);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  d.setTextColor(0x70D8FFu, 0x101018u);
+  char title[32];
+  snprintf(title, sizeof(title), "S%u  /  %s", (unsigned)prompt.section + 1,
+           whole ? "Clear Loop" : "Clear Patterns");
+  d.drawString(title, cx, 23);
+  d.setTextColor(0xFFFFFFu, 0x101018u);
+  if (!whole) {
+    d.drawString(ja ? "伴奏パターンを消去しますか？" : "Clear backing patterns?", cx, 61);
+    d.drawString("Beat / Bass / Melody / Chord", cx, 91);
+    d.drawString(ja ? "録音した演奏は残ります" : "Keep recorded notes", cx, 131);
+  } else {
+    d.drawString(ja ? "ループを空にしますか？" : "Clear this loop?", cx, 57);
+    d.drawString(ja ? "演奏とパターンを消去" : "Erase notes and patterns", cx, 88);
+    d.setTextColor(0xFFB050u, 0x101018u);
+    if (prompt.audio && prompt.count > 1) {
+      d.drawString(ja ? "この区間のAudio Beatを解除" : "Remove beat here only", cx, 120);
+      d.drawString(ja ? "共有の長さは維持" : "Keep shared length", cx, 145);
+    } else {
+      if (prompt.audio) { d.drawString(ja ? "Audio Beatの割当を解除" : "Remove Audio Beat", cx, 120); }
+      d.drawString(ja ? "長さをリセットします" : "Reset loop length", cx, 145);
+    }
+  }
+  draw_confirmation_buttons();
+  d.endWrite();
+}
+
 static void menu_execute_action(menu_action_t action)
 {
   switch (action) {
@@ -14246,13 +16561,13 @@ static void menu_execute_action(menu_action_t action)
     show_status_message("Music removed", 1200, false);
     return; }
   case menu_action_t::kit_load: {
-    begin_kit_file_select();
+    begin_kit_file_select(ktkit_kind_t::sampler);
     return; }
   case menu_action_t::kit_save: {
     begin_kit_save();
     return; }
   case menu_action_t::beat_kit_load: {
-    begin_beat_kit_file_select();
+    begin_kit_file_select(ktkit_kind_t::beat);
     return; }
   case menu_action_t::beat_kit_save: {
     begin_beat_kit_save();
@@ -14279,11 +16594,11 @@ static void menu_execute_action(menu_action_t action)
   case menu_action_t::kit_new:
     clear_sample_kit();
     current_kit_path[0] = 0;
-    show_status_message("New Sample Kit", 1600, false);
+    show_status_message("Kit cleared", 1600, false);
     break;
   case menu_action_t::kit_reset_builtin:
     show_loading_message();
-    show_status_message(reset_default_or_builtin_kit() ? "Default kit" : "Kit reset", 1600, false);
+    show_status_message(reset_factory_sample_kit() ? "KANTAN_01 kit" : "Kit load failed", 1600, false);
     break;
   case menu_action_t::kit_assign_wav:
     begin_kit_assign_wav();
@@ -14330,10 +16645,23 @@ static void menu_execute_action(menu_action_t action)
   case menu_action_t::beat_half_speed:
   case menu_action_t::beat_double_speed: {
     const bool double_speed = action == menu_action_t::beat_double_speed;
+    const uint16_t original_bpm_x2 = beat_tempo_bpm_x2;
+    const uint32_t original_length_msec = loop_length_msec;
     const bool ok = apply_beat_speed_multiplier(double_speed);
-    show_status_message(ok ? (double_speed ? "TEMPO DOUBLE" : "TEMPO HALF")
-                           : "TEMPO LIMIT", 1600, false);
+    if (source_save_active()) { return; }
+    if (ok && begin_pending_tempo_scope(original_bpm_x2,
+                                        original_length_msec)) {
+      return;
+    }
+    if (ok) { begin_tempo_pitch_lock(); return; }
+    show_status_message("TEMPO LIMIT", 1600, false);
     break; }
+  case menu_action_t::beat_tempo_apply_all:
+    finish_pending_tempo_scope(true);
+    return;
+  case menu_action_t::beat_tempo_apply_section:
+    finish_pending_tempo_scope(false);
+    return;
   case menu_action_t::beat_half_time:
   case menu_action_t::beat_double_time: {
     const bool double_time = action == menu_action_t::beat_double_time;
@@ -14342,8 +16670,9 @@ static void menu_execute_action(menu_action_t action)
                            : "PATTERN LIMIT", 1600, false);
     break; }
   case menu_action_t::beat_clear_pattern:
-    show_status_message(clear_beat_pattern() ? "Pattern cleared" : "Beat error", 1600, false);
-    break;
+  case menu_action_t::loop_clear_all:
+    ask_loop_clear(action == menu_action_t::loop_clear_all);
+    return;
   case menu_action_t::background_clear:
     clear_active_beat();
     show_status_message("Beat cleared", 1600, false);
@@ -14352,25 +16681,65 @@ static void menu_execute_action(menu_action_t action)
     clear_rec_data();
     show_status_message("Rec cleared", 1600, false);
     break;
+  case menu_action_t::loop_section_duplicate:
+  case menu_action_t::loop_section_add_blank: {
+    const uint8_t source = current_loop_section + 1u;
+    const uint8_t inserted = source + 1u;
+    const bool duplicate = action == menu_action_t::loop_section_duplicate;
+    const bool queued = loop_playing && loop_length_fixed;
+    if (add_loop_section(duplicate ? loop_section_add_mode_t::duplicate_current
+                                   : loop_section_add_mode_t::blank)) {
+      if (loop_playing) { session_state_save_pending = true; }
+      else { save_resume_kit(); }
+      char message[40];
+      if (duplicate) {
+        snprintf(message, sizeof(message),
+                 queued ? "S%u COPY > S%u QUEUED" : "S%u DUPLICATED AS S%u",
+                 (unsigned)source, (unsigned)inserted);
+      } else {
+        snprintf(message, sizeof(message),
+                 queued ? "S%u PATTERN > S%u QUEUED"
+                        : "S%u PATTERN > BLANK S%u",
+                 (unsigned)source, (unsigned)inserted);
+      }
+      show_status_message(message, 2000, false);
+    } else {
+      show_status_message("4 LOOP SECTIONS MAX", 1600, false);
+    }
+    break; }
+  case menu_action_t::loop_section_delete:
+    if (!request_delete_loop_section()) {
+      show_status_message("S1 CANNOT BE DELETED", 1600, false);
+    } else if (loop_section_delete_confirm < 0) {
+      if (loop_playing) { session_state_save_pending = true; }
+      else { save_resume_kit(); }
+    }
+    break;
   case menu_action_t::loop_save_as_bgm:
     save_loop_as_bgm();
     return;
+  case menu_action_t::part_set_pattern:
+    set_part_pattern(synth_target_for_menu_page(menu_page));
+    break;
+  case menu_action_t::part_delete_pattern:
+    delete_part_pattern(synth_target_for_menu_page(menu_page));
+    break;
   case menu_action_t::loop_stop:
     stop_all_audio();
     show_status_message("Stopped", 1600, false);
     break;
   case menu_action_t::input_learn:
     menu_visible = false;
-    learn_state = learn_state_t::waiting_target;
+    learn_session.begin(learn_state_t::waiting_target, M5.millis());
     learn_target_label[0] = 0;
     learn_target = (int16_t)midi_assign_target_t::none;
-    learn_target_deadline_msec = M5.millis() + learn_target_timeout_ms;
     draw_learn_overlay();
     return;
   case menu_action_t::input_assign_list:
     begin_input_assignment_list();
     return;
   case menu_action_t::input_clear_all:
+    release_assigned_local_controls();
     std::fill(midi_note_assign, midi_note_assign + 128, (int16_t)midi_assign_target_t::none);
     std::fill(midi_cc_assign, midi_cc_assign + 128, (int16_t)midi_assign_target_t::none);
     std::fill(external_button_assign, external_button_assign + 32, (int16_t)midi_assign_target_t::none);
@@ -14460,12 +16829,12 @@ static void menu_execute_action(menu_action_t action)
   case menu_action_t::synth_tone_select: {
     synth_menu_target = synth_target_for_menu_page(menu_page);
     synth_sound_select_active = true;
-    auto& settings = page_settings(synth_menu_target);
+    const auto& settings = page_settings(synth_menu_target);
     kit_edit_state = kit_edit_state_t::select_external_tone;
-#if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
-    settings.program = std::min<uint8_t>(settings.program, sampler_amy_engine::tone_count - 1);
-#endif
     menu_cursor = settings.program;
+#if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
+    menu_cursor = std::min<uint8_t>(menu_cursor, sampler_amy_engine::tone_count - 1);
+#endif
     preview_synth_menu_selection();
     menu_depth = menu_dynamic_depth();
     menu_sound_navigate(1);
@@ -14503,6 +16872,7 @@ static void menu_execute_action(menu_action_t action)
     }
     kit_edit_state = kit_edit_state_t::select_external_pad_base_note;
     menu_cursor = source->base_note;
+    preview_synth_menu_selection();
     menu_depth = menu_dynamic_depth();
     menu_sound_navigate(1);
     menu_sound_cursor(menu_cursor + 1);
@@ -14567,23 +16937,39 @@ static void menu_execute_action(menu_action_t action)
     char msg[64];
     snprintf(msg, sizeof(msg), "v%d.%d.%d RAM %u%%"
       , (int)def::app::app_version_major, (int)def::app::app_version_minor, (int)def::app::app_version_patch
-      , (unsigned)((sampler_pool_t::usedBytes() * 100) / sampler_pool_t::pool_budget_bytes));
-    show_status_message(msg, 1600, false);
+      , (unsigned)(((sampler_pool_t::pool_budget_bytes - sampler_pool_t::freeBytes()) * 100)
+                   / sampler_pool_t::pool_budget_bytes));
+#if !defined(M5UNIFIED_PC_BUILD)
+    const size_t used = strlen(msg);
+    snprintf(msg + used, sizeof(msg) - used, " %s", sampler_reset::reason(esp_reset_reason()));
+#endif
+    show_status_message(msg, 4000, false);
     break; }
+  case menu_action_t::web_manual:
+    clear_status_message(false);
+    web_manual_qr_active = true;
+    ui_surface_exclusive = true;
+    draw_web_manual_qr();
+    return;
   case menu_action_t::reset_all_settings:
     kp::system_registry->reset();
     // Samplerの入力ソースも明示的にOFFへ戻し、USB給電を残さない。
     set_external_input_mode(external_input_mode_t::off);
     // Default Kit is deliberately separate from the immutable built-in kit.
     // A factory reset removes the personal default, then restores the same
-    // Built-in DISCO Beat Project used by a device with no Resume data.
+    // Built-in KANTAN_01 Project used by a device with no Resume data.
     if (ensure_sampler_sd_dirs()) {
       kp::storage_sd.removeFile(sampler_default_kit_path);
       kp::storage_sd.removeFile(sampler_legacy_default_kit_path);
     }
+    pad_labels = {};
     reset_sampler_sd_folder_selection();
     show_loading_message();
-    load_factory_start_project();
+    if (!load_factory_start_project()) {
+      show_status_message("Project load failed", 2000, false);
+      draw_menu(true);
+      return;
+    }
     save_resume_kit();
     repair_pitched_pad_sources();
     apply_synth_tones(true);
@@ -14766,6 +17152,20 @@ static void menu_select(void)
     begin_pending_beat_load();
     return;
   }
+  if (kit_edit_state == kit_edit_state_t::select_midi_beat_mapping) {
+    if (menu_cursor >= std::size(midi_beat_start_notes)) { return; }
+    const uint8_t start_note = midi_beat_start_notes[menu_cursor];
+    if (start_note && std::none_of(pending_midi_beat_notes + start_note,
+                                    pending_midi_beat_notes + start_note + def::pad::pad_count,
+                                    [](bool used) { return used; })) {
+      show_status_message(sampler_menu_is_japanese() ? "対象ノートなし" : "No playable notes", 1600, true);
+      return;
+    }
+    pending_midi_beat_mapping = menu_cursor;
+    clear_menu_preview();
+    begin_pending_beat_load();
+    return;
+  }
   if (kit_edit_state == kit_edit_state_t::confirm_beat_rec) {
     execute_pending_beat_load((beat_rec_load_mode_t)std::min<size_t>(
       menu_cursor, (size_t)beat_rec_load_mode_t::clear_rec));
@@ -14783,7 +17183,8 @@ static void menu_select(void)
       apply_external_midi_ch1_tone();
     }
     save_resume_kit();
-    menu_back();
+    if (synth_sound_select_active && synth_sound_menu_entry == menu_page) { menu_close(); }
+    else { menu_back(); }
     return;
   }
   if (kit_edit_state == kit_edit_state_t::select_external_pad) {
@@ -14812,7 +17213,8 @@ static void menu_select(void)
       external_midi_sound = external_midi_sound_t::pad;
     }
     save_resume_kit();
-    menu_back();
+    if (synth_sound_select_active && synth_sound_menu_entry != menu_page_t::root) { menu_close(); }
+    else { menu_back(); }
     return;
   }
   if (kit_edit_state == kit_edit_state_t::select_external_pad_base_note) {
@@ -14836,7 +17238,8 @@ static void menu_select(void)
   if (menu_cursor >= count) { return; }
   const auto& item = items[menu_cursor];
   if (item.kind == menu_item_kind_t::submenu) {
-    select_synth_source_branch(item.child);
+    if (synth_sound_menu_entry == menu_page_t::root) { select_synth_source_branch(item.child); }
+    if (item.child == menu_page_t::beat_select) { beat_select_parent = menu_page; }
     menu_page = item.child;
     menu_cursor = 0;
     menu_depth = menu_page_depth(menu_page);
@@ -14868,6 +17271,7 @@ static void menu_move(int diff)
   if (next < 0) { next = 0; }
   if (next >= (int)count) { next = (int)count - 1; }
   if (next == old) { return; }
+  bass_confirm_section = -1;
   sd_eject_confirm_until_msec = 0;
   if (new_project_confirm_until_msec != 0) {
     new_project_confirm_until_msec = 0;
@@ -14971,25 +17375,34 @@ static bool menu_handle_button(int btn)
 static bool menu_handle_input(uint32_t pressed_edge)
 {
   namespace bb = kp::def::button_bitmask;
+  // QR screens are temporary, full-screen information surfaces. Any physical
+  // button returns through the normal teardown path so the user never needs
+  // to discover a particular Back/Exit assignment first.
+  if (web_manual_qr_active || wifi_setup_qr_active) {
+    if (pressed_edge) { menu_back(); }
+    return true;
+  }
   // Target selection turns every visible pad/Fn into a target. Do not let the
   // normal menu shortcuts steal Back/Exit or encoder presses in this state.
-  if (learn_state == learn_state_t::waiting_target) {
+  if (learn_session.phase() == learn_state_t::waiting_target) {
     const uint32_t target_mask = 0x7FFFu
                                | bb::SUB_1 | (bb::SUB_1 << 1) | (bb::SUB_1 << 2) | (bb::SUB_1 << 3)
-                               | bb::ENC1_PUSH;
+                               | bb::SIDE_1 | bb::SIDE_2
+                               | bb::KNOB_L | bb::KNOB_R
+                               | bb::ENC1_PUSH | bb::ENC2_PUSH;
     // Let target edges reach learn_capture_target(); consume all other local
     // controls so target selection cannot alter the instrument state.
     return (pressed_edge & target_mask) == 0;
   }
-  if ((pressed_edge & bb::SIDE_2) && (menu_visible || learn_state != learn_state_t::idle)) {
-    if (learn_state != learn_state_t::idle) {
+  if ((pressed_edge & bb::SIDE_2) && (menu_visible || learn_session.phase() != learn_state_t::idle)) {
+    if (learn_session.phase() != learn_state_t::idle) {
       cancel_learn(true);
     } else if (menu_visible) {
       menu_close();
     }
     return true;
   }
-  if (learn_state == learn_state_t::waiting_external) {
+  if (learn_session.phase() == learn_state_t::waiting_external) {
     // 外部入力待ちでは通常のBack/Exitを再び有効にする。
     if (pressed_edge & (1u << 8)) {
       cancel_learn(false);
@@ -15028,46 +17441,80 @@ static bool menu_handle_input(uint32_t pressed_edge)
   return true;
 }
 
+static bool finish_learn_target(int16_t target, const char* label)
+{
+  if (learn_session.phase() != learn_state_t::waiting_target || !midi_assign_target_valid(target)
+   || label == nullptr) { return false; }
+  if (!learn_session.selectTarget(M5.millis())) { return false; }
+  snprintf(learn_target_label, sizeof(learn_target_label), "%s", sampler_menu_text(label));
+  learn_target = target;
+  draw_learn_overlay();
+  return true;
+}
+
 static bool learn_capture_target(uint32_t pressed_edge)
 {
-  if (learn_state != learn_state_t::waiting_target || pressed_edge == 0) { return false; }
+  if (learn_session.phase() != learn_state_t::waiting_target || pressed_edge == 0) { return false; }
   namespace bb = kp::def::button_bitmask;
   for (int btn = 0; btn < 15; ++btn) {
     if (0 == (pressed_edge & (1u << btn))) { continue; }
     int pad = button_to_pad(btn);
     if (pad >= 0) {
-      snprintf(learn_target_label, sizeof(learn_target_label), "P%d", pad_display_number((uint8_t)pad));
-      learn_target = (int16_t)midi_assign_target_t::pad_base + pad;
+      char label[8];
+      snprintf(label, sizeof(label), "P%d", pad_display_number((uint8_t)pad));
+      return finish_learn_target((int16_t)midi_assign_target_t::pad_base + pad, label);
     } else {
       int fn = button_to_fn(btn);
       if (fn < 0) { continue; }
-      snprintf(learn_target_label, sizeof(learn_target_label), "Fn%d", fn + 1);
-      learn_target = (int16_t)midi_assign_target_t::fn_base + fn;
+      char label[8];
+      snprintf(label, sizeof(label), "Fn%d", fn + 1);
+      return finish_learn_target((int16_t)midi_assign_target_t::fn_base + fn, label);
     }
-    learn_state = learn_state_t::waiting_external;
-    learn_target_deadline_msec = M5.millis() + learn_target_timeout_ms;
-    draw_learn_overlay();
-    return true;
   }
   for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
     if (pressed_edge & (bb::SUB_1 << i)) {
-      snprintf(learn_target_label, sizeof(learn_target_label), "%s", mode_info[i].name);
-      learn_target = (int16_t)midi_assign_target_t::mode_base + i;
-      learn_state = learn_state_t::waiting_external;
-      learn_target_deadline_msec = M5.millis() + learn_target_timeout_ms;
-      draw_learn_overlay();
-      return true;
+      return finish_learn_target((int16_t)midi_assign_target_t::mode_base + i,
+                                 mode_info[i].name);
     }
   }
+  if (pressed_edge & bb::SIDE_1) {
+    return finish_learn_target((int16_t)midi_assign_target_t::side_left, "Side L");
+  }
+  if (pressed_edge & bb::SIDE_2) {
+    return finish_learn_target((int16_t)midi_assign_target_t::side_right, "Side R");
+  }
+  if (pressed_edge & bb::KNOB_L) {
+    return finish_learn_target((int16_t)midi_assign_target_t::lever_down, "Lever Down");
+  }
+  if (pressed_edge & bb::KNOB_R) {
+    return finish_learn_target((int16_t)midi_assign_target_t::lever_up, "Lever Up");
+  }
   if (pressed_edge & bb::ENC1_PUSH) {
-    snprintf(learn_target_label, sizeof(learn_target_label), "STOP ALL");
-    learn_target = (int16_t)midi_assign_target_t::stop_all;
-    learn_state = learn_state_t::waiting_external;
-    learn_target_deadline_msec = M5.millis() + learn_target_timeout_ms;
-    draw_learn_overlay();
-    return true;
+    return finish_learn_target((int16_t)midi_assign_target_t::dial_1_push, "Dial 1 Push");
+  }
+  if (pressed_edge & bb::ENC2_PUSH) {
+    return finish_learn_target((int16_t)midi_assign_target_t::dial_2_push, "Dial 2 Push");
   }
   return false;
+}
+
+static bool learn_capture_encoder_target(uint8_t encoder, int8_t raw_delta)
+{
+  if (learn_session.phase() != learn_state_t::waiting_target || encoder >= 3 || raw_delta == 0) {
+    return false;
+  }
+  static constexpr midi_assign_target_t left_targets[] = {
+    midi_assign_target_t::dial_1_left,
+    midi_assign_target_t::dial_2_left,
+    midi_assign_target_t::jog_left,
+  };
+  static constexpr midi_assign_target_t right_targets[] = {
+    midi_assign_target_t::dial_1_right,
+    midi_assign_target_t::dial_2_right,
+    midi_assign_target_t::jog_right,
+  };
+  const int16_t target = (int16_t)(raw_delta < 0 ? left_targets[encoder] : right_targets[encoder]);
+  return finish_learn_target(target, midi_assign_local_control_name(target));
 }
 
 static void update_midi_assign_count(void)
@@ -15134,10 +17581,10 @@ static void delete_selected_input_assignment(void)
 static void finish_learn_assign(const char* source_label, int16_t* assignment)
 {
   if (learn_target == (int16_t)midi_assign_target_t::none || assignment == nullptr) { return; }
+  if (!learn_session.selectSource(M5.millis())) { return; }
   *assignment = learn_target;
   update_midi_assign_count();
-  learn_state = learn_state_t::idle;
-  learn_target_deadline_msec = 0;
+  learn_session.cancel();
   menu_visible = true;
   menu_page = menu_page_t::input_assign;
   menu_cursor = 0;
@@ -15230,7 +17677,7 @@ static uint16_t sample_sustain_auto_release_ms(const sample_slot_t& slot,
                                                uint32_t sustain_start,
                                                uint32_t sustain_end)
 {
-  const uint16_t pitch_q8 = slot.samplerPlaybackPitchQ8();
+  const uint16_t pitch_q8 = sample_playback_pitch(slot);
   if (slot.sample_rate == 0 || pitch_q8 == 0 || sustain_end <= sustain_start) {
     return 0;
   }
@@ -15251,7 +17698,13 @@ static void process_assigned_input(int16_t target, bool pressed,
 {
   if (wifi_update_active || startup_update_check_active || startup_update_check_returning
    || wifi_file_server_qr_active) { return; }
-  if (target == (int16_t)midi_assign_target_t::none) { return; }
+  if (chop_prompt.active && (target < (int16_t)midi_assign_target_t::fn_base
+    || target >= (int16_t)midi_assign_target_t::fn_base + 3)) {
+    const int pad = target - (int16_t)midi_assign_target_t::pad_base;
+    if (!pressed && pad >= 0 && pad < (int)def::pad::pad_count) { pad_release(pad); }
+    return;
+  }
+  if (loop_clear_prompt.active || sample_mix_prompt.active() || source_save_active() || tempo_lock.active() || target == (int16_t)midi_assign_target_t::none) { return; }
   if (target >= (int16_t)midi_assign_target_t::pad_base
    && target < (int16_t)midi_assign_target_t::pad_base + (int)def::pad::pad_count) {
     int pad = target - (int16_t)midi_assign_target_t::pad_base;
@@ -15263,6 +17716,71 @@ static void process_assigned_input(int16_t target, bool pressed,
    && target < (int16_t)midi_assign_target_t::fn_base + 3) {
     handle_fn_button(target - (int16_t)midi_assign_target_t::fn_base, pressed);
     return;
+  }
+  if (midi_assign_target_is_local_control(target)) {
+    namespace bb = kp::def::button_bitmask;
+    switch ((midi_assign_target_t)target) {
+    case midi_assign_target_t::side_left:
+      if (!pressed && !menu_visible) { move_performance_page(-1); }
+      return;
+    case midi_assign_target_t::side_right:
+      if (pressed && menu_visible) {
+        assigned_menu_consumed_release_mask |= bb::SIDE_2;
+        if (web_manual_qr_active) { menu_back(); }
+        else { menu_close(); }
+      } else if (!pressed) {
+        const bool consumed = (assigned_menu_consumed_release_mask & bb::SIDE_2) != 0;
+        assigned_menu_consumed_release_mask &= ~bb::SIDE_2;
+        if (!consumed && !menu_visible) { move_performance_page(1); }
+      }
+      return;
+    case midi_assign_target_t::lever_down:
+    case midi_assign_target_t::lever_up: {
+      if (menu_visible) { return; }
+      const uint32_t mask = target == (int16_t)midi_assign_target_t::lever_down
+        ? bb::KNOB_L : bb::KNOB_R;
+      const bool was_held = (assigned_local_control_mask & mask) != 0;
+      if (pressed) { assigned_local_control_mask |= mask; }
+      else { assigned_local_control_mask &= ~mask; }
+      if (was_held != pressed && (prev_bitmask & mask) == 0) {
+        handle_performance_lever_control(mask, pressed);
+      }
+      return;
+    }
+    case midi_assign_target_t::dial_1_left:
+      if (pressed) { process_encoder_delta(0, -1); }
+      return;
+    case midi_assign_target_t::dial_1_right:
+      if (pressed) { process_encoder_delta(0, 1); }
+      return;
+    case midi_assign_target_t::dial_1_push:
+      if (pressed) {
+        stop_all_audio();
+        if (menu_visible) { menu_back(); }
+      }
+      return;
+    case midi_assign_target_t::dial_2_left:
+      if (pressed) { process_encoder_delta(1, -1); }
+      return;
+    case midi_assign_target_t::dial_2_right:
+      if (pressed) { process_encoder_delta(1, 1); }
+      return;
+    case midi_assign_target_t::dial_2_push:
+      if (pressed) {
+        if (web_manual_qr_active) { menu_back(); }
+        else if (page_selector_visible) { page_selector_confirm(); }
+        else if (menu_visible) { menu_select(); }
+        else { menu_open(); }
+      }
+      return;
+    case midi_assign_target_t::jog_left:
+      if (pressed) { process_encoder_delta(2, -1); }
+      return;
+    case midi_assign_target_t::jog_right:
+      if (pressed) { process_encoder_delta(2, 1); }
+      return;
+    default: return;
+    }
   }
   // モード切替とStop Allはノートオンだけで実行する。
   if (!pressed) { return; }
@@ -15279,14 +17797,21 @@ static void process_external_midi_note(uint8_t status, uint8_t note, uint8_t vel
   if (wifi_update_active || startup_update_check_active || startup_update_check_returning
    || wifi_file_server_qr_active) { return; }
   if (note >= 128) { return; }
-  if (learn_state == learn_state_t::waiting_external) {
-    if (velocity != 0) { capture_midi_learn(note); }
+  if (learn_note_gate.consume(status, note, velocity,
+                              learn_session.phase() == learn_state_t::waiting_external)) {
+    if (learn_session.phase() == learn_state_t::waiting_external
+     && kp::input_learn_note_gate_t::isNoteOn(status, velocity)) { capture_midi_learn(note); }
     return;
   }
-  if (menu_visible) { return; }
-
   const int16_t target = midi_note_assign[note];
   const bool note_on = (status & 0xF0) == 0x90 && velocity != 0;
+  if (menu_visible) {
+    if (midi_note_action != midi_note_action_t::play
+     && midi_assign_target_is_local_control(target)) {
+      process_assigned_input(target, note_on, velocity);
+    }
+    return;
+  }
   // Auto: Assign済みだけ操作、未Assignは演奏。
   // Play: Assignを無視し、全Noteを演奏。
   // Control: Note音を出さず、Assign済みだけ操作。
@@ -15381,11 +17906,14 @@ static void process_external_midi_cc(uint8_t controller, uint8_t value)
 {
   if (wifi_update_active || startup_update_check_active || startup_update_check_returning
    || wifi_file_server_qr_active || controller >= 128) { return; }
-  if (learn_state == learn_state_t::waiting_external) {
+  if (learn_session.phase() == learn_state_t::waiting_external) {
     if (value != 0) { capture_midi_cc_learn(controller); }
     return;
   }
-  if (!menu_visible) { process_assigned_input(midi_cc_assign[controller], value != 0); }
+  const int16_t target = midi_cc_assign[controller];
+  if (!menu_visible || midi_assign_target_is_local_control(target)) {
+    process_assigned_input(target, value != 0);
+  }
 }
 
 static void process_external_midi_input(uint8_t message_budget = 12)
@@ -15397,6 +17925,7 @@ static void process_external_midi_input(uint8_t message_budget = 12)
   while (processed < message_budget && M5.micros() - started_usec < 500
       && midi.popMessage(&message)) {
     ++processed;
+    if (loop_clear_prompt.active || sample_mix_prompt.active() || source_save_active() || tempo_lock.active()) { continue; }
     if (message.type == kp::system_registry_t::reg_midi_input_t::NOTE_MESSAGE) {
       process_external_midi_note(message.status, message.number, message.value);
     } else if (message.type == kp::system_registry_t::reg_midi_input_t::CC_MESSAGE) {
@@ -15424,17 +17953,23 @@ static void process_external_button_input(void)
     while (pressed_edge) {
       uint8_t button = __builtin_ctz(pressed_edge);
       pressed_edge &= pressed_edge - 1;
-      if (learn_state == learn_state_t::waiting_external) {
+      if (learn_session.phase() == learn_state_t::waiting_external) {
         capture_external_button_learn(button);
-      } else if (!menu_visible) {
-        process_assigned_input(external_button_assign[button], true);
+      } else {
+        const int16_t target = external_button_assign[button];
+        if (!menu_visible || midi_assign_target_is_local_control(target)) {
+          process_assigned_input(target, true);
+        }
       }
     }
-    if (learn_state != learn_state_t::waiting_external && !menu_visible) {
+    if (learn_session.phase() != learn_state_t::waiting_external) {
       while (released_edge) {
         uint8_t button = __builtin_ctz(released_edge);
         released_edge &= released_edge - 1;
-        process_assigned_input(external_button_assign[button], false);
+        const int16_t target = external_button_assign[button];
+        if (!menu_visible || midi_assign_target_is_local_control(target)) {
+          process_assigned_input(target, false);
+        }
       }
     }
   }
@@ -15448,10 +17983,13 @@ static void process_usb_keyboard_input(void)
     if (!usb_keyboard_enabled || wifi_update_active || startup_update_check_active
      || startup_update_check_returning
      || wifi_file_server_qr_active) { continue; }
-    if (learn_state == learn_state_t::waiting_external) {
+    if (learn_session.phase() == learn_state_t::waiting_external) {
       if (pressed) { capture_usb_keyboard_learn(key); }
-    } else if (!menu_visible) {
-      process_assigned_input(usb_keyboard_assign[key], pressed);
+    } else {
+      const int16_t target = usb_keyboard_assign[key];
+      if (!menu_visible || midi_assign_target_is_local_control(target)) {
+        process_assigned_input(target, pressed);
+      }
     }
   }
 }
@@ -15464,10 +18002,13 @@ static void process_usb_gamepad_input(void)
     if (!usb_gamepad_enabled || wifi_update_active || startup_update_check_active
      || startup_update_check_returning
      || wifi_file_server_qr_active) { continue; }
-    if (learn_state == learn_state_t::waiting_external) {
+    if (learn_session.phase() == learn_state_t::waiting_external) {
       if (pressed) { capture_usb_gamepad_learn(code); }
-    } else if (!menu_visible) {
-      process_assigned_input(usb_gamepad_assign[code], pressed);
+    } else {
+      const int16_t target = usb_gamepad_assign[code];
+      if (!menu_visible || midi_assign_target_is_local_control(target)) {
+        process_assigned_input(target, pressed);
+      }
     }
   }
 }
@@ -15552,6 +18093,7 @@ static void restore_internal_mic_resources(void)
 static int16_t* alloc_recording_buffer(uint32_t required_frames = recording_buffer_frames)
 {
   required_frames = std::min<uint32_t>(required_frames, recording_buffer_frames);
+  if (required_frames == 0) { return nullptr; }
   if (recording_buffer != nullptr
    && recording_buffer_capacity_frames >= required_frames) {
     return recording_buffer;
@@ -15589,7 +18131,28 @@ static uint32_t recording_max_frames(void)
 {
   const uint32_t max_seconds = recording_target_page == performance_page_t::drum
     ? beat_pool_t::max_sample_sec : sampler_pool_t::max_sample_sec;
-  return recording_sample_rate_current * max_seconds;
+  uint32_t frames = recording_sample_rate_current * max_seconds;
+  // Once allocated, this capacity stays fixed for the whole take. Rechecking
+  // free PSRAM would count the take's own buffer and shorten it mid-recording.
+  if (recording_buffer) {
+    return std::min<uint32_t>(frames, recording_buffer_capacity_frames);
+  }
+  if (recording_target_page != performance_page_t::drum) {
+    // Audio Beat and Sample assets share one 5 MiB resident PCM allowance.
+    frames = std::min<uint32_t>(frames, sampler_pool_t::freeBytes() / sizeof(int16_t));
+  }
+#if !defined(M5UNIFIED_PC_BUILD)
+  static constexpr size_t psram_reserve = 384 * 1024;
+  const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  const size_t available = std::min<size_t>(
+    heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+    free_psram > psram_reserve ? free_psram - psram_reserve : 0);
+  frames = std::min<uint32_t>(frames, available / sizeof(int16_t));
+#endif
+  // Automatic input detection needs a 200 ms probe, and Mic_Class needs two
+  // queued destinations. A smaller take would fail after starting capture.
+  return frames >= std::max(recording_chunk_frames * 2u, external_probe_frames)
+    ? frames : 0;
 }
 
 struct auto_crop_result_t {
@@ -15855,7 +18418,8 @@ static void loop_remove_page_pad_events(performance_page_t page, int pad)
     loop_events_guard_t guard;
     loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
       [page, pad](const loop_event_t& e) {
-        return e.page == page && !loop_event_is_pitch_bend(e.type) && e.pad == (uint8_t)pad;
+        return e.page == page && !is_part_pattern_event(e)
+            && !loop_event_is_pitch_bend(e.type) && e.pad == (uint8_t)pad;
       }), loop_events.end());
   }
   loop_mute(page, (uint8_t)pad) = false;
@@ -15901,6 +18465,7 @@ static void loop_clear_page_events(performance_page_t page)
     pitch_bend_record_layer[(uint8_t)page] = 0;
   }
   loop_undo_history[(uint8_t)page].clear();
+  if (loop_length_fixed && !audio_beat.isValid()) { loop_reset_recording_state_if_empty(); }
   invalidate_loop_timeline_cache();
   request_wave_draw();
   request_all_fn_draw();
@@ -15913,7 +18478,6 @@ static void loop_remove_pad_events(int pad)
 
 static void loop_reset_recording_state(void)
 {
-  const bool was_loop_playing = loop_playing;
   {
     loop_events_guard_t guard;
     loop_events.clear();
@@ -15922,9 +18486,10 @@ static void loop_reset_recording_state(void)
   std::fill(pitch_bend_record_layer,
             pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
   loop_playing = false;
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
   music_loop_sync_active = false;
   music_loop_sync_last_pos_ms = 0;
-  if (was_loop_playing) { reset_mixer_mix(); }
   loop_prev_pos_ms = 0;
   loop_start_msec = M5.millis();
   loop_capture_zero_until_msec = 0;
@@ -15938,7 +18503,7 @@ static void loop_reset_recording_state(void)
     loop_length_msec = loop_default_length_ms;
   }
   loop_layer_seq = 1;
-  std::fill(loop_page_mute, loop_page_mute + (uint8_t)performance_page_t::max, false);
+  std::fill(loop_part_mute, loop_part_mute + (uint8_t)performance_page_t::max, false);
   for (int i = 0; i < (int)def::pad::pad_count; ++i) {
     for (uint8_t page = 0; page < (uint8_t)performance_page_t::max; ++page) {
       loop_pad_mute[page][i] = false;
@@ -15964,9 +18529,20 @@ static void loop_reset_recording_state(void)
             synth_live_release_pending_mask + (uint8_t)performance_page_t::max, 0);
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
   invalidate_loop_timeline_cache();
+}
+
+static void reset_empty_pattern_metadata()
+{
+  if (beat_format != beat_format_t::pattern) { return; }
+  snprintf(beat_name, sizeof(beat_name), "NEW PATTERN");
+  beat_pattern_base_length_msec = 0;
+  beat_tempo_bpm_x2 = beat_tempo_reference_bpm_x2 = 0;
+  beat_tempo_reference_base_length_msec = 0;
+  audio_beat.loop_repeats = 1;
 }
 
 static void loop_reset_recording_state_if_empty(void)
@@ -15979,50 +18555,11 @@ static void loop_reset_recording_state_if_empty(void)
     return;
   }
 
+  if (loop_length_fixed) { reset_empty_pattern_metadata(); }
   // A completely empty pattern has no length. This single reset path is used
   // by per-Pad delete, part clear and menu Clear Pattern, so the next hit
   // always starts a new capture consistently.
   loop_reset_recording_state();
-}
-
-static void clear_rec_data(void)
-{
-  // Beat is a source part, not recorded performance data. Preserve its Audio
-  // buffer or layer-0 Pattern events and the selected drum Kit while removing
-  // every user-recorded layer from Sampler/Bass/Melody/Chord/Beat.
-  std::vector<loop_event_t> beat_pattern_events;
-  if (beat_format == beat_format_t::pattern) {
-    loop_events_guard_t guard;
-    beat_pattern_events.reserve(loop_events.size());
-    for (const auto& event : loop_events) {
-      if (event.page == performance_page_t::drum && event.layer == 0) {
-        beat_pattern_events.push_back(event);
-      }
-    }
-  }
-
-  loop_reset_recording_state();
-  if (beat_format == beat_format_t::pattern) {
-    bool has_pattern_events = false;
-    {
-      loop_events_guard_t guard;
-      loop_events = std::move(beat_pattern_events);
-      has_pattern_events = !loop_events.empty();
-    }
-    const uint8_t repeats = std::max<uint8_t>(1, audio_beat.loop_repeats);
-    if (beat_pattern_base_length_msec != 0 && has_pattern_events) {
-      loop_length_msec = beat_pattern_base_length_msec * repeats;
-      loop_length_fixed = true;
-      auto_configure_loop_grid(loop_length_msec);
-    } else {
-      loop_length_msec = loop_default_length_ms;
-      loop_length_fixed = false;
-    }
-    sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
-  }
-  advance_loop_events_revision();
-  invalidate_loop_timeline_cache();
-  save_resume_kit();
 }
 
 static bool looks_like_external_input(const int16_t* data, uint32_t frames)
@@ -16322,6 +18859,17 @@ static bool begin_recording_standby(void)
   if (recording_standby_active) { return true; }
   cancel_recording_standby();
   recording_prepare_error = recording_prepare_error_t::none;
+#if !defined (M5UNIFIED_PC_BUILD)
+  // A just-cancelled Mic session may have queued an asynchronous codec
+  // restore. Let it finish before the next session configures the same codec.
+  const uint32_t restore_wait_started = M5.millis();
+  while (task_i2c.audioCodecRestorePending()
+      && M5.millis() - restore_wait_started < 120u) { M5.delay(1); }
+  if (task_i2c.audioCodecRestorePending()) {
+    recording_prepare_error = recording_prepare_error_t::mic_begin;
+    return false;
+  }
+#endif
 
   // Standby only needs scratch space for input-source probing and the one-time
   // mic warm-up. PCM destined for the Pad begins directly in its final buffer
@@ -16347,6 +18895,7 @@ static bool begin_recording_standby(void)
   // direct-recording path: silence every voice before touching either input.
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   recording_standby_output_guarded = true;
@@ -16493,6 +19042,7 @@ static bool commit_recording_standby(int pad)
   release_recording_standby_ring();
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   if (recording_source == recording_source_t::external_input) {
@@ -16529,7 +19079,10 @@ static void start_pad_recording(int pad)
     compact_sample_assets_now(false);
     stopped_for_compaction = true;
   }
-  int16_t* buf = alloc_recording_buffer();
+  // Auto input may select the 48 kHz external path; size for that case first.
+  recording_sample_rate_current = recording_source_mode == recording_source_mode_t::internal_mic
+    ? recording_internal_sample_rate : recording_external_sample_rate;
+  int16_t* buf = alloc_recording_buffer(recording_max_frames());
   if (buf == nullptr) {
     if (stopped_for_compaction) { schedule_internal_synth_restore(); }
     show_status_message("NOT ENOUGH SAMPLE SPACE", 1800, false);
@@ -16538,6 +19091,7 @@ static void start_pad_recording(int pad)
 
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   recording_source = recording_source_t::internal_mic;
@@ -16568,7 +19122,7 @@ static void start_pad_recording(int pad)
   } else if (recording_source_mode == recording_source_mode_t::automatic) {
     uint32_t external_frames = 0;
     if (set_external_input_enabled(true)) {
-      external_frames = probe_external_input(recording_buffer, recording_buffer_frames);
+      external_frames = probe_external_input(recording_buffer, recording_buffer_capacity_frames);
     }
     if (looks_like_external_input(recording_buffer, external_frames)) {
       recording_source = recording_source_t::external_input;
@@ -16700,6 +19254,7 @@ static void finish_pad_recording(void)
   int pad = recording_pad;
   const performance_page_t target_page = recording_target_page;
   recording_pad = -1;
+  recording_via_fn1 = false;
   recording_processing_static_drawn = false;
   recording_processing_frame = 0;
   draw_recording_processing_frame("FINALIZING");
@@ -16846,17 +19401,9 @@ static void finish_pad_recording(void)
       // tap is an audition just like every other Pad, rather than dropping
       // the player straight into an editor while the recording result is
       // still being heard and assessed.
-      if (synth_sound_surface_active()) {
-        arm_synth_sound_pad((uint8_t)pad);
-        char ready[32];
-        snprintf(ready, sizeof(ready), "SAMPLE READY: P%u",
-                 (unsigned)pad_display_number((uint8_t)pad));
-        show_status_message(ready, 1200, false);
-      } else {
-        sample_edit_armed_pad = -1;
-        sample_edit_pending_pad = -1;
-        show_status_message("SAMPLE SAVED", 1600, false);
-      }
+      sample_edit_armed_pad = -1;
+      sample_edit_pending_pad = -1;
+      show_status_message("SAMPLE SAVED", 1600, false);
     }
   }
 
@@ -16891,7 +19438,7 @@ static void preview_edit_pad(void)
                           slot.loop_enabled && slot.loop_whole_sample,
                           slot.reverse,
                           mixer_scaled_volume_q8(mixer_part_t::beat, slot.volume_q8),
-                          slot.samplerPlaybackPitchQ8());
+                          sample_playback_pitch(slot));
   } else {
     play_sample_once(edit_pad);
   }
@@ -16899,6 +19446,7 @@ static void preview_edit_pad(void)
 
 static bool stop_edit_preview_if_playing(void)
 {
+  if (cancel_pitch_preview()) { return true; }
   if (edit_pad < 0 || edit_pad >= (int)def::pad::pad_count) { return false; }
   const bool playing = sampler_audio_t::isPlaying((uint8_t)edit_pad)
                     || sample_grid_loop_active[edit_pad]
@@ -16927,6 +19475,9 @@ static void preview_edit_transport(bool press)
   uint16_t sustain_crossfade = 0;
   const bool sustain = synth_sustain_parameters(slot, slot.playStart(),
     &sustain_start, &sustain_end, &sustain_crossfade);
+  if (!press && (slot.hold_enabled || (edit_synth_page && sustain)) && cancel_pitch_preview()) {
+    return;
+  }
   // SYNTH is a sound-design audition: holding the speaker always exposes the
   // Sustain section, and releasing it always demonstrates Release. Outside
   // this sub-page the preview continues to reproduce the Pad's Hold/Repeat
@@ -16952,10 +19503,18 @@ static void preview_edit_transport(bool press)
                             slot.playFrames(), slot.sample_rate, whole_loop,
                             slot.reverse,
                             mixer_scaled_volume_q8(mixer_part_t::beat, slot.volume_q8),
-                            slot.samplerPlaybackPitchQ8());
+                            sample_playback_pitch(slot));
       edit_beat_preview_repeat_active = slot.loop_enabled && !slot.loop_whole_sample;
       edit_beat_preview_next_msec = edit_beat_preview_repeat_active
         ? M5.millis() + sample_loop_interval_ms(slot) : 0;
+    } else if (edit_timing_page && edit_param == 14 && slot.beatAnchorValid()
+            && slot.beat_anchor_frame > edit_preview_source_start) {
+      // Audition the attack once, without re-entering the pre-roll on Repeat.
+      // The voice cursor already includes the offset within the full trim range.
+      stop_sample_grid_loop(edit_pad, false);
+      sample_voice_live[edit_pad] = true;
+      sample_sounding_layer[edit_pad] = 0;
+      play_sample_once(edit_pad, slot.beat_anchor_frame - edit_preview_source_start);
     } else {
       trigger_pad(edit_pad);
     }
@@ -16995,7 +19554,7 @@ static void service_edit_beat_preview(uint32_t now)
   sampler_audio_t::play((uint8_t)edit_pad, slot.pcm + slot.playStart(),
                         slot.playFrames(), slot.sample_rate, false, slot.reverse,
                         mixer_scaled_volume_q8(mixer_part_t::beat, slot.volume_q8),
-                        slot.samplerPlaybackPitchQ8());
+                        sample_playback_pitch(slot));
   edit_beat_preview_next_msec = now + sample_loop_interval_ms(slot);
 }
 
@@ -17020,7 +19579,7 @@ static bool mark_edit_trim_from_preview(uint8_t parameter)
     return false;
   }
   const uint32_t source_span = edit_preview_source_end - edit_preview_source_start;
-  const uint32_t local = std::min<uint32_t>(frame, source_span - 1);
+  const uint32_t local = std::min<uint32_t>(stretch::map_frame(frame, voice_frames, source_span), source_span - 1);
   uint32_t source_frame = edit_preview_source_reverse
     ? edit_preview_source_end - 1 - local
     : edit_preview_source_start + local;
@@ -17048,6 +19607,47 @@ static bool mark_edit_trim_from_preview(uint8_t parameter)
   edit_notice = edit_notice_t::none;
   edit_notice_until_msec = 0;
   invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
+  invalidate_loop_timeline_cache();
+  request_wave_draw();
+  request_grid_draw();
+  return true;
+}
+
+static bool mark_edit_beat_anchor_from_preview(void)
+{
+  if (!edit_preview_transport_active || edit_pad < 0
+   || edit_pad >= (int)def::pad::pad_count || edit_synth_page || edit_chop_page
+   || edit_source_page == performance_page_t::drum) {
+    return false;
+  }
+
+  uint32_t frame = 0;
+  uint32_t voice_frames = 0;
+  if (!sampler_audio_t::getPlaybackPosition((uint8_t)edit_pad, &frame, &voice_frames)
+   || voice_frames == 0) {
+    edit_preview_transport_active = false;
+    return false;
+  }
+
+  auto& slot = edit_sample_slot();
+  if (!slot.isValid() || edit_preview_source_end <= edit_preview_source_start) {
+    return false;
+  }
+  const uint32_t source_span = edit_preview_source_end - edit_preview_source_start;
+  const uint32_t local = std::min<uint32_t>(stretch::map_frame(frame, voice_frames, source_span), source_span - 1);
+  const uint32_t source_frame = edit_preview_source_reverse
+    ? edit_preview_source_end - 1 - local
+    : edit_preview_source_start + local;
+  slot.beat_anchor_enabled = true;
+  slot.beat_anchor_frame = std::clamp<uint32_t>(
+    source_frame, slot.playStart(), slot.playEnd() - 1);
+  edit_param = 14;
+  edit_value_activity_until = M5.millis() + 1000;
+  edit_value_compact_visible = true;
+  edit_notice = edit_notice_t::none;
+  edit_notice_until_msec = 0;
+  invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
+  invalidate_loop_timeline_cache();
   request_wave_draw();
   request_grid_draw();
   return true;
@@ -17060,6 +19660,14 @@ static void request_edit_target_draw(void)
   request_wave_draw();
   for (int i = 0; i < (int)def::pad::pad_count; ++i) { request_pad_draw(i); }
   request_all_fn_draw();
+}
+
+static void refresh_edit_slice_waveforms()
+{
+  for (uint8_t i = 0; i < def::pad::pad_count; ++i) {
+    if (edit_slice_wave_dirty & (1u << i)) { sampler_pool_t::refreshWaveform(i); }
+  }
+  edit_slice_wave_dirty = 0;
 }
 
 static void update_sustain_after_trim(uint8_t pad)
@@ -17127,6 +19735,9 @@ static void enter_edit(int pad)
   auto& requested = source_page == performance_page_t::drum
     ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
   if (!requested.isValid()) { return; }
+  // Sample editing owns the preview transport. Stop the Rec Loop first so
+  // its events and Beat cannot compete with waveform audition or Synth edits.
+  if (loop_playing) { loop_toggle_play(); }
   // The second tap changes the Pad from audition to editing. Silence the
   // audition before the editor cursor starts using the same voice.
   stop_sample_page_audition();
@@ -17146,11 +19757,22 @@ static void enter_edit(int pad)
     }
     update_sustain_after_trim((uint8_t)old);
   }
+  edit_trim_zoom = false;
+  edit_slice_wave_pcm = nullptr;
   edit_pad = pad;
+  edit_original_pitch = requested.pitch_q8;
+  pitch_preview = pitch_preview_t::idle;
   edit_source_page = source_page;
   edit_preview_transport_active = false;
+  if (old != pad || source_page == performance_page_t::drum) {
+    if (edit_timing_page) { edit_param = edit_param_volume; }
+    edit_timing_page = false;
+    edit_slice_preview_start = UINT32_MAX;
+    refresh_edit_slice_waveforms();
+  }
   if (old < 0) {
-    edit_param = 0;
+    edit_value_compact_visible = false;
+    edit_param = edit_param_volume;
     edit_synth_page = false;
     edit_chop_page = false;
   }
@@ -17159,7 +19781,7 @@ static void enter_edit(int pad)
     edit_synth_page = false;
     edit_chop_page = false;
     if (chop_edit_parameter_locked(requested, edit_param)) {
-      edit_param = 2;  // Volume is the safest useful default for a Slice.
+      edit_param = edit_param_volume;
     }
   }
   edit_chop_preview_plan_valid = false;
@@ -17214,15 +19836,24 @@ static void exit_edit(bool show_processing)
 {
   int old = edit_pad;
   const performance_page_t old_page = edit_source_page;
+  // Mode and part shortcuts can dismiss EDIT without an explicit Fn action.
+  // Discard an unconfirmed pitch instead of starting a render on exit.
+  if (old >= 0 && old_page == performance_page_t::sample
+   && pitch_needs_source_save(sampler_pool_t::slot[old], edit_original_pitch)) {
+    sampler_pool_t::slot[old].pitch_q8 = edit_original_pitch;
+  }
   const bool needs_analysis = old >= 0 && old_page != performance_page_t::drum
                            && edit_trim_changed && !loop_playing;
   const bool owns_processing = show_processing && needs_analysis && !processing_screen_visible;
   if (owns_processing) { begin_edit_processing("ANALYZING"); }
+  refresh_edit_slice_waveforms();
+  edit_slice_preview_start = UINT32_MAX;
   if (edit_chop_tap_cut_active && old >= 0) { sampler_audio_t::stop((uint8_t)old); }
   edit_trim_reset_control_pad = -1;
   edit_trim_reset_done = false;
   cancel_hold_progress(hold_progress_kind_t::edit_trim_reset);
   edit_pad = -1;
+  pitch_preview = pitch_preview_t::idle;
   edit_preview_transport_active = false;
   edit_beat_preview_repeat_active = false;
   edit_beat_preview_next_msec = 0;
@@ -17235,6 +19866,9 @@ static void exit_edit(bool show_processing)
   edit_trim_changed = false;
   edit_synth_page = false;
   edit_chop_page = false;
+  chop_prompt = {};
+  cancel_hold_progress(hold_progress_kind_t::chop_overwrite);
+  edit_timing_page = false;
   edit_chop_preview_plan_valid = false;
   edit_chop_preview_count = 0;
   edit_chop_preview_index = 0;
@@ -17255,9 +19889,13 @@ static void exit_edit(bool show_processing)
 static void edit_value_add(int diff)
 {
   if (edit_pad < 0 || edit_pad >= (int)def::pad::pad_count) { return; }
-  if (edit_chop_page) { return; }
+  if (edit_chop_page || edit_param == edit_param_beat_sync || edit_param == edit_param_speed) { return; }
   auto& slot = edit_sample_slot();
   if (!slot.isValid()) { return; }
+  if (edit_timing_page && (edit_param == edit_param_slice_start || edit_param == edit_param_slice_end)) {
+    adjust_chop_edit_edge(diff);
+    return;
+  }
   if (chop_edit_parameter_locked(slot, edit_param)) {
     slot.choke_enabled = true;
     edit_notice = edit_notice_t::chop_timing_locked;
@@ -17314,6 +19952,7 @@ static void edit_value_add(int diff)
       // Reverse and a forward sustain loop are intentionally exclusive.
       slot.synth_sustain_mode = sample_sustain_mode_t::off;
     }
+    if (edit_param == 6) { invalidate_loop_timeline_cache(); }
     request_wave_draw();
     request_grid_draw();
     return;
@@ -17323,6 +19962,32 @@ static void edit_value_add(int diff)
     if (edit_source_page == performance_page_t::drum) {
       beat_pad_overlap[edit_pad] = !slot.choke_enabled;
     }
+    request_wave_draw();
+    request_grid_draw();
+    return;
+  }
+  if (edit_param == 14) {
+    const uint32_t start = slot.playStart();
+    const uint32_t end = slot.playEnd();
+    if (end <= start) { return; }
+    const int64_t step = std::max<uint32_t>(1, slot.sample_rate / 1000u); // 1ms
+    if (!slot.beat_anchor_enabled) {
+      if (diff <= 0) { return; }
+      slot.beat_anchor_enabled = true;
+      slot.beat_anchor_frame = (uint32_t)std::min<int64_t>(
+        end - 1, (int64_t)start + (int64_t)(diff - 1) * step);
+    } else {
+      const uint32_t current = std::clamp<uint32_t>(
+        slot.beat_anchor_frame, start, end - 1);
+      const int64_t next = (int64_t)current + (int64_t)diff * step;
+      if (next < (int64_t)start) {
+        slot.beat_anchor_enabled = false;
+        slot.beat_anchor_frame = start;
+      } else {
+        slot.beat_anchor_frame = (uint32_t)std::min<int64_t>(next, end - 1);
+      }
+    }
+    invalidate_loop_timeline_cache();
     request_wave_draw();
     request_grid_draw();
     return;
@@ -17360,10 +20025,14 @@ static void edit_value_add(int diff)
     return;
   }
   if (edit_param == 3) {
-    int value = (int)slot.pitch_q8 + diff * 13; // 約5%
-    if (value < 128) { value = 128; }
-    if (value > 512) { value = 512; }
-    slot.pitch_q8 = (uint16_t)value;
+    const auto pitch = sampler_pitch::step_edit_pitch_q8(slot.pitch_q8, diff);
+    if (pitch == slot.pitch_q8) { return; }
+    slot.pitch_q8 = pitch;
+    if (edit_source_page == performance_page_t::sample) {
+      if (edit_preview_transport_active) { stop_edit_preview_if_playing(); }
+      stretch_preferred_pad = edit_pad;
+      pitch_preview = pitch_preview_t::deferred;
+    }
     request_wave_draw();
     request_pad_draw(edit_pad);
     return;
@@ -17427,6 +20096,11 @@ static void edit_value_add(int diff)
   if (edit_param == 13) {
     set_sample_synth_tune(slot, (int16_t)std::clamp<int>(
       (int)slot.synth_tune_cents + diff, -100, 100));
+    if (edit_source_page != performance_page_t::drum
+     && sampler_audio_t::isPlaying((uint8_t)edit_pad)) {
+      sampler_audio_t::setVoicePitchScaleQ12((uint8_t)edit_pad,
+                                              sample_synth_pitch_scale_q12(slot));
+    }
     request_wave_draw();
     return;
   }
@@ -17452,6 +20126,7 @@ static void edit_value_add(int diff)
   uint32_t min_frames = std::min<uint32_t>(256, slot.frames);
   uint32_t start = slot.playStart();
   uint32_t end = slot.playEnd();
+  edit_trim_zoom = true;
   if (edit_param == 0) {
     int64_t next = (int64_t)start + delta;
     if (next < 0) { next = 0; }
@@ -17464,6 +20139,7 @@ static void edit_value_add(int diff)
     slot.end_frame = (uint32_t)next;
   }
   edit_trim_changed = true;
+  invalidate_loop_timeline_cache();
   request_wave_draw();
 }
 
@@ -17475,6 +20151,8 @@ static void show_edit_notice(edit_notice_t notice, uint32_t duration_msec)
   request_wave_draw();
 }
 
+static bool prepare_pad_edit_audio(uint8_t pad);
+
 static void commit_edit(void)
 {
   const int pad = edit_pad;
@@ -17483,6 +20161,13 @@ static void commit_edit(void)
                       && (page == performance_page_t::drum
                         ? beat_pool_t::slot[pad].isValid()
                         : sampler_pool_t::slot[pad].isValid());
+  if (valid_pad && page == performance_page_t::sample) {
+    const auto& slot = sampler_pool_t::slot[pad];
+    const auto* render = slot.renderAsset();
+    const bool pending = render && render->stretch_position < render->stretched_frames;
+    if ((slot.isChopSlice() || slot.speed_percent != 100 || pending)
+     && !prepare_pad_edit_audio((uint8_t)pad)) { return; }
+  }
   const bool save_now = valid_pad && !loop_playing;
   const bool analyze_now = valid_pad && page != performance_page_t::drum
                         && edit_trim_changed && !loop_playing;
@@ -17490,6 +20175,7 @@ static void commit_edit(void)
   if (owns_processing) { begin_edit_processing(analyze_now ? "ANALYZING" : "SAVING"); }
 
   exit_edit(false);
+  bool saved = true;
   if (valid_pad) {
     if (loop_playing) {
       // SD writes can block for milliseconds. Preserve the performance first
@@ -17498,10 +20184,350 @@ static void commit_edit(void)
       session_save_pending_page = page;
     } else {
       if (owns_processing) { update_edit_processing("SAVING"); }
-      if (save_session_sound_pad(page, (uint8_t)pad)) { save_resume_kit(); }
+      saved = save_session_sound_pad(page, (uint8_t)pad) && save_resume_kit();
     }
   }
   if (owns_processing) { finish_edit_processing(); }
+  if (!saved) { show_status_message("Sample save failed", 2000, true); }
+}
+
+// Free obsolete buffers together. Return a resumable job for the idle worker.
+static int retire_stale_stretches(uint32_t bpm, bool audition)
+{
+  int selected = -1;
+  int16_t* retired[2 * def::pad::pad_count];
+  unsigned retired_count = 0;
+  auto retire = [&](sample_asset_t& asset) {
+    retired[retired_count++] = asset.stretched;
+    asset.stretched = nullptr;
+    asset.stretched_frames = asset.stretch_position = 0;
+  };
+  for (int pad = 0; pad < def::pad::pad_count; ++pad) {
+    const auto& slot = sampler_pool_t::slot[pad];
+    if (!tempo_lock.active() && pad == edit_pad && pitch_preview == pitch_preview_t::deferred) { continue; }
+    auto& local = slot.slice_render;
+    if (local.stretched && (!slot.privateRender() || !slot.renderRangeMatches()
+        || local.stretched_frames != stretch_target_frames(slot, bpm))) {
+      retire(local);
+      local = {};
+    }
+    auto* asset = slot.asset;
+    if (!asset) { continue; }
+    if (asset->stretched) {
+      const auto uses_render = [&](const sample_slot_t& other) {
+        return other.renderAsset() == asset && asset->stretched_frames == stretch_target_frames(other, bpm);
+      };
+      if (!uses_render(slot) && (asset->references <= 1 ||
+          !std::any_of(std::begin(sampler_pool_t::slot), std::end(sampler_pool_t::slot), uses_render))) {
+        retire(*asset);
+      }
+    }
+    const auto* render = slot.renderAsset();
+    if ((!audition || pad == edit_pad) && render->stretched
+     && render->stretch_position < render->stretched_frames
+     && render->stretched_frames == stretch_target_frames(slot, bpm)) { selected = pad; }
+  }
+  if (retired_count) {
+    // Allow the last audio block to finish once for the whole batch.
+    M5.delay(8);
+    for (unsigned i = 0; i < retired_count; ++i) { free(retired[i]); }
+  }
+  return selected;
+}
+
+static bool allocate_stretch(const sample_slot_t& slot, uint32_t length, bool audition)
+{
+  const size_t bytes = length * sizeof(int16_t);
+  if (bytes > sampler_pool_t::freeBytes()) { return false; }
+  if (!audition && !slot.isChopSlice() && slot.pitch_q8 == 256 && slot.speed_percent == 100
+   && slot.file_path[0] == '/' && (!kp::storage_sd.isMounted()
+      || kp::storage_sd.getFileSize(slot.file_path) <= 0)) { return false; }
+  auto& asset = *slot.renderAsset();
+  if (slot.privateRender()) {
+    asset.pcm = slot.pcm;
+    asset.frames = slot.frames;
+  }
+  asset.stretched = (int16_t*)temp_alloc(bytes);
+  if (!asset.stretched) { return false; }
+  asset.stretched_frames = length;
+  asset.stretch_position = 0;
+  return true;
+}
+
+// Reserve the new render before accepting a Time edit. Only the private
+// buffer (or an exclusively owned source render) can be reclaimed here.
+// Keep the old allocation alive until the replacement succeeds.
+static bool reserve_time_render(sample_slot_t& slot, uint32_t bpm)
+{
+  const uint32_t length = stretch_target_frames(slot, bpm);
+  if (!length) { return slot.speed_percent == 100; }
+  if (length == slot.renderSourceFrames()) { return true; }
+  auto& render = *slot.renderAsset();
+  if (render.stretched && slot.renderRangeMatches() && render.stretched_frames == length) { return true; }
+  if (render.stretched && !slot.privateRender() && render.references > 1) { return false; }
+  const auto previous = render;
+  render.stretched = nullptr;
+  render.stretch_position = render.stretched_frames = 0;
+  if (!allocate_stretch(slot, length, true)) {
+    render = previous;
+    return false;
+  }
+  if (previous.stretched) {
+    M5.delay(8);  // Let the last stopped preview block finish reading.
+    free(previous.stretched);
+  }
+  return true;
+}
+
+static bool render_stretch_step(const sample_slot_t& slot)
+{
+  auto& asset = *slot.renderAsset();
+  asset.stretch_position = stretch::render_hop(asset.pcm, asset.frames, slot.sample_rate,
+    asset.stretched, asset.stretched_frames, asset.stretch_position);
+  if (asset.stretch_position != asset.stretched_frames) { return false; }
+  if (slot.isChopSlice() || slot.speed_percent != 100) {
+    // The source-frame pre-roll changes only once the new view is audible.
+    advance_loop_events_revision();
+    invalidate_loop_timeline_cache();
+  }
+  return true;
+}
+
+// Complete an edit before the first performance trigger. A newly cloned
+// pad has no active readers; an edited slice is stopped before this call.
+static bool finish_pad_render(const sample_slot_t& slot, uint32_t bpm)
+{
+  const uint32_t length = stretch_target_frames(slot, bpm);
+  if (!length || stretch_ready(slot, bpm)) { return true; }
+  auto* render = slot.renderAsset();
+  if (render->stretched) {
+    if (!slot.renderRangeMatches() || render->stretched_frames != length) { return false; }
+  } else if (!allocate_stretch(slot, length, true)) { return false; }
+  unsigned hops = 0;
+  while (!render_stretch_step(slot)) {
+    if (++hops % 16 == 0) { M5.delay(1); }
+  }
+  return true;
+}
+
+// Both the menu and the Web loader commit a Beat synchronously. Complete
+// the shared renders before returning control, without closing either UI.
+static bool fit_chop_groups_to_beat(bool show_wait)
+{
+  if (!sampler_has_chop_groups()) { return true; }
+  stop_all_audio();
+  const uint32_t bpm = transport_bpm_x100();
+  if (!bpm) { return false; }
+  const uint32_t start = M5.millis();
+  while (sampler_cpu_has_active_voice()) {
+    if (M5.millis() - start >= 1500) { return false; }
+    M5.delay(1);
+  }
+  update_chop_speeds(bpm);
+  retire_stale_stretches(bpm, false);
+  bool ok = true;
+  uint32_t last_draw = M5.millis() - 100;
+  for (const auto& slot : sampler_pool_t::slot) {
+    if (!slot.isValid() || !slot.isChopSlice() || (slot.chop_tempo_q8 == 256 && !slot.privateRender())
+     || stretch_ready(slot, bpm)) { continue; }
+    const uint32_t length = stretch_target_frames(slot, bpm);
+    if (!length || (slot.renderAsset()->stretched && slot.renderAsset()->stretched_frames != length)
+     || (!slot.renderAsset()->stretched && !allocate_stretch(slot, length, false))) {
+      ok = false;
+      continue;
+    }
+    uint32_t last_yield = M5.millis();
+    while (!render_stretch_step(slot)) {
+      const uint32_t now = M5.millis();
+      if (show_wait && now - last_draw >= 80) {
+        draw_recording_processing_frame("FITTING CHOPS");
+        last_draw = now;
+      }
+      if (now - last_yield >= 5) { M5.delay(1); last_yield = now; }
+    }
+  }
+  return ok;
+}
+
+static void service_sample_stretch(uint32_t now)
+{
+  if (tap_tempo_active || tempo_scope_pending || tempo_lock.active()) { return; }
+  // A first free recording may establish the tempo while playback is
+  // running. Bind only metadata here, before the idle-only render checks.
+  if (pending_sample_sync && !processing_screen_visible && !ui_surface_exclusive) {
+    const uint32_t first_bpm = transport_bpm_x100();
+    if (first_bpm) {
+      pending_sample_sync = false;
+      for (auto& slot : sampler_pool_t::slot) {
+        if (!slot.isValid() || !slot.bindSyncTempo(first_bpm)) { continue; }
+        session_state_save_pending = true;
+        if (edit_timing_page) { request_wave_draw(); }
+      }
+    }
+  }
+  static uint32_t next_check = 0;
+  static uint32_t previous_bpm = 0;
+  if (edit_pad < 0) { pitch_preview = pitch_preview_t::idle; }
+  const bool audition = pitch_preview == pitch_preview_t::requested;
+  const bool busy = loop_playing || sample_grid_loop_active_mask || pad_repeat_active_mask || recording_pad >= 0
+    || performance_record_active || performance_record_finishing || processing_screen_visible
+    || ui_surface_exclusive || sampler_music_player_t::isPlaying();
+  if (busy || (audition && sampler_cpu_has_active_voice())) {
+    if (cancel_pitch_preview()) { show_status_message("STOP PLAYBACK", 1200, false); }
+    return;
+  }
+  if (sound_priority_active() || (!audition && (int32_t)(now - next_check) < 0)) { return; }
+  const uint32_t bpm = transport_bpm_x100();
+  if (audition && !queue_pitch_preview()) {
+    preview_edit_transport(true);
+    return;
+  }
+  if (!audition && previous_bpm != bpm) {
+    previous_bpm = bpm;
+    next_check = now + 350;
+    return;
+  }
+  next_check = now + 100;
+  if (physical_input_pending() || sampler_cpu_has_active_voice()) { return; }
+  static uint32_t retry_after[def::pad::pad_count] = {};
+  int selected = retire_stale_stretches(bpm, audition);
+  // Finish a partial render first. A missing or oversized file must not
+  // prevent later pads from using the remaining pool space.
+  if (selected < 0) {
+    const int first = audition ? edit_pad : std::max(0, stretch_preferred_pad);
+    const int count = audition ? 1 : def::pad::pad_count;
+    for (int i = 0; i < count; ++i) {
+      const int pad = (first + i) % def::pad::pad_count;
+      if (pad == edit_pad && pitch_preview == pitch_preview_t::deferred) { continue; }
+      const auto& slot = sampler_pool_t::slot[pad];
+      const uint32_t length = stretch_target_frames(slot, bpm);
+      if (!length || length == slot.renderSourceFrames() || slot.renderAsset()->stretched) { continue; }
+      if (!audition && retry_after[pad] && (int32_t)(now - retry_after[pad]) < 0) { continue; }
+      if (!allocate_stretch(slot, length, audition)) {
+        retry_after[pad] = now + 2000;
+        continue;
+      }
+      retry_after[pad] = 0;
+      selected = pad;
+      break;
+    }
+  }
+  if (selected < 0) {
+    if (cancel_pitch_preview()) { show_status_message("NO MEM", 1200, false); }
+    return;
+  }
+  const auto& slot = sampler_pool_t::slot[selected];
+  if (!render_stretch_step(slot)) {
+    next_check = now;
+  } else {
+    if (audition) {
+      pitch_preview = pitch_preview_t::idle;
+      request_wave_draw();
+      preview_edit_transport(true);
+      return;
+    }
+    if (edit_pad == selected && (edit_timing_page || edit_param == 3)) { request_wave_draw(); }
+  }
+}
+
+// Only confirmed tempos own the display. Track jobs by displayed pad number
+// so progress and failure reports follow the instrument's physical layout.
+static void draw_tempo_lock(uint32_t now, unsigned fraction)
+{
+  auto& batch = tempo_lock;
+  const int done = batch.total - __builtin_popcount(batch.pending);
+  char detail[32];
+  snprintf(detail, sizeof(detail), "PITCH LOCK   %d / %d", done + 1, batch.total);
+  draw_wait_screen_frame(batch.drawn, batch.frame, "Waiting...", detail, 0x70D8FFu);
+  auto& d = M5.Display;
+  const int width = 192;
+  const int x = (d.width() - width) / 2;
+  const int y = d.height() / 2 + 88;
+  const int filled = (done * width + fraction * width / 1000) / batch.total;
+  if (filled < width) { d.fillRect(x + filled, y, width - filled, 5, 0x283848u); }
+  if (filled) { d.fillRect(x, y, filled, 5, 0x70D8FFu); }
+  batch.last_draw = now;
+}
+
+static void finish_tempo_pitch_lock()
+{
+  processing_screen_visible = false;
+  menu_close();
+  const auto failed = tempo_lock.failed;
+  if (!failed) { return; }
+  // Compress consecutive pad numbers to fit the single-line status chip.
+  char message[40] = "NO LOCK P";
+  for (int i = 0; i < def::pad::pad_count; ++i) {
+    if (!(failed & (1u << i))) { continue; }
+    const int first = i;
+    while (i + 1 < def::pad::pad_count && (failed & (1u << (i + 1)))) { ++i; }
+    size_t used = strlen(message);
+    snprintf(message + used, sizeof(message) - used, "%s%d", message[used - 1] == 'P' ? "" : ",", first + 1);
+    if (first != i) {
+      used = strlen(message);
+      snprintf(message + used, sizeof(message) - used, "-%d", i + 1);
+    }
+  }
+  show_status_message(message, 3500, false);
+}
+
+static void begin_tempo_pitch_lock(void)
+{
+  tempo_lock = {};
+  auto& batch = tempo_lock;
+  batch.bpm = transport_bpm_x100();
+  for (int i = 0; i < def::pad::pad_count; ++i) {
+    const auto& slot = sampler_pool_t::slot[display_order_to_pad(i)];
+    if (stretch_target_frames(slot, batch.bpm) && !stretch_ready(slot, batch.bpm)) {
+      batch.pending |= 1u << i;
+      ++batch.total;
+    }
+  }
+  if (!batch.active()) { menu_close(); return; }
+  stop_all_audio();
+  wait_ui_dirty_transfers();
+  processing_screen_visible = true;
+  batch.started = M5.millis();
+  draw_tempo_lock(batch.started, 0);
+}
+
+static void service_tempo_pitch_lock(uint32_t now)
+{
+  auto& batch = tempo_lock;
+  if (!batch.active()) { return; }
+  if (!batch.prepared) {
+    // Never free PCM while the audio task can still be reading it.
+    if (sampler_cpu_has_active_voice()) {
+      if (now - batch.started < 1500) { return; }
+      batch.failed = batch.pending;
+      batch.pending = 0;
+      finish_tempo_pitch_lock();
+      return;
+    }
+    retire_stale_stretches(batch.bpm, false);
+    batch.prepared = true;
+  }
+  const int index = __builtin_ctz(batch.pending);
+  const auto& slot = sampler_pool_t::slot[display_order_to_pad(index)];
+  const uint32_t length = stretch_target_frames(slot, batch.bpm);
+  if (!length || (slot.renderAsset()->stretched && slot.renderAsset()->stretched_frames != length)
+   || (length != slot.renderSourceFrames() && !slot.renderAsset()->stretched && !allocate_stretch(slot, length, false))) {
+    batch.failed |= 1u << index;
+  } else if (!stretch_ready(slot, batch.bpm)) {
+    // Amortize the main loop's 2 ms sleep across several hops, while
+    // returning frequently enough to drain inputs and handle power-off.
+    const uint32_t start = M5.micros();
+    while (!render_stretch_step(slot)) {
+      if (M5.micros() - start < 3000) { continue; }
+      if (now - batch.last_draw >= 80) {
+        draw_tempo_lock(now, (uint64_t)slot.renderAsset()->stretch_position * 1000 / length);
+      }
+      return;
+    }
+  }
+  batch.pending &= ~(1u << index);
+  if (batch.active()) { draw_tempo_lock(now, 0); }
+  else { finish_tempo_pitch_lock(); }
 }
 
 static void service_pending_session_save(void)
@@ -17551,17 +20577,15 @@ static bool toggle_edit_synth_assignment(performance_page_t page, uint32_t now)
     settings = &melody_settings;
   }
   if (edit_pad < 0 || edit_pad >= (int)def::pad::pad_count) { return false; }
-  const bool currently_assigned = settings->source == synth_tone_source_t::pad
-                               && settings->pad == (uint8_t)edit_pad;
+  const bool currently_assigned = synth_pad_assignment_matches(page, (uint8_t)edit_pad);
   if (edit_sample_slot_const().isChopSlice() && !currently_assigned) {
     show_edit_notice(edit_notice_t::chop_sampler_only, edit_notice_duration_msec);
     return false;
   }
   const bool confirmed = [now](edit_notice_t action) {
     return edit_notice == action && (int32_t)(edit_notice_until_msec - now) > 0;
-  }(settings->source == synth_tone_source_t::pad && settings->pad == (uint8_t)edit_pad
-      ? unassign_confirm : assign_confirm);
-  if (settings->source == synth_tone_source_t::pad && settings->pad == (uint8_t)edit_pad) {
+  }(currently_assigned ? unassign_confirm : assign_confirm);
+  if (currently_assigned) {
     if (!confirmed) {
       show_edit_notice(unassign_confirm, edit_confirm_duration_msec);
       return false;
@@ -17621,6 +20645,89 @@ struct chop_onset_t {
 // committing Chop, never in the live audio path.  It intentionally measures
 // attacks rather than absolute loudness so a lo-fi microphone capture can
 // still reveal kick, snare and phrase heads.
+static void adjust_chop_edit_edge(int steps)
+{
+  if (loop_playing || !steps) { return; }
+  const auto edge = chop_edit_edge((uint8_t)edit_pad, edit_param == edit_param_slice_start);
+  if (!edge.editable()) { return; }
+  auto& left = sampler_pool_t::slot[edge.left];
+  auto& right = sampler_pool_t::slot[edge.right];
+  const uint32_t step = std::max<uint32_t>(1, right.sample_rate / 1000u);
+  const uint32_t boundary = (uint32_t)std::clamp<int64_t>(
+    (int64_t)edge.frame + (int64_t)steps * step, edge.minimum, edge.maximum);
+  if (boundary == edge.frame) { return; }
+
+  const uint32_t left_start = chop_asset_offset(left);
+  const uint32_t right_start = chop_asset_offset(right);
+  const uint32_t right_end = right_start + right.playEnd();
+  const uint32_t prior_anchor = right_start + right.beat_anchor_frame;
+  const uint32_t overlap = step * 8u;
+  const uint32_t search = step * 2u;
+  const auto& asset = *left.asset;
+  const uint32_t first_target = boundary - std::min(boundary - left_start, overlap);
+  const uint32_t first = find_chop_zero_near(asset.pcm, asset.frames,
+    first_target, std::max(left_start, first_target - std::min(first_target, search)),
+    std::min(boundary - 1u, first_target + search), search);
+  const uint32_t last_target = std::min(right_end - 1u, boundary + overlap);
+  const uint32_t last = find_chop_zero_near(asset.pcm, asset.frames,
+    last_target, std::max(boundary + 1u, last_target - std::min(last_target, search)),
+    std::min(right_end, last_target + search), search);
+
+  stop_edit_preview_if_playing();
+  edit_slice_preview_start = UINT32_MAX;
+  stop_sample_grid_loop(edge.left);
+  stop_sample_grid_loop(edge.right);
+  left.frames = left.end_frame = last - left_start;
+  left.beat_anchor_frame = std::min(left.beat_anchor_frame, left.frames - 1u);
+  right.pcm = asset.pcm + first;
+  right.start_frame = 0;
+  right.frames = right.end_frame = right_end - first;
+  right.chop_boundary_frame = boundary - first;
+  right.beat_anchor_frame = prior_anchor == edge.frame ? right.chop_boundary_frame
+    : std::clamp(prior_anchor, first, right_end - 1u) - first;
+  edit_slice_wave_dirty |= (1u << edge.left) | (1u << edge.right);
+  invalidate_sample_pad_grid_cache(edge.left);
+  invalidate_sample_pad_grid_cache(edge.right);
+  invalidate_loop_timeline_cache();
+  request_wave_draw();
+}
+
+static bool prepare_pad_edit_audio(uint8_t pad)
+{
+  const auto& slot = sampler_pool_t::slot[pad];
+  const uint32_t bpm = transport_bpm_x100();
+  if (!slot.slice_render.stretched && !stretch_target_frames(slot, bpm)) { return true; }
+  if (stretch_ready(slot, bpm) && (slot.privateRender() || !slot.slice_render.stretched)) { return true; }
+  stop_sample_grid_loop(pad);
+  pitch_preview = pitch_preview_t::idle;
+  // Give the audio task one block to finish the preview we just stopped.
+  if (!loop_playing && sampler_cpu_has_active_voice()) { M5.delay(8); }
+  if (loop_playing || sampler_cpu_has_active_voice()) {
+    show_status_message("STOP PLAYBACK", 1200, true);
+    return false;
+  }
+  retire_stale_stretches(bpm, false);
+  if (finish_pad_render(slot, bpm)) { return true; }
+  show_status_message("NO MEM", 1400, true);
+  return false;
+}
+
+static bool preview_chop_edit_edge(void)
+{
+  if (loop_playing) { return false; }
+  const auto edge = chop_edit_edge((uint8_t)edit_pad, edit_param == edit_param_slice_start);
+  if (!edge.editable() || !prepare_pad_edit_audio((uint8_t)edit_pad)) { return false; }
+  const auto& slot = edit_sample_slot_const();
+  const uint32_t first = slot.playStart();
+  const auto view = sample_playback_view(slot);
+  if (!view.frames || !sampler_audio_t::play((uint8_t)edit_pad, view.pcm, view.frames,
+    slot.sample_rate, false, false, mixer_scaled_volume_q8(mixer_part_t::sampler, slot.volume_q8),
+    view.pitch)) { return false; }
+  edit_preview_transport_active = false;
+  edit_slice_preview_start = chop_asset_offset(slot) + first;
+  return true;
+}
+
 static uint16_t collect_chop_onsets(const int16_t* pcm, uint32_t frames,
                                     uint32_t sample_rate, chop_onset_t* out,
                                     uint16_t capacity)
@@ -18094,25 +21201,6 @@ static void reset_chop_preview(void)
   edit_chop_preview_head_preroll_frames = 0;
 }
 
-static bool update_chop_preview_pitch(uint32_t source_frames, uint32_t sample_rate,
-                                      uint8_t chop_count,
-                                      uint32_t natural_phrase_frames)
-{
-  edit_chop_preview_pitch_q8 = 256;
-  if (edit_chop_fit_mode != chop_fit_mode_t::fit_bgm) { return true; }
-  const uint32_t reference_length = audio_beat.isValid()
-    ? audio_beat_length_ms() : loop_length_fixed ? loop_length_msec : 0;
-  if (!reference_length) { return false; }
-  const uint32_t target_frames = chop_fit_frames(
-    source_frames, sample_rate, reference_length, chop_count,
-    natural_phrase_frames);
-  if (!target_frames) { return false; }
-  edit_chop_preview_pitch_q8 = (uint16_t)std::clamp<uint64_t>(
-    ((uint64_t)source_frames * 256u + target_frames / 2u) / target_frames,
-    32u, 2048u);
-  return true;
-}
-
 static bool finish_tap_cut_capture(void)
 {
   if (!edit_chop_tap_cut_active || edit_pad < 0
@@ -18139,14 +21227,6 @@ static bool finish_tap_cut_capture(void)
         edit_chop_tap_source_frames, source.sample_rate, count,
         edit_chop_preview_boundaries, edit_chop_preview_starts,
         edit_chop_preview_ends, edit_chop_preview_anchors)) {
-    reset_chop_preview();
-    return false;
-  }
-  const uint32_t natural_phrase_frames = chop_nominal_phrase_frames(
-    edit_chop_tap_source_frames, count, edit_chop_preview_starts,
-    edit_chop_preview_anchors);
-  if (!update_chop_preview_pitch(edit_chop_tap_source_frames, source.sample_rate,
-                                 count, natural_phrase_frames)) {
     reset_chop_preview();
     return false;
   }
@@ -18254,12 +21334,6 @@ static bool prepare_chop_preview_plan(void)
                              edit_chop_preview_ends, edit_chop_preview_anchors)) {
     return false;
   }
-  const uint32_t natural_phrase_frames = chop_nominal_phrase_frames(
-    source_frames, count, edit_chop_preview_starts, edit_chop_preview_anchors);
-  if (!update_chop_preview_pitch(source_frames, source.sample_rate, count,
-                                 natural_phrase_frames)) {
-    return false;
-  }
   edit_chop_preview_count = count;
   edit_chop_preview_source_start = start;
   const uint32_t head_start = chop_head_preroll_start(
@@ -18314,7 +21388,7 @@ static bool preview_next_chop_slice(void)
   const bool played = sampler_audio_t::play((uint8_t)edit_pad,
     source.pcm + preview_start, preview_frames, source.sample_rate,
     false, false, mixer_scaled_volume_q8(mixer_part_t::sampler, source.volume_q8),
-    edit_chop_preview_pitch_q8, 0, head_preroll, fade_out);
+    256, 0, head_preroll, fade_out);
   if (!played) { return false; }
   edit_chop_preview_last = (int8_t)index;
   edit_chop_preview_index = (uint8_t)((index + 1) % edit_chop_preview_count);
@@ -18457,7 +21531,8 @@ static chop_key_result_t detect_chop_music_key(const int16_t* pcm, uint32_t fram
                                                uint32_t sample_rate,
                                                float margin_per_window = 0.08f,
                                                const uint32_t* beat_heads = nullptr,
-                                               uint8_t beat_head_count = 0)
+                                               uint8_t beat_head_count = 0,
+                                               void (*progress)(void) = nullptr)
 {
   chop_key_result_t result;
   if (!pcm || sample_rate < 8000 || frames < sample_rate / 2) { return result; }
@@ -18546,7 +21621,8 @@ static chop_key_result_t detect_chop_music_key(const int16_t* pcm, uint32_t fram
       }
     }
     ++result.voiced_windows;
-    draw_recording_processing_frame("FINDING KEY");
+    if (progress) { progress(); }
+    else { draw_recording_processing_frame("FINDING KEY"); }
     M5.delay(1);
   };
 
@@ -18655,18 +21731,75 @@ static chop_key_result_t detect_chop_music_key(const int16_t* pcm, uint32_t fram
   return result;
 }
 
-// Audio Beats and chopped songs use the same conservative music-key analysis.
-// Drum-only or uncertain material deliberately leaves the current Key alone:
-// unexpectedly changing the whole instrument layout is worse than missing a
-// weak key estimate.
+// A filename hint takes precedence over inferred harmony.
+using audio_beat_key_hint_t = beat_key::result_t;
+
+static audio_beat_key_hint_t audio_beat_filename_key_hint(const char* path)
+{
+  if (!path || !path[0]) { return {}; }
+  const char* basename = strrchr(path, '/');
+  basename = basename ? basename + 1 : path;
+  static constexpr const char* names[] = {
+    "C", "C#", "DB", "D", "D#", "EB", "E", "F", "F#", "GB",
+    "G", "G#", "AB", "A", "A#", "BB", "B"
+  };
+  static constexpr uint8_t notes[] = {
+    0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11
+  };
+  const auto delimiter = [](char ch) {
+    return ch == '_' || ch == '-' || ch == '+' || ch == ' ' || ch == '.';
+  };
+  audio_beat_key_hint_t found;
+  for (const char* token = basename; *token;) {
+    const char* end = token;
+    while (*end && !delimiter(*end)) { ++end; }
+    const size_t length = (size_t)(end - token);
+    // A lowercase trailing m is an explicit minor mode: Am, Ebm, F#m.
+    // A bare note selects Major.
+    const bool minor = length >= 2 && token[length - 1] == 'm';
+    const size_t note_length = length - (minor ? 1u : 0u);
+    if (note_length == 1 || note_length == 2) {
+      char upper[3] = {};
+      for (size_t i = 0; i < note_length; ++i) {
+        const char ch = token[i];
+        upper[i] = ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch;
+      }
+      for (size_t i = 0; i < std::size(names); ++i) {
+        if (strcmp(upper, names[i]) != 0) { continue; }
+        if (found.key >= 0
+         && (found.key != (int8_t)notes[i] || found.minor != minor)) {
+          return {};
+        }
+        found.key = (int8_t)notes[i];
+        found.minor = minor;
+        break;
+      }
+    }
+    token = *end ? end + 1 : end;
+  }
+  return found;
+}
+
 static void apply_audio_beat_key_detection(const int16_t* pcm, uint32_t frames,
-                                           uint32_t sample_rate)
+                                           uint32_t sample_rate, const char* file_path,
+                                           uint16_t bpm100 = 0)
 {
   last_auto_beat_key = -1;
-  const chop_key_result_t result = detect_chop_music_key(pcm, frames, sample_rate);
-  if (!result.valid) { return; }
-  last_auto_beat_key = (int8_t)result.key;
-  set_harmony_key(result.key);
+  auto result = audio_beat_filename_key_hint(file_path);
+  if (result.key < 0) {
+    auto* storage = temp_alloc(sizeof(beat_key::analyser_t));
+    if (!storage) return;
+    auto* analyser = new (storage) beat_key::analyser_t;
+    result = analyser->analyse(pcm, frames, sample_rate, [] {
+      draw_busy_status_dots_tick();
+      M5.delay(1);
+    }, bpm100);
+    analyser->~analyser_t();
+    free(storage);
+  }
+  if (result.key < 0) return;
+  last_auto_beat_key = result.key;
+  set_detected_harmony((uint8_t)result.key, result.minor);
   // A newly analysed source establishes a new pitch reference. Source-audio
   // micro-tuning is intentionally not estimated; only known speed changes
   // add a fine offset afterwards.
@@ -20094,7 +23227,7 @@ static bool fit_current_beat_to_music_cycle(uint32_t target_length_msec)
     audio_beat.tempo_q8 = (uint16_t)std::clamp<uint32_t>(
       (audio_beat_runtime_tempo_q16 + 128u) >> 8, 32u, 2048u);
     audio_beat.fitted_length_msec = target_length_msec;
-    follow_key_to_chop_tempo(previous_tempo_q8, audio_beat.tempo_q8);
+    follow_key_to_audio_tempo(previous_tempo_q8, audio_beat.tempo_q8);
   } else if (beat_format == beat_format_t::pattern) {
     ensure_pattern_tempo_metadata();
     beat_pattern_base_length_msec = std::max<uint32_t>(loop_min_length_ms,
@@ -20111,7 +23244,7 @@ static bool fit_current_beat_to_music_cycle(uint32_t target_length_msec)
   loop_start_msec = M5.millis() - loop_prev_pos_ms;
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(target_length_msec));
   refresh_sample_grid_loop_intervals();
-  fit_chop_groups_to_loop(target_length_msec, false);
+  update_chop_speeds(transport_bpm_x100());
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
   request_wave_draw();
@@ -20225,6 +23358,13 @@ static void service_music_key_analysis(void)
     processing_screen_visible = false;
     music_load_processing = false;
     ui_surface_exclusive = false;
+    const uint16_t bpm = sampler_music_player_t::sourceBpmX100();
+    if (bpm && player_state == sampler_music_player_t::state_t::ready) {
+      music_detected_beat_period_ms = (24000000u + bpm / 2u) / bpm;
+      music_detected_cycle_output_frames = (uint32_t)(
+        (24000000ull * sampler_audio_t::sample_rate + bpm / 2u) / bpm);
+      if (fit_current_beat_to_music_cycle(music_detected_beat_period_ms)) { save_resume_kit(); }
+    }
     draw_all();
     show_status_message(player_state == sampler_music_player_t::state_t::error
       ? "Music Load Failed" : "Music Loaded", 2200, false);
@@ -20293,6 +23433,17 @@ static void service_music_key_analysis(void)
       }
     }
   }
+  const uint16_t tagged_bpm = sampler_music_player_t::sourceBpmX100();
+  if (tagged_bpm && sample_rate) {
+    const uint64_t quarter_q16 = (6000000ull * sample_rate << 16) / tagged_bpm;
+    // Retain the detected phrase length but lock the pulse to the file's BPM.
+    // Without usable rhythmic evidence, use a four-beat cycle.
+    uint32_t quarters = beat.period_frames_q16 ? 1 : 4;
+    while (quarters < 32 && beat.period_frames_q16 > quarter_q16 * quarters * 3 / 2) {
+      quarters *= 2;
+    }
+    beat.period_frames_q16 = quarter_q16 * quarters;
+  }
   music_detected_beat_period_ms = beat.period_frames_q16
     ? (uint32_t)((beat.period_frames_q16 * 1000u
                  + ((uint64_t)sample_rate << 15))
@@ -20322,6 +23473,14 @@ static void service_music_key_analysis(void)
   if (result.valid) {
     set_harmony_key(result.key);
     reset_harmony_tuning();
+  }
+  if (tagged_bpm) {
+    if (result.valid) {
+      snprintf(message, sizeof(message), "Key:%s / BPM:%.2f", key_names[result.key], tagged_bpm / 100.0);
+    } else {
+      snprintf(message, sizeof(message), "BPM:%.2f", tagged_bpm / 100.0);
+    }
+  } else if (result.valid) {
     if (music_detected_beat_period_ms != 0) {
       snprintf(message, sizeof(message), "Key:%s / Loop: %.1fs",
                key_names[result.key], music_detected_beat_period_ms / 1000.0);
@@ -20340,7 +23499,7 @@ static void service_music_key_analysis(void)
   show_status_message(message, 5000, false);
 }
 
-static bool chop_edit_sample(void)
+static bool chop_edit_sample(bool fit_to_bgm)
 {
   if (edit_pad < 0 || edit_pad >= (int)def::pad::pad_count) { return false; }
   // Microphone PCM is copied into its right-sized Pad Asset when recording
@@ -20369,7 +23528,6 @@ static bool chop_edit_sample(void)
     target_pad[targets[i]] = true;
   }
 
-  const bool fit_to_bgm = edit_chop_fit_mode == chop_fit_mode_t::fit_bgm;
   const uint32_t reference_length = audio_beat.isValid()
     ? audio_beat_length_ms() : loop_length_fixed ? loop_length_msec : 0;
   if (fit_to_bgm && !reference_length) { return false; }
@@ -20404,25 +23562,10 @@ static bool chop_edit_sample(void)
   chop_key_result_t detected_key = detect_chop_music_key(
     source.pcm + start, source_frames, source.sample_rate, 0.035f,
     key_beat_heads, chop_count);
-  int32_t detected_tuning_cents_x10 = 0;
-  if (fit_to_bgm && detected_key.valid && working_frames > 0) {
-    // FIT changes pitch together with playback speed.  Analyse the untouched
-    // phrase, then transpose its detected key by the exact resampling ratio;
-    // analysing the transformed audio again can mistake shifted overtones for
-    // a different root.
-    const float speed_ratio = (float)source_frames / (float)working_frames;
-    const int32_t total_cents_x10 = (int32_t)lroundf(
-      12000.0f * log2f(speed_ratio));
-    const int semitone_shift = total_cents_x10 >= 0
-      ? (int)((total_cents_x10 + 500) / 1000)
-      : (int)((total_cents_x10 - 500) / 1000);
-    detected_tuning_cents_x10 = total_cents_x10 - semitone_shift * 1000;
-    detected_key.key = (uint8_t)((detected_key.key + semitone_shift % 12 + 12) % 12);
-  }
   const uint32_t source_head_start = chop_head_preroll_start(
     source.pcm, source.frames, start, source.sample_rate);
   const uint32_t source_head_preroll = start - source_head_start;
-  uint32_t plan_head_preroll = source_head_preroll;
+  const uint32_t plan_head_preroll = source_head_preroll;
   const int16_t* plan_pcm = source.pcm + start;
   sample_asset_t* chop_asset = source.asset;
   uint32_t chop_asset_offset = 0;
@@ -20432,37 +23575,11 @@ static bool chop_edit_sample(void)
   int16_t* working = nullptr;
   uint32_t working_asset_frames = working_frames;
 
-  // The destination Pads are about to be replaced. Release their former
-  // slices before allocating the optional FIT phrase, otherwise an orphaned
-  // long Chop Asset and the new long source temporarily coexist and exhaust
-  // PSRAM. Keep the source Pad until the new Asset is ready when it is itself
-  // one of the destinations.
   sampler_audio_t::stopAll();
   schedule_internal_synth_restore();
   recording_processing_static_drawn = false;
   recording_processing_frame = 0;
   draw_recording_processing_frame("CHOPPING");
-  for (uint8_t i = 0; i < chop_count; ++i) {
-    const uint8_t target = targets[i];
-    if (target == source_pad) { continue; }
-    prepare_pad_for_new_sample(target);
-    sampler_pool_t::erase(target);
-  }
-  // Fully replaced Chop groups are freed when their final Pad reference is
-  // erased above. Partially retained groups remain eligible for the normal
-  // idle-time compactor; do not move PCM here while this operation still
-  // holds pointers into its source Asset.
-  {
-    loop_events_guard_t guard;
-    loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
-      [&target_pad](const loop_event_t& event) {
-        return event.page == performance_page_t::sample
-            && event.pad < def::pad::pad_count && target_pad[event.pad];
-      }), loop_events.end());
-  }
-  loop_undo_history[(uint8_t)performance_page_t::sample].clear();
-  invalidate_loop_timeline_cache();
-
   auto abort_chop = []() {
     processing_screen_visible = false;
     sampler_audio_t::setOutputMuted(false);
@@ -20471,12 +23588,14 @@ static bool chop_edit_sample(void)
     update_all_leds();
     return false;
   };
-  if (fit_to_bgm) {
-    plan_head_preroll = source_frames
-      ? (uint32_t)(((uint64_t)source_head_preroll * working_frames
-                  + source_frames / 2u) / source_frames)
-      : 0;
+  if (working_frames <= chop_count * minimum_frames) { return abort_chop(); }
+  const bool render_fit = working_frames != source_frames;
+  if (render_fit) {
+    // Keep the lead-in intact. The first WSOLA grain starts exactly at Start.
     working_asset_frames = working_frames + plan_head_preroll;
+    if (working_asset_frames > source.sample_rate * sampler_pool_t::max_sample_sec) {
+      return abort_chop();
+    }
     const size_t working_bytes = (size_t)working_asset_frames * sizeof(int16_t);
 #if defined (M5UNIFIED_PC_BUILD)
     working = (int16_t*)malloc(working_bytes);
@@ -20484,37 +23603,19 @@ static bool chop_edit_sample(void)
     working = (int16_t*)heap_caps_malloc(working_bytes, MALLOC_CAP_SPIRAM);
 #endif
     if (!working) { return abort_chop(); }
-    // Resample the optional pre-roll separately so output frame
-    // plan_head_preroll remains the exact musical Start/Anchor. Including it
-    // in one linear conversion would move every equal Chop boundary slightly.
-    for (uint32_t i = 0; i < plan_head_preroll; ++i) {
-      const uint64_t source_q16 = plan_head_preroll > 1 && source_head_preroll > 1
-        ? ((uint64_t)i * (source_head_preroll - 1) << 16)
-          / (plan_head_preroll - 1)
-        : 0;
-      const uint32_t a = (uint32_t)(source_q16 >> 16);
-      const uint32_t b = std::min<uint32_t>(source_head_preroll - 1, a + 1);
-      const uint32_t fraction = (uint32_t)source_q16 & 0xFFFFu;
-      working[i] = (int16_t)(
-        ((int64_t)source.pcm[source_head_start + a] * (65536u - fraction)
-       + (int64_t)source.pcm[source_head_start + b] * fraction) >> 16);
-    }
-    for (uint32_t i = 0; i < working_frames; ++i) {
-      const uint64_t source_q16 = working_frames > 1
-        ? ((uint64_t)i * (source_frames - 1) << 16) / (working_frames - 1) : 0;
-      const uint32_t a = (uint32_t)(source_q16 >> 16);
-      const uint32_t b = std::min<uint32_t>(source_frames - 1, a + 1);
-      const uint32_t fraction = (uint32_t)source_q16 & 0xFFFFu;
-      working[plan_head_preroll + i] = (int16_t)(
-        ((int64_t)source.pcm[start + a] * (65536u - fraction)
-       + (int64_t)source.pcm[start + b] * fraction) >> 16);
-      if ((i & 4095u) == 0) { M5.delay(1); }
+    memcpy(working, source.pcm + source_head_start, plan_head_preroll * sizeof(int16_t));
+    uint32_t pos = 0;
+    for (unsigned hop = 0; pos < working_frames; ++hop) {
+      const uint32_t next = stretch::render_hop(source.pcm + start, source_frames,
+        source.sample_rate, working + plan_head_preroll, working_frames, pos);
+      if (next <= pos) { free(working); return abort_chop(); }
+      pos = next;
+      if ((hop & 15u) == 0) {
+        draw_recording_processing_frame("FITTING CHOPS");
+        M5.delay(1);
+      }
     }
     plan_pcm = working + plan_head_preroll;
-  }
-  if (working_frames <= chop_count * minimum_frames) {
-    if (working) { free(working); }
-    return abort_chop();
   }
 
   if (!detected_key.valid && fit_to_bgm) {
@@ -20530,7 +23631,7 @@ static bool chop_edit_sample(void)
   uint32_t slice_ends[12] = {};
   uint32_t slice_anchors[12] = {};
   bool plan_ok = false;
-  if (!fit_to_bgm) {
+  if (!render_fit) {
     memcpy(slice_starts, source_slice_starts, sizeof(slice_starts));
     memcpy(slice_ends, source_slice_ends, sizeof(slice_ends));
     memcpy(slice_anchors, source_slice_anchors, sizeof(slice_anchors));
@@ -20572,25 +23673,42 @@ static bool chop_edit_sample(void)
   char name[24] = {};
   snprintf(name, sizeof(name), "%s", source.name);
   const uint32_t source_rate = source.sample_rate;
-  exit_edit();
-  draw_recording_processing_frame("CHOPPING");
-  bool ok = true;
-  if (working) {
-    // FIT creates one resampled PCM Asset.  All slices below refer to it, so
-    // the transformed phrase is stored once rather than once per Pad.
-    prepare_pad_for_new_sample(targets[0]);
-    if (!sampler_pool_t::loadPcmOwnedPreserved(targets[0], name, working,
-                                                working_asset_frames, source_rate)) {
+  // Capture metadata before replacing the source Pad with its first slice.
+  const uint16_t source_bpm = source.source_bpm_x100;
+  const uint32_t previous_fit = source.isChopSlice() ? source.chop_fit_q16 : 65536u;
+  const uint32_t fit_q16 = (uint32_t)std::clamp<uint64_t>(
+    ((uint64_t)previous_fit * working_frames + source_frames / 2u) / source_frames, 1u, UINT32_MAX);
+  // Validate all destinations and reserve the single shared asset before
+  // touching any Pad or its recorded events. Each slice only retains this PCM.
+  for (uint8_t i = 0; i < chop_count; ++i) {
+    if (slice_ends[i] > working_frames || slice_starts[i] + minimum_frames > slice_ends[i]) {
       free(working);
       return abort_chop();
     }
-    working = nullptr;  // Asset now owns this allocation.
-    chop_asset = sampler_pool_t::slot[targets[0]].asset;
-    // Keep this offset tied to plan_pcm[0], the musical Start. Slice 1 may
-    // safely step backward into the pre-roll held by the same Asset.
-    chop_asset_offset = plan_head_preroll;
   }
-  if (!chop_asset || !chop_asset->isValid()) { return abort_chop(); }
+  if (working) {
+    chop_asset = sampler_pool_t::adoptChopPcm(working, working_asset_frames, target_pad);
+    if (!chop_asset) { free(working); return abort_chop(); }
+    chop_asset_offset = plan_head_preroll;
+  } else if (!chop_asset || !chop_asset->isValid() || chop_asset_offset < plan_head_preroll
+          || chop_asset_offset + working_frames > chop_asset->frames) {
+    return abort_chop();
+  }
+  exit_edit();
+  draw_recording_processing_frame("CHOPPING");
+  {
+    loop_events_guard_t guard;
+    loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
+      [&target_pad](const loop_event_t& event) {
+        return event.page == performance_page_t::sample
+            && event.pad < def::pad::pad_count && target_pad[event.pad];
+      }), loop_events.end());
+  }
+  loop_undo_history[(uint8_t)performance_page_t::sample].clear();
+  loop_reset_recording_state_if_empty();
+  invalidate_loop_timeline_cache();
+
+  bool ok = true;
   for (uint8_t i = 0; i < chop_count; ++i) {
     char chop_name[24] = {};
     snprintf(chop_name, sizeof(chop_name), "%.16s %u", name, (unsigned)(i + 1));
@@ -20619,8 +23737,11 @@ static bool chop_edit_sample(void)
     chopped.chop_group_id = chop_group_id;
     chopped.chop_slice_index = i;
     chopped.chop_slice_count = chop_count;
+    chopped.source_bpm_x100 = source_bpm;
+    chopped.chop_fit_q16 = fit_q16;
     chopped.chop_native_loop_msec = native_loop_msec;
     chopped.chop_tempo_q8 = 256;
+    chopped.chop_boundary_frame = chopped.beat_anchor_frame;
     draw_recording_processing_frame("CHOPPING");
     M5.delay(1);
   }
@@ -20636,8 +23757,8 @@ static bool chop_edit_sample(void)
   }
 
   if (detected_key.valid) {
-    set_harmony_key(detected_key.key);
-    set_harmony_tuning_cents_x10(detected_tuning_cents_x10);
+    set_detected_harmony(detected_key.key, false);
+    set_harmony_tuning_cents_x10(0);
   }
 
   for (uint8_t i = 0; i < chop_count; ++i) {
@@ -20679,12 +23800,78 @@ static bool chop_edit_sample(void)
 static void handle_edit_function_pad(int pad)
 {
   if (edit_pad < 0 || pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  cancel_pitch_preview();
   auto& slot = edit_sample_slot();
   const uint8_t number = pad_display_number((uint8_t)pad);
   const uint32_t now = M5.millis();
   auto confirmed = [now](edit_notice_t action) {
     return edit_notice == action && (int32_t)(edit_notice_until_msec - now) > 0;
   };
+  if (edit_timing_page) {
+    const uint8_t speed = speed_button(number);
+    const bool edge_button = number == 9 || number == 10;
+    if (edge_button) {
+      if (!chop_edge_editable((uint8_t)edit_pad, number == 9)) { return; }
+    } else if (!speed && number != 3 && (number != 7 || slot.isChopSlice())) { return; }
+    if (loop_playing) {
+      show_edit_notice(edit_notice_t::stop_loop_to_edit_sample, edit_notice_duration_msec);
+      return;
+    }
+    if (edge_button) {
+      stop_edit_preview_if_playing();
+      edit_slice_preview_start = UINT32_MAX;
+      edit_param = number == 9 ? edit_param_slice_start : edit_param_slice_end;
+    } else if (number == 3) {
+      if (edit_slice_preview_start != UINT32_MAX) { stop_edit_preview_if_playing(); }
+      edit_slice_preview_start = UINT32_MAX;
+      if (mark_edit_beat_anchor_from_preview()) { return; }
+      if (edit_param == 14) {
+        slot.beat_anchor_enabled = !slot.beat_anchor_enabled;
+        if (slot.beat_anchor_enabled && !slot.beatAnchorValid()) {
+          slot.beat_anchor_frame = slot.playStart();
+        }
+      }
+      edit_param = 14;
+    } else {
+      const bool reserve = speed || slot.speed_percent != 100;
+      stop_edit_preview_if_playing();
+      edit_slice_preview_start = UINT32_MAX;
+      if (reserve && sampler_cpu_has_active_voice()) { M5.delay(8); }
+      if (reserve && sampler_cpu_has_active_voice()) {
+        show_status_message("STOP PLAYBACK", 1200, true);
+        return;
+      }
+      const auto old_speed = slot.speed_percent;
+      const auto old_sync = slot.beat_sync_enabled;
+      const auto old_bpm = slot.source_bpm_x100;
+      if (speed) {
+        slot.speed_percent = speed == old_speed ? 100 : speed;
+      } else {
+        slot.beat_sync_enabled = !slot.beat_sync_enabled;
+        slot.bindSyncTempo(transport_bpm_x100());
+      }
+      if (reserve && !reserve_time_render(slot, transport_bpm_x100())) {
+        slot.speed_percent = old_speed;
+        slot.beat_sync_enabled = old_sync;
+        slot.source_bpm_x100 = old_bpm;
+        show_status_message("NO MEM", 1400, true);
+        return;
+      }
+      if (slot.awaitsSyncTempo()) { pending_sample_sync = true; }
+      if (reserve) { pitch_preview = pitch_preview_t::idle; }
+      stretch_preferred_pad = edit_pad;
+      advance_loop_events_revision();
+      edit_param = speed ? edit_param_speed : edit_param_beat_sync;
+    }
+    invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
+    invalidate_loop_timeline_cache();
+    edit_notice = edit_notice_t::none;
+    edit_notice_until_msec = 0;
+    edit_value_compact_visible = false;
+    request_edit_target_draw();
+    update_all_leds();
+    return;
+  }
   if (chop_edit_control_locked(slot, number, edit_synth_page, edit_chop_page)) {
     slot.choke_enabled = true;
     show_edit_notice(edit_notice_t::chop_timing_locked, edit_notice_duration_msec);
@@ -20711,14 +23898,6 @@ static void handle_edit_function_pad(int pad)
     // capture. This prevents a stray count-pad press from erasing entered cuts.
     if (edit_chop_tap_cut_active) { return; }
     switch (number) {
-    case 1:
-      if (!audio_beat.isValid() && !loop_length_fixed) {
-        show_edit_notice(edit_notice_t::chop_needs_bgm, edit_notice_duration_msec);
-        return;
-      }
-      edit_chop_fit_mode = chop_fit_mode_t::fit_bgm;
-      break;
-    case 2: edit_chop_fit_mode = chop_fit_mode_t::keep_speed; break;
     case 5: reset_chop_preview(); edit_chop_manual_count = 4; edit_chop_count_mode = chop_count_mode_t::four; break;
     case 6: reset_chop_preview(); edit_chop_manual_count = 8; edit_chop_count_mode = chop_count_mode_t::eight; break;
     case 7: reset_chop_preview(); edit_chop_manual_count = 12; edit_chop_count_mode = chop_count_mode_t::twelve; break;
@@ -20728,17 +23907,7 @@ static void handle_edit_function_pad(int pad)
     edit_notice = edit_notice_t::none;
     edit_notice_until_msec = 0;
     sampler_audio_t::stop((uint8_t)edit_pad);
-    if (edit_chop_count_mode == chop_count_mode_t::tap_cut) {
-      const uint32_t natural_phrase_frames = chop_nominal_phrase_frames(
-        edit_chop_tap_source_frames, edit_chop_preview_count,
-        edit_chop_preview_starts, edit_chop_preview_anchors);
-      update_chop_preview_pitch(edit_chop_tap_source_frames,
-                                edit_sample_slot_const().sample_rate,
-                                edit_chop_preview_count, natural_phrase_frames);
-    } else {
-      reset_chop_preview();
-      prepare_chop_preview_plan();
-    }
+    prepare_chop_preview_plan();
     request_wave_draw();
     request_grid_draw();
     update_all_leds();
@@ -20751,19 +23920,24 @@ static void handle_edit_function_pad(int pad)
       return;
     }
     switch (number) {
-    case 1: toggle_edit_synth_assignment(performance_page_t::melody, now); return;
-    case 2: toggle_edit_synth_assignment(performance_page_t::chord, now); return;
-    case 3: toggle_edit_synth_assignment(performance_page_t::bass, now); return;
-    case 4: edit_param = 12; break;
-    case 5: edit_param = 13; break;
-    case 8:
-      edit_synth_page = false;
-      edit_param = 0;
-      break;
+    case 1:
+    case 2:
+    case 3: {
+      const performance_page_t page = number == 1 ? performance_page_t::melody
+        : number == 2 ? performance_page_t::chord : performance_page_t::bass;
+      if (toggle_edit_synth_assignment(page, now)) {
+        const uint8_t button_pad = display_order_to_pad(number - 1);
+        request_pad_draw(button_pad);
+        update_pad_led(button_pad);
+      }
+      return;
+    }
+    case 5: edit_param = 12; break;
+    case 6: edit_param = 9; break;
+    case 7: edit_param = 13; break;
     case 9: edit_param = 10; break;
     case 10: edit_param = 7; break;
     case 11: edit_param = 8; break;
-    case 12: edit_param = 9; break;
     default: return;
     }
     edit_notice = edit_notice_t::none;
@@ -20774,16 +23948,16 @@ static void handle_edit_function_pad(int pad)
     request_all_fn_draw();
     return;
   }
-  if (loop_playing && number >= 1 && number <= 4) {
+  if (loop_playing && sample_edit_requires_stopped_loop(number)) {
     show_edit_notice(edit_notice_t::stop_loop_to_edit_sample, edit_notice_duration_msec);
     return;
   }
+  if (number == 9 || number == 10) { edit_trim_zoom = true; }
+  else if (number != 4) { edit_trim_zoom = false; }
   switch (number) {
   case 1:
     if (edit_source_page == performance_page_t::drum) { return; }
     edit_chop_page = true;
-    edit_chop_fit_mode = (audio_beat.isValid() || loop_length_fixed)
-      ? chop_fit_mode_t::fit_bgm : chop_fit_mode_t::keep_speed;
     edit_chop_count_mode = chop_count_mode_t::eight;
     reset_chop_preview();
     prepare_chop_preview_plan();
@@ -20794,15 +23968,17 @@ static void handle_edit_function_pad(int pad)
     request_all_fn_draw();
     return;
   case 2:
-    if (edit_param == 11) {
-      slot.choke_enabled = !slot.choke_enabled;
-      if (edit_source_page == performance_page_t::drum) {
-        beat_pad_overlap[edit_pad] = !slot.choke_enabled;
-      }
-      invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
-    } else {
-      edit_param = 11;
-    }
+    if (edit_source_page == performance_page_t::drum) { return; }
+    edit_synth_page = true;
+    edit_param = 10;
+    break;
+  case 3:
+    if (edit_source_page == performance_page_t::drum) { return; }
+    edit_timing_page = true;
+    edit_slice_wave_pcm = nullptr;
+    edit_slice_view = {};
+    edit_param = edit_param_beat_sync;
+    update_all_leds();
     break;
   case 4:
     if (!confirmed(edit_notice_t::confirm_delete)) {
@@ -20844,6 +24020,7 @@ static void handle_edit_function_pad(int pad)
     if (edit_param == 6) {
       slot.reverse = !slot.reverse;
       invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
+      invalidate_loop_timeline_cache();
       show_edit_notice(edit_notice_t::reverse, edit_notice_duration_msec);
       request_grid_draw();
       return;
@@ -20851,9 +24028,15 @@ static void handle_edit_function_pad(int pad)
     edit_param = 6;
     break;
   case 8:
-    if (edit_source_page == performance_page_t::drum) { return; }
-    edit_synth_page = true;
-    edit_param = 10;
+    if (edit_param == 11) {
+      slot.choke_enabled = !slot.choke_enabled;
+      if (edit_source_page == performance_page_t::drum) {
+        beat_pad_overlap[edit_pad] = !slot.choke_enabled;
+      }
+      invalidate_sample_pad_grid_cache((uint8_t)edit_pad);
+    } else {
+      edit_param = 11;
+    }
     break;
   case 9:
     if (mark_edit_trim_from_preview(0)) { return; }
@@ -21291,12 +24474,7 @@ static uint8_t performance_notes(performance_page_t page, uint8_t pad,
   if (!notes || capacity == 0 || pad >= def::pad::pad_count) { return 0; }
   const uint8_t order = pad_display_number(pad) - 1;
   if (page == performance_page_t::melody || page == performance_page_t::bass) {
-    const auto& settings = page_settings(page);
-    uint8_t scale = std::min<uint8_t>(harmony_scale, sampler_scale_count - 1);
-    notes[0] = std::clamp<int>(
-      sampler_scale_notes[scale][order] + pitched_page_key(page)
-        + pitched_page_octave_semitones(page, settings),
-      0, 127);
+    notes[0] = pitched_note_for_order(page, order);
     return 1;
   }
   if (page != performance_page_t::chord) { return 0; }
@@ -21358,23 +24536,20 @@ static uint8_t resolved_pad_sound(const pitched_page_settings_t& settings)
   return def::pad::pad_count;
 }
 
-static void repair_pitched_pad_sources(void)
+static bool repair_pitched_pad_sources(void)
 {
-  const uint8_t melody_pad = resolved_pad_sound(melody_settings);
-  const uint8_t chord_pad = resolved_pad_sound(chord_settings);
-  const uint8_t bass_pad = resolved_pad_sound(bass_settings);
-  if (melody_pad < def::pad::pad_count) { melody_settings.pad = melody_pad; }
-  else if (melody_settings.source == synth_tone_source_t::pad) {
-    melody_settings.source = synth_tone_source_t::general_midi;
+  bool changed = false;
+  for (auto* part : { &melody_settings, &chord_settings, &bass_settings }) {
+    const uint8_t pad = resolved_pad_sound(*part);
+    if (pad < def::pad::pad_count) {
+      if (part->source == synth_tone_source_t::pad && pad != part->pad) { changed = true; }
+      part->pad = pad;
+    } else if (part->source == synth_tone_source_t::pad) {
+      part->source = synth_tone_source_t::general_midi;
+      changed = true;
+    }
   }
-  if (chord_pad < def::pad::pad_count) { chord_settings.pad = chord_pad; }
-  else if (chord_settings.source == synth_tone_source_t::pad) {
-    chord_settings.source = synth_tone_source_t::general_midi;
-  }
-  if (bass_pad < def::pad::pad_count) { bass_settings.pad = bass_pad; }
-  else if (bass_settings.source == synth_tone_source_t::pad) {
-    bass_settings.source = synth_tone_source_t::general_midi;
-  }
+  return changed;
 }
 
 static void detach_pitched_voice(uint8_t index)
@@ -21647,22 +24822,32 @@ static void trigger_beat_pad(uint8_t pad, bool live_performance, uint8_t velocit
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
+  espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
+                            beat_dance_bpm_x10(),
+                            beat_dance_flags(live_performance));
 }
 
 static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_flags,
-                              bool live_performance, uint8_t velocity)
+                              bool live_performance, uint8_t velocity, uint8_t midi_note, bool use_velocity)
 {
   if (page == performance_page_t::sample || pad >= def::pad::pad_count) { return; }
   if (page == performance_page_t::drum) {
     trigger_beat_pad(pad, live_performance, velocity);
     return;
   }
-  if (page == performance_page_t::bass) { release_other_bass_notes(pad); }
+  // A short pattern gate belongs to the preceding attack, including when
+  // the player retriggers the same pad before its timer expires.
+  part_pattern[(int)page].short_voice = -1;
+  part_pattern[(int)page].gesture_gate = false;
+  if (page == performance_page_t::bass || page == performance_page_t::melody) { release_other_mono_notes(page, pad); }
   if (page == performance_page_t::chord && live_performance) { stop_active_chord_voices(); }
   release_synth_trigger(page, pad);
   synth_sounding_layer[(uint8_t)page][pad] = 0;
   uint8_t notes[4] = {};
   uint8_t note_count = performance_notes(page, pad, notes, 4, chord_flags);
+  const bool imported_bass = page == performance_page_t::bass && midi_note < 128;
+  use_velocity |= imported_bass;
+  if (imported_bass) { notes[0] = midi_note; note_count = 1; }
   if (note_count == 0) { return; }
 
   uint32_t next_epoch = synth_trigger_epoch[(uint8_t)page][pad] + 1u;
@@ -21680,11 +24865,12 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   if (page_settings(page).source == synth_tone_source_t::general_midi) {
     state.midi = true;
     uint8_t channel = page_midi_channel(page);
-    uint8_t velocity = std::max<int>(1, std::min<int>(127, (volume * 127) / 100));
+    const uint8_t output_velocity = std::max<int>(1, std::min<int>(127,
+      (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100));
     for (uint8_t i = 0; i < note_count; ++i) {
       state.notes[i] = notes[i];
       state.voices[i] = 0xFF;
-      send_sam_midi(kp::def::midi::note_on | channel, notes[i], velocity);
+      send_sam_midi(kp::def::midi::note_on | channel, notes[i], output_velocity);
     }
     return;
   }
@@ -21701,6 +24887,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   uint16_t volume_q8 = (uint16_t)std::min<uint32_t>(512,
     ((uint32_t)slot.volume_q8 * settings.volume) / 100);
   volume_q8 = mixer_scaled_volume_q8(mixer_part_for_page(page), volume_q8);
+  if (use_velocity) { volume_q8 = volume_q8 * sanitize_beat_velocity(velocity) / 127; }
   uint32_t sustain_start = 0;
   uint32_t sustain_end = 0;
   uint16_t sustain_crossfade = 0;
@@ -21731,6 +24918,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       &layer2_sustain_start, &layer2_sustain_end, &layer2_crossfade);
     layer2_volume_q8 = mixer_scaled_volume_q8(mixer_part_for_page(page),
       (uint16_t)std::min<uint32_t>(512, ((uint32_t)layer2->volume_q8 * settings.volume) / 100));
+    if (use_velocity) { layer2_volume_q8 = layer2_volume_q8 * sanitize_beat_velocity(velocity) / 127; }
   }
   for (uint8_t i = 0; i < note_count; ++i) {
     uint8_t voice = allocate_pitched_voice(owner, pad, notes[i], live_performance);
@@ -21777,14 +24965,6 @@ static bool touch_play_supported_page(void)
       && (current_page == performance_page_t::melody || current_page == performance_page_t::bass);
 }
 
-static uint8_t touch_play_note_for_order(performance_page_t page, uint8_t order)
-{
-  const auto& settings = page_settings(page);
-  const uint8_t scale = std::min<uint8_t>(harmony_scale, sampler_scale_count - 1);
-  return (uint8_t)std::clamp<int>(sampler_scale_notes[scale][order]
-    + pitched_page_key(page) + pitched_page_octave_semitones(page, settings), 0, 127);
-}
-
 static void draw_touch_play_row(m5gfx::LovyanGFX& d, performance_page_t page, uint8_t order)
 {
   (void)page;
@@ -21799,7 +24979,7 @@ static void draw_touch_play_row(m5gfx::LovyanGFX& d, performance_page_t page, ui
   const int y = row * row_h;
   // The touch surface represents shared scale degrees. Melody and Bass still
   // use their own octave when the note is triggered.
-  const uint8_t note = touch_play_note_for_order(performance_page_t::melody, order);
+  const uint8_t note = pitched_note_for_order(performance_page_t::melody, order);
   const uint32_t bg = scale_rgb24(accent, 1, 7);
   d.fillRect(0, y, w, row_h - 1, bg);
   d.drawFastHLine(0, y + row_h - 1, w, 0x383840u);
@@ -22409,7 +25589,7 @@ static void handle_touch_play(int x, int y, bool pressed)
     touch_play_pad = -1;
     touch_play_target_pad = -1;
     // Returning from direct screen control must stay silent until the user
-    // makes another deliberate movement. Keep the original Fn3 baseline so
+    // makes another deliberate movement. Keep the original Fn2 baseline so
     // the full +/-90-degree pitch range does not jump.
     touch_play_rearm_motion(M5.millis(), true);
     return;
@@ -22468,7 +25648,7 @@ static void set_touch_play_active(bool active)
     touch_play_motion_sequence = 0;
     touch_play_rearm_motion(now, false);
     // Suspend normal partial UI updates; the full touch surface owns the LCD
-    // until Fn3 is released, avoiding waveform redraws over the live panel.
+    // until Fn2 is released, avoiding waveform redraws over the live panel.
     ui_surface_exclusive = true;
     // Discard a waveform/timeline transfer that may already be in progress.
     // Its remaining strips would otherwise overwrite this surface later.
@@ -22525,10 +25705,10 @@ static void release_other_chord_roots(uint8_t selected_pad)
   }
 }
 
-static void release_other_bass_notes(uint8_t selected_pad)
+static void release_other_mono_notes(performance_page_t page, uint8_t selected_pad)
 {
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
-    if (pad != selected_pad) { release_synth_trigger(performance_page_t::bass, pad); }
+    if (pad != selected_pad) { release_synth_trigger(page, pad); }
   }
 }
 
@@ -22614,47 +25794,107 @@ static bool defer_live_pad_if_early(int pad)
   return true;
 }
 
-static bool trigger_anchor_synced_pad(int pad, bool queue_future = true,
-                                      uint16_t live_layer = 0)
+static bool trigger_beat_synced_play_pad(int pad)
 {
-  if (pad < 0 || pad >= (int)def::pad::pad_count) { return false; }
-  auto& slot = sampler_pool_t::slot[pad];
-  if (!slot.beatAnchorValid() || slot.loop_enabled || !loop_playing
-   || !loop_length_fixed || loop_length_msec == 0) { return false; }
-  arm_live_chop_override(pad);
+  const auto& slot = sampler_pool_t::slot[pad];
+  if (current_mode != sampler_mode_t::mode_play || !loop_grid_transport_active()
+   || !slot.isValid() || !slot.beatSyncAvailable() || !slot.beat_sync_enabled
+   || slot.loop_enabled || slot.hold_enabled) { return false; }
 
-  const uint32_t raw_pos = loop_record_pos_ms(performance_event_time());
-  uint32_t target = weighted_quantize_loop_pos_ms(raw_pos, loop_length_msec,
-                                                   loop_quantize_steps());
-  const uint32_t pre_roll_ms = sample_anchor_preroll_ms(slot);
-  uint32_t desired_start = target >= pre_roll_ms
-    ? target - pre_roll_ms : loop_length_msec - pre_roll_ms + target;
-  uint32_t ahead = loop_forward_distance_ms(raw_pos, desired_start, loop_length_msec);
-  uint32_t elapsed = loop_forward_distance_ms(desired_start, raw_pos, loop_length_msec);
-  const uint32_t step_ms = std::max<uint32_t>(1, loop_quantize_step_ms(loop_length_msec));
-
-  // A late hit catches up inside the short pre-roll. If it is already too far
-  // beyond that window, use the next grid instead of skipping the attack.
-  if (elapsed <= std::max<uint32_t>(pre_roll_ms + 24, 32u)) {
-    const uint32_t source_frames = (uint32_t)(((uint64_t)elapsed * slot.sample_rate
-                                             * slot.samplerPlaybackPitchQ8())
-                                            / (1000u * 256u));
+  const uint32_t length = loop_length_msec;
+  const uint32_t position = loop_pos_ms(M5.millis());
+  const uint32_t steps = loop_quantize_steps();
+  if (!steps) { return false; }
+  uint32_t late = length;
+  for (uint32_t i = 0; i < steps; ++i) {
+    const uint32_t grid = loop_repeat_grid_pos_ms(i, length, steps, false, loop_swing_amount);
+    late = std::min(late, loop_forward_distance_ms(grid, position, length));
+  }
+  const uint32_t preroll_frames = slot.beatAnchorValid() ? slot.beat_anchor_frame - slot.playStart() : 0;
+  const uint64_t frames_per_ms_q8 = (uint64_t)slot.sample_rate * sample_playback_pitch(slot);
+  const uint32_t late_frames = (uint32_t)(late * frames_per_ms_q8 / 256000u);
+  loop_deferred_live_pad[pad] = false;
+  if (late == 0 || (!slot.reverse && late <= 15
+   && late_frames <= (slot.playFrames() - preroll_frames) / 4u)) {
     sample_voice_live[pad] = true;
-    sample_sounding_layer[pad] = live_layer;
-    play_sample_once(pad, std::min<uint32_t>(source_frames, slot.playFrames() - 1));
+    sample_sounding_layer[pad] = 0;
+    play_sample_once(pad, preroll_frames + late_frames);
     return true;
   }
-  if (ahead > step_ms) {
-    target = (target + step_ms) % loop_length_msec;
-    desired_start = target >= pre_roll_ms
-      ? target - pre_roll_ms : loop_length_msec - pre_roll_ms + target;
+
+  const uint32_t target = loop_next_phase_position_ms(position, 0, 2);
+  const uint32_t until_grid = loop_forward_distance_ms(position, target, length);
+  const uint32_t preroll_ms = sample_anchor_preroll_ms(slot);
+  if (preroll_ms && preroll_ms >= until_grid) {
+    const uint32_t frames_until_grid = (uint32_t)(until_grid * frames_per_ms_q8 / 256000u);
+    sample_voice_live[pad] = true;
+    sample_sounding_layer[pad] = 0;
+    play_sample_once(pad, preroll_frames - std::min(preroll_frames, frames_until_grid));
+    return true;
   }
-  if (queue_future) {
-    loop_deferred_live_pad[pad] = true;
-    loop_deferred_live_pos_ms[pad] = desired_start;
+  loop_deferred_live_pad[pad] = true;
+  loop_deferred_live_pos_ms[pad] = (target + length - preroll_ms) % length;
+  loop_deferred_live_start_frame[pad] = 0;
+  loop_deferred_live_layer[pad] = 0;
+  return true;
+}
+
+// Keep the Beat Point on the previous line only for a small late tap.
+// Use adjacent swung positions, including the interval across the loop end.
+static uint32_t beat_point_grid(uint32_t press, uint32_t length, uint32_t steps)
+{
+  uint32_t previous = 0;
+  uint32_t next = length;
+  for (uint32_t i = 1; i < steps; ++i) {
+    const uint32_t grid = loop_quantize_grid_pos_ms(i, length, steps);
+    if (grid > press) { next = grid; break; }
+    previous = grid;
+  }
+  const uint32_t tolerance = std::min<uint32_t>(15, (next - previous) / 4);
+  return press - previous <= tolerance ? previous : next;
+}
+
+// Returns the same beat position used to audition the press and store its On.
+static uint32_t play_beat_point_pad(uint8_t pad, uint32_t press, uint16_t layer)
+{
+  const auto& slot = sampler_pool_t::slot[pad];
+  const uint32_t length = loop_length_msec;
+  const uint32_t target = beat_point_grid(press, length, loop_quantize_steps());
+  // The next cycle's downbeat is represented by length, so an overdue
+  // start can never turn into a reservation for the following cycle.
+  const uint32_t ahead = target > press ? target - press : 0;
+  const uint32_t now = M5.millis();
+  const uint32_t input_age = loop_forward_distance_ms(press, loop_record_pos_ms(now), length);
+  const uint32_t until = ahead > input_age ? ahead - input_age : 0;
+  const uint32_t preroll = sample_anchor_preroll_ms(slot);
+  const uint32_t anchor = slot.beat_anchor_frame - slot.playStart();
+  loop_deferred_live_pad[pad] = false;
+  arm_live_chop_override(pad);
+  if (layer && slot.hold_enabled) {
+    loop_live_min_gate_until[pad] = now + until + loop_live_min_gate_ms;
+  }
+  if (until > preroll) {
+    loop_deferred_live_pos_ms[pad] = (target + length - preroll) % length;
     loop_deferred_live_start_frame[pad] = 0;
-    loop_deferred_live_layer[pad] = live_layer;
+    loop_deferred_live_layer[pad] = layer;
+    loop_deferred_live_due_ms[pad] = now + until - preroll;
+    loop_deferred_live_pad[pad] = true;
+  } else {
+    const uint32_t before = (uint64_t)until * slot.sample_rate * sample_playback_pitch(slot)
+                          * sample_synth_pitch_scale_q12(slot) / (256000ull * 4096);
+    sample_voice_live[pad] = true;
+    sample_sounding_layer[pad] = layer;
+    play_sample_once(pad, anchor - std::min(anchor, before));
   }
+  return target % length;
+}
+
+static bool trigger_anchor_synced_pad(int pad)
+{
+  const auto& slot = sampler_pool_t::slot[pad];
+  if (!slot.beatAnchorValid() || slot.loop_enabled || !loop_grid_transport_active()) { return false; }
+  const uint32_t edge = performance_event_time();
+  play_beat_point_pad(pad, loop_record_pos_ms(edge), 0);
   return true;
 }
 
@@ -22773,7 +26013,8 @@ static void push_loop_event(uint8_t pad, loop_event_type_t type, uint32_t pos_ms
       return;
     }
     const size_t required = type == loop_event_type_t::note_on
-                         && sampler_pool_t::slot[pad].hold_enabled ? 2u : 1u;
+                         && (sampler_pool_t::slot[pad].hold_enabled || sampler_pool_t::slot[pad].loop_enabled)
+                         ? 2u : 1u;
     accepted = reserve_loop_event_room_unlocked(
       required, type == loop_event_type_t::note_off ? layer : 0, &layer_removed);
     if (accepted) {
@@ -22816,6 +26057,10 @@ static void push_loop_event(performance_page_t page, uint8_t pad,
   bool layer_removed = false;
   {
     loop_events_guard_t guard;
+    if (is_linked_pattern_fill(event) && !std::any_of(loop_events.begin(), loop_events.end(),
+        [page, layer](const loop_event_t& root) {
+          return root.page == page && root.layer == layer && (root.chord_flags & bass_root_flag);
+        })) { return; } // The originating tap was undone or could not be recorded.
     if (type == loop_event_type_t::note_off && layer != 0) {
       const auto note_on = std::find_if(loop_events.begin(), loop_events.end(),
         [page, pad, layer](const loop_event_t& candidate) {
@@ -22823,6 +26068,12 @@ static void push_loop_event(performance_page_t page, uint8_t pad,
               && candidate.layer == layer && candidate.type == loop_event_type_t::note_on;
         });
       if (note_on == loop_events.end()) { return; }
+      if (uses_pattern_gate(page) && (note_on->chord_flags & bass_root_flag)) {
+        note_on->chord_flags |= paired_root_flag;
+        event.chord_flags = note_on->chord_flags;
+        // The snapshot must pick up the paired gate on the existing Note On.
+        loop_playback_revision = loop_events_revision - 1;
+      }
       // Only this new release can collapse onto its On. The previous full
       // normalization scanned every On for every Off while interrupts were
       // disabled, then forced a complete playback-index rebuild on each tap.
@@ -22833,7 +26084,7 @@ static void push_loop_event(performance_page_t page, uint8_t pad,
       }
     }
     const size_t required = type == loop_event_type_t::note_on
-                         && page != performance_page_t::drum ? 2u : 1u;
+                         && page != performance_page_t::drum && !is_linked_pattern_fill(event) ? 2u : 1u;
     accepted = reserve_loop_event_room_unlocked(
       required, type == loop_event_type_t::note_off ? layer : 0, &layer_removed);
     // Position is final before publishing, so releases can append too.
@@ -22849,7 +26100,8 @@ static void push_loop_event(performance_page_t page, uint8_t pad,
     }
     return;
   }
-  if ((type == loop_event_type_t::note_on || loop_event_is_pitch_bend(type)) && layer != 0) {
+  if ((type == loop_event_type_t::note_on || loop_event_is_pitch_bend(type)) && layer != 0
+   && !is_linked_pattern_fill(event)) {
     auto& history = loop_undo_history[(uint8_t)page];
     if (history.empty() || history.back() != layer) { history.push_back(layer); }
   }
@@ -22864,8 +26116,380 @@ static void push_loop_event(performance_page_t page, uint8_t pad,
                             performance_probe::clockUsec() - probe_started);
 }
 
+static void store_active_loop_section_pattern_metadata(void)
+{
+  auto& section = loop_sections[current_loop_section];
+  snprintf(section.pattern_name, sizeof(section.pattern_name), "%s", beat_name);
+  section.pattern_base_length_msec = beat_pattern_base_length_msec;
+  section.pattern_tempo_bpm_x2 = beat_tempo_bpm_x2;
+  section.pattern_tempo_reference_bpm_x2 = beat_tempo_reference_bpm_x2;
+  section.pattern_tempo_reference_base_length_msec =
+    beat_tempo_reference_base_length_msec;
+  section.length_msec = loop_length_msec;
+  section.length_fixed = loop_length_fixed;
+  section.beat_repeats = audio_beat.loop_repeats <= 1 ? 1
+                       : audio_beat.loop_repeats <= 2 ? 2 : 4;
+  section.swing_amount = loop_swing_amount;
+}
+
+static void restore_active_loop_section_pattern_metadata(void)
+{
+  const auto& section = loop_sections[current_loop_section];
+  if (beat_format == beat_format_t::pattern) {
+    snprintf(beat_name, sizeof(beat_name), "%s", section.pattern_name);
+    beat_pattern_base_length_msec = section.pattern_base_length_msec;
+    beat_tempo_bpm_x2 = section.pattern_tempo_bpm_x2;
+    beat_tempo_reference_bpm_x2 = section.pattern_tempo_reference_bpm_x2;
+    beat_tempo_reference_base_length_msec =
+      section.pattern_tempo_reference_base_length_msec;
+    audio_beat.loop_repeats = section.beat_repeats <= 1 ? 1
+                            : section.beat_repeats <= 2 ? 2 : 4;
+    loop_swing_amount = quantized_swing_amount(section.swing_amount);
+  }
+  // Audio Beat owns one Project-wide transport. Pattern and Beat-less Sections
+  // restore their own cycle so a Section with Repeat 1 never inherits the
+  // duration of a Repeat 2/4 neighbour.
+  if (beat_format != beat_format_t::audio && section.length_msec != 0) {
+    loop_length_msec = section.length_msec;
+    loop_length_fixed = section.length_fixed;
+  }
+}
+
+static void update_loop_layer_sequence(void)
+{
+  uint16_t max_layer = 0;
+  for (uint8_t section = 0; section < loop_section_count; ++section) {
+    for (const auto& event : loop_sections[section].events) {
+      max_layer = std::max<uint16_t>(max_layer, event.layer);
+    }
+  }
+  loop_layer_seq = max_layer == UINT16_MAX ? 1 : max_layer + 1;
+}
+
+static void reset_loop_sections_to_one(void)
+{
+  loop_events_guard_t guard;
+  for (auto& section : loop_sections) { section = loop_section_data_t{}; }
+  current_loop_section = 0;
+  loop_section_count = 1;
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
+  loop_section_delete_confirm = -1;
+  loop_section_delete_confirm_until_msec = 0;
+}
+
+static void start_pattern_tail(pattern_play_state_t& pattern, uint32_t now)
+{
+  pattern.tail_active = true;
+  pattern.tail_until = now + 4u * loop_quantize_step_ms(loop_length_msec);
+}
+
+static void finish_pattern_pad(performance_page_t page, uint8_t pad, uint32_t position, uint32_t now)
+{
+  auto& pattern = part_pattern[(int)page];
+  const uint16_t layer = pattern.held_layer[pad];
+  pattern.held_layer[pad] = 0;
+  if (pattern.active_root == pad && pattern.root_layer == layer && pattern.has_saved_phrase) {
+    start_pattern_tail(pattern, now);
+  }
+  if (!layer || !loop_playing || !loop_length_msec) { return; }
+  uint32_t at = quantize_loop_note_off_pos_ms(position, loop_length_msec);
+  {
+    loop_events_guard_t guard;
+    at = separate_overlapping_note_off(layer, at, now - pads[pad].press_msec, loop_length_msec);
+  }
+  push_loop_event(page, pad, loop_event_type_t::note_off, at, layer, bass_root_flag);
+}
+
+static void close_pattern_pads(uint32_t position, uint32_t now)
+{
+  if (!uses_pattern_gate(current_page)) { return; }
+  for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+    if (pattern_input_mask & (1u << pad)) {
+      finish_pattern_pad(current_page, pad, position, now);
+      pattern_input_mask &= ~(1u << pad);
+    }
+  }
+}
+
+static void close_pattern_pads_now()
+{
+  const uint32_t now = M5.millis();
+  close_pattern_pads(loop_pos_ms(now), now);
+}
+
+// Close the old section's recorded gates at its cycle end before changing the
+// recording destination. The physical voices remain marked live and are
+// released by their eventual button-up edge without writing into the new
+// section.
+static void close_active_recording_layers_for_loop_section(void)
+{
+  close_pattern_pads(0, M5.millis());
+  for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+    const uint16_t layer = loop_active_layer[pad];
+    if (layer != 0) {
+      push_loop_event(pad, loop_event_type_t::note_off, 0, layer);
+      loop_active_layer[pad] = 0;
+      loop_deferred_note_on_layer[pad] = 0;
+    }
+  }
+  for (uint8_t part = 0; part < (uint8_t)performance_page_t::max; ++part) {
+    const auto performance_part = (performance_page_t)part;
+    for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+      const uint16_t layer = synth_loop_active_layer[part][pad];
+      if (layer != 0 && performance_part != performance_page_t::drum) {
+        push_loop_event(performance_part, pad, loop_event_type_t::note_off, 0, layer);
+      }
+      synth_loop_active_layer[part][pad] = 0;
+      synth_deferred_note_on_layer[part][pad] = 0;
+    }
+    if (pitch_bend_record_layer[part] != 0) {
+      push_loop_event(performance_part, 0, loop_event_type_t::pitch_bend_center,
+                      0, pitch_bend_record_layer[part]);
+      pitch_bend_record_layer[part] = 0;
+    }
+  }
+}
+
+static void release_old_loop_section_recorded_voices(void)
+{
+  for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+    if (sample_sounding_layer[pad] != 0 && !sample_voice_live[pad]) {
+      sampler_audio_t::stop(pad);
+      stop_sample_grid_loop(pad, false);
+      sample_sounding_layer[pad] = 0;
+    }
+    loop_deferred_live_pad[pad] = false;
+    loop_deferred_live_layer[pad] = 0;
+    loop_deferred_live_start_frame[pad] = 0;
+  }
+  for (const performance_page_t part : { performance_page_t::melody,
+                                         performance_page_t::bass,
+                                         performance_page_t::chord }) {
+    for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+      if (synth_sounding_layer[(uint8_t)part][pad] != 0
+       && !synth_trigger_state[(uint8_t)part][pad].live) {
+        release_synth_trigger(part, pad);
+      }
+    }
+    auto& bend = page_pitch_bend[(uint8_t)part];
+    if (!bend.down_held && !bend.up_held
+     && (part == performance_page_t::melody || part == performance_page_t::bass)) {
+      reset_page_pitch_bend(part, true);
+    }
+  }
+}
+
+// A hold that spans a queued section switch must never overwrite a
+// different section's mix, even when deletion reuses the same index.
+static void cancel_mixer_gestures()
+{
+  cancel_hold_progress(hold_progress_kind_t::mix_save);
+  motion_yaw_end(motion_yaw_owner_t::mixer);
+  mixer_held_part = -1;
+  std::fill(mixer_pad_armed, mixer_pad_armed + def::pad::pad_count, false);
+  std::fill(mixer_pad_adjusted, mixer_pad_adjusted + def::pad::pad_count, false);
+  mixer_notice[0] = 0;
+  mixer_notice_until_msec = 0;
+}
+
+static void activate_loop_section(uint8_t target)
+{
+  if (target >= loop_section_count || target == current_loop_section) {
+    pending_loop_section = -1;
+    request_header_draw();
+    return;
+  }
+  close_active_recording_layers_for_loop_section();
+  release_old_loop_section_recorded_voices();
+  if (mixer_active) { cancel_mixer_gestures(); }
+  const auto previous_mix = active_mix();
+  store_active_loop_section_pattern_metadata();
+  for (auto& history : loop_undo_history) { history.clear(); }
+  {
+    loop_events_guard_t guard;
+    current_loop_section = target;
+  }
+  restore_active_loop_section_pattern_metadata();
+  if (audio_beat.isValid() && loop_sections[current_loop_section].audio_beat_removed) {
+    stop_audio_beat();
+  }
+  // Entering a cleared section must wait for the first hit, not start the
+  // twenty-second capture timer at the preceding section's loop boundary.
+  if (!loop_length_fixed) { loop_playing = false; }
+  loop_prev_pos_ms = loop_playing && loop_length_fixed && loop_length_msec
+    ? loop_length_msec - 1u : 0u;
+  loop_start_msec = M5.millis();
+  apply_mix_changes(previous_mix);
+  auto_configure_loop_grid(loop_length_msec);
+  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
+  refresh_sample_grid_loop_intervals();
+  update_loop_layer_sequence();
+  pending_loop_section = -1;
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+  request_header_draw();
+  request_wave_draw();
+  request_fn_draw(2);
+}
+
+static void request_loop_section(int direction)
+{
+  if (direction == 0 || loop_section_count <= 1) { return; }
+  if (pending_loop_section_delete >= 0) {
+    show_status_message("SECTION DELETE PENDING", 1000, false);
+    return;
+  }
+  apply_pending_synth_sound_swing();
+  const int base = pending_loop_section >= 0
+    ? pending_loop_section : current_loop_section;
+  const int target = std::clamp<int>(base + direction, 0, loop_section_count - 1);
+  if (target == current_loop_section) {
+    pending_loop_section = -1;
+  } else if (loop_playing && loop_length_fixed) {
+    pending_loop_section = (int8_t)target;
+  } else {
+    activate_loop_section((uint8_t)target);
+  }
+  request_header_draw();
+}
+
+static bool add_loop_section(loop_section_add_mode_t mode)
+{
+  if (loop_section_count >= loop_section_max) { return false; }
+  // If Add is requested while a recorded gate is physically held, close its
+  // stored layer at the upcoming boundary before copying. A duplicate keeps
+  // the same safe wraparound Note Off; a blank section excludes that recorded
+  // layer. In both cases the live voice remains owned by the finger until
+  // release.
+  if (loop_playing && loop_length_fixed) {
+    close_active_recording_layers_for_loop_section();
+  }
+  store_active_loop_section_pattern_metadata();
+  const uint8_t insert = current_loop_section + 1u;
+  loop_section_data_t added;
+  added.events.reserve(loop_event_max);
+  {
+    loop_events_guard_t guard;
+    const auto& source = loop_sections[current_loop_section];
+    if (mode == loop_section_add_mode_t::duplicate_current) {
+      added.events.assign(source.events.begin(), source.events.end());
+    } else {
+      for (const auto& event : source.events) {
+        if ((event.page == performance_page_t::drum && event.layer == 0)
+         || is_part_pattern_event(event)) {
+          added.events.push_back(event);
+        }
+      }
+    }
+    snprintf(added.pattern_name, sizeof(added.pattern_name), "%s",
+             source.pattern_name);
+    added.pattern_base_length_msec = source.pattern_base_length_msec;
+    added.pattern_tempo_bpm_x2 = source.pattern_tempo_bpm_x2;
+    added.pattern_tempo_reference_bpm_x2 = source.pattern_tempo_reference_bpm_x2;
+    added.pattern_tempo_reference_base_length_msec =
+      source.pattern_tempo_reference_base_length_msec;
+    added.length_msec = source.length_msec;
+    added.length_fixed = source.length_fixed;
+    added.beat_repeats = source.beat_repeats;
+    added.swing_amount = source.swing_amount;
+    added.mix = source.mix;
+    added.audio_beat_removed = source.audio_beat_removed;
+    for (uint8_t section = loop_section_count; section > insert; --section) {
+      loop_sections[section] = std::move(loop_sections[section - 1u]);
+    }
+    loop_sections[insert] = std::move(added);
+    ++loop_section_count;
+  }
+  for (auto& history : loop_undo_history) { history.clear(); }
+  if (loop_playing && loop_length_fixed) { pending_loop_section = (int8_t)insert; }
+  else { activate_loop_section(insert); }
+  request_header_draw();
+  return true;
+}
+
+static void delete_active_loop_section_now(void)
+{
+  if (loop_section_count <= 1) { return; }
+  close_active_recording_layers_for_loop_section();
+  release_old_loop_section_recorded_voices();
+  if (mixer_active) { cancel_mixer_gestures(); }
+  const auto previous_mix = active_mix();
+  const uint8_t removed = current_loop_section;
+  {
+    loop_events_guard_t guard;
+    for (uint8_t section = removed; section + 1u < loop_section_count; ++section) {
+      loop_sections[section] = std::move(loop_sections[section + 1u]);
+    }
+    loop_sections[loop_section_count - 1u] = loop_section_data_t{};
+    --loop_section_count;
+    current_loop_section = std::min<uint8_t>(removed, loop_section_count - 1u);
+  }
+  restore_active_loop_section_pattern_metadata();
+  if (audio_beat.isValid() && loop_sections[current_loop_section].audio_beat_removed) {
+    stop_audio_beat();
+  }
+  // Entering a cleared section must wait for the first hit, not start the
+  // twenty-second capture timer at the preceding section's loop boundary.
+  if (!loop_length_fixed) { loop_playing = false; }
+  loop_prev_pos_ms = loop_playing && loop_length_fixed && loop_length_msec
+    ? loop_length_msec - 1u : 0u;
+  loop_start_msec = M5.millis();
+  apply_mix_changes(previous_mix);
+  auto_configure_loop_grid(loop_length_msec);
+  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
+  refresh_sample_grid_loop_intervals();
+  for (auto& history : loop_undo_history) { history.clear(); }
+  update_loop_layer_sequence();
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+  request_header_draw();
+  request_wave_draw();
+  request_fn_draw(2);
+}
+
+static bool request_delete_loop_section(void)
+{
+  if (loop_section_count <= 1) { return false; }
+  const uint32_t now = M5.millis();
+  if (loop_section_delete_confirm != (int8_t)current_loop_section
+   || (int32_t)(now - loop_section_delete_confirm_until_msec) >= 0) {
+    loop_section_delete_confirm = (int8_t)current_loop_section;
+    loop_section_delete_confirm_until_msec = now + 2500;
+    show_status_message("PRESS AGAIN: DELETE SECTION", 2500, false);
+    return true;
+  }
+  loop_section_delete_confirm = -1;
+  if (loop_playing && loop_length_fixed) {
+    pending_loop_section_delete = (int8_t)current_loop_section;
+    show_status_message("SECTION DELETE QUEUED", 1400, false);
+  } else {
+    delete_active_loop_section_now();
+    show_status_message("LOOP SECTION DELETED", 1400, false);
+  }
+  return true;
+}
+
+static void commit_pending_loop_section_at_boundary(void)
+{
+  if (pending_loop_section_delete == (int8_t)current_loop_section) {
+    delete_active_loop_section_now();
+    return;
+  }
+  if (pending_loop_section >= 0
+   && pending_loop_section < (int8_t)loop_section_count) {
+    activate_loop_section((uint8_t)pending_loop_section);
+  }
+}
+
 static void loop_transport_started_visual(void)
 {
+  // PLAY/STOP changes only when the transport changes state. Do not request
+  // this tile from every recorded note (or every Pad Repeat pulse), otherwise
+  // the Fn image visibly refreshes throughout loop playback.
+  request_fn_draw(0);
   // A stopped piano-roll may have a compact length overlay. Starting from a
   // Pad must clear it just like the PLAY button, rather than leaving it above
   // append-only note updates.
@@ -22937,7 +26561,8 @@ static void loop_finish_length_capture(uint32_t now)
   if (elapsed < loop_min_length_ms) { elapsed = loop_min_length_ms; }
   loop_length_msec = elapsed;
   loop_length_fixed = true;
-  auto_configure_loop_grid(loop_length_msec);
+  // Quantize the first take on the same grid the player selected before REC.
+  refresh_loop_grid_timing(loop_length_msec);
   loop_capture_zero_until_msec = 0;
   quantize_loop_events_to_length(loop_length_msec);
   if (beat_format == beat_format_t::pattern) {
@@ -22950,7 +26575,7 @@ static void loop_finish_length_capture(uint32_t now)
     beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
     beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
     audio_beat.loop_repeats = 1;
-    if (requested_repeats > 1) { set_beat_repeat(requested_repeats); }
+    if (requested_repeats > 1) { set_beat_repeat(requested_repeats, true); }
   }
   invalidate_loop_timeline_cache();
   loop_prev_pos_ms = loop_length_msec - 1;
@@ -22960,10 +26585,19 @@ static void loop_finish_length_capture(uint32_t now)
   loop_record_enabled = true;
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
 }
 
-static void loop_toggle_play(void);
+// Keep finalization on the input/UI task, just like pressing END.
+static void service_pattern_capture_limit(uint32_t now)
+{
+  if (beat_format != beat_format_t::pattern || !loop_playing || !loop_record_enabled
+   || loop_length_fixed || (int32_t)(now - loop_start_msec) < (int32_t)pattern_beat_max_ms) { return; }
+  loop_finish_length_capture(now);
+  request_wave_draw();
+  request_all_fn_draw();
+}
 
 static void loop_handle_top_button(void)
 {
@@ -22979,8 +26613,74 @@ static void loop_handle_top_button(void)
   request_all_fn_draw();
 }
 
+static void reset_part_pattern_inputs()
+{
+  for (auto page : pattern_parts) {
+    auto& pattern = part_pattern[(int)page];
+    if (pattern.short_voice >= 0) { release_synth_trigger(page, pattern.short_voice, 4); }
+    if (pattern.phrase_voice >= 0) { release_synth_trigger(page, pattern.phrase_voice, 4); }
+    const int8_t phrase_root = pattern.phrase_root;
+    const bool saved = pattern.has_saved_phrase;
+    pattern = {};
+    pattern.has_saved_phrase = saved;
+    pattern.phrase_root = phrase_root;
+  }
+  pattern_section = UINT8_MAX;
+}
+
+static void select_pattern_root(performance_page_t page, uint8_t pad, uint8_t flags, uint8_t velocity, uint16_t layer,
+                                bool retrigger)
+{
+  auto& pattern = part_pattern[(int)page];
+  pattern.root_layer = layer;
+  pattern.tail_active = false;
+  pattern.chord_flags = flags & 0x0F;
+  const int old = pattern.active_root;
+  pattern.active_root = pad;
+  if (retrigger && pattern.phrase_source >= 0 && !loop_is_muted(page, pad)
+   && !loop_is_muted(page, (uint8_t)pattern.phrase_source)) {
+    if (pattern.phrase_voice >= 0) { release_synth_trigger(page, pattern.phrase_voice, 4); }
+    if (page == performance_page_t::chord) { release_other_chord_roots(pad); }
+    trigger_synth_pad(page, pad, pattern.chord_flags, false, velocity);
+    pattern.phrase_voice = pad;
+    // A later pattern Off can still end a long note. An early Off hands
+    // this attack to the short-voice timer for the rest of one Note Grid.
+    pattern.gesture_gate = true;
+    pattern.short_off = M5.millis() + loop_quantize_step_ms(loop_length_msec);
+    synth_sounding_layer[(uint8_t)page][pad] = pattern.phrase_layer;
+    pattern.pending_fill = -1;
+  }
+  if (current_page == page && old != pad) {
+    if (old >= 0) { request_pad_state_draw(old); }
+    request_pad_state_draw(pad);
+  }
+}
+
+static bool defer_gesture_release(pattern_play_state_t& pattern, uint32_t now)
+{
+  if (!pattern.gesture_gate) { return false; }
+  pattern.gesture_gate = false;
+  if ((int32_t)(now - pattern.short_off) >= 0) { return false; }
+  pattern.short_voice = pattern.phrase_voice;
+  pattern.phrase_voice = -1;
+  return true;
+}
+
+static void pattern_play_short(performance_page_t page, uint8_t pad, uint8_t velocity)
+{
+  auto& pattern = part_pattern[(int)page];
+  if (performance_page_part_muted(page)
+   || loop_is_muted(page, pad)) { return; }
+  if (page == performance_page_t::chord) { release_other_chord_roots(pad); }
+  trigger_synth_pad(page, pad, pattern.chord_flags, false, velocity);
+  pattern.phrase_voice = -1;
+  pattern.short_voice = pad;
+  // Only user fills (live or recorded) reach this path, never MIDI steps.
+  pattern.short_off = M5.millis() + std::max<uint32_t>(90, loop_quantize_step_ms(loop_length_msec));
+}
+
 static void trigger_loop_event(const loop_event_t& event, bool live_input = false,
-                               bool start_at_anchor = false)
+                               bool start_at_anchor = false, bool pattern_attack_due = false)
 {
   if (loop_event_is_pitch_bend(event.type)) {
     if (event.page != performance_page_t::melody && event.page != performance_page_t::bass) { return; }
@@ -22992,6 +26692,86 @@ static void trigger_loop_event(const loop_event_t& event, bool live_input = fals
   }
   int pad = event.pad;
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  uint8_t midi_note = event.midi_note;
+  uint8_t chord_flags = event.chord_flags;
+  bool play_recorded_tap = false;
+  if (has_pattern_play(event.page) && !live_input) {
+    auto& pattern = part_pattern[(int)event.page];
+    const bool free = free_play_for(event.page) || !pattern.has_saved_phrase;
+    const bool root_event = event.chord_flags & bass_root_flag;
+    const bool gated = uses_pattern_gate(event.page);
+    const bool played_note = pattern.has_saved_phrase
+      && !(event.chord_flags & (bass_pattern_flag | bass_fill_flag));
+    if (!free && (root_event || played_note)) {
+      if (event.type == loop_event_type_t::note_on) {
+        select_pattern_root(event.page, pad, chord_flags, event.velocity, event.layer, !pattern_attack_due);
+        // Older projects recorded only taps. Treat a missing release as a tap.
+        if (gated && pattern.has_saved_phrase && root_event && !(chord_flags & paired_root_flag)
+         && pattern.held_layer[pad] != event.layer) {
+          start_pattern_tail(pattern, M5.millis());
+        }
+      } else if (gated && pattern.has_saved_phrase && pattern.active_root == pad
+              && pattern.root_layer == event.layer) {
+        start_pattern_tail(pattern, M5.millis());
+      }
+      return;
+    }
+    if (root_event) {
+      play_recorded_tap = event.type == loop_event_type_t::note_on
+                       && !(gated && (chord_flags & paired_root_flag));
+      chord_flags &= 0x0F;
+    }
+    if (event.chord_flags & bass_fill_flag) {
+      if (!free && pattern.phrase_source < 0 && !pattern_attack_due && event.type == loop_event_type_t::note_on
+       && (!gated || !pattern.has_saved_phrase || pattern.active_root >= 0)) {
+        const int root = pattern.active_root;
+        pattern_play_short(event.page, root >= 0 ? (uint8_t)root : (uint8_t)pad, event.velocity);
+        pattern.last_hit_position = event.pos_ms;
+      }
+      return;
+    }
+    const bool imported_pattern = is_bass_pattern_event(event);
+    if (is_part_pattern_event(event) && free) { return; }
+    if (!free) {
+      if (!is_part_pattern_event(event) && pattern.has_saved_phrase) { return; }
+      if (event.type == loop_event_type_t::note_off) {
+        if (pattern.phrase_source != event.pad
+         || pattern.phrase_layer != event.layer) { return; }
+        pattern.phrase_source = -1;
+        if (pattern.phrase_voice < 0) { return; }
+        if (pattern.gesture_gate && defer_gesture_release(pattern, M5.millis())) { return; }
+        pad = pattern.phrase_voice;
+        pattern.phrase_voice = -1;
+      } else if (!loop_is_muted(event.page, event.pad)) {
+        const int root = pattern.active_root;
+        if (pattern.phrase_voice >= 0) { release_synth_trigger(event.page, pattern.phrase_voice, 4); }
+        pattern.phrase_voice = -1;
+        pattern.gesture_gate = false;
+        pattern.phrase_source = event.pad;
+        pattern.phrase_layer = event.layer;
+        if (gated && root < 0) { return; }
+        if (imported_pattern && root >= 0) {
+          uint8_t selected_note = 0;
+          if (performance_notes(performance_page_t::bass, root, &selected_note, 1, -1)) {
+            midi_note = std::clamp<int>(event.midi_note + selected_note - bass_imported_root_note,
+                                        0, 127);
+          }
+        } else if (event.page == performance_page_t::chord && root >= 0) {
+          pad = root;
+          chord_flags = pattern.chord_flags;
+        } else if (root >= 0 && pattern.phrase_root >= 0) {
+          const int order = pad_display_number(event.pad) + pad_display_number(root)
+                          - pad_display_number(pattern.phrase_root) - 1;
+          pad = display_order_to_pad((uint8_t)std::clamp(order, 0, (int)def::pad::pad_count - 1));
+        }
+        pattern.phrase_voice = pad;
+        pattern.short_voice = -1;
+        pattern.last_hit_position = event.pos_ms;
+      } else {
+        return;
+      }
+    }
+  }
   if (event.page != performance_page_t::sample) {
     // CH10 percussion is always One Shot, so Drum Note Off is not playable.
     if (event.page == performance_page_t::drum
@@ -23030,9 +26810,15 @@ static void trigger_loop_event(const loop_event_t& event, bool live_input = fals
       if (event.page == performance_page_t::chord) {
         release_other_chord_roots((uint8_t)pad);
       }
-      trigger_synth_pad(event.page, (uint8_t)pad, event.chord_flags, live_input,
-                        event.velocity);
+      trigger_synth_pad(event.page, (uint8_t)pad, chord_flags, live_input,
+                        event.velocity, midi_note, uses_pattern_gate(event.page)
+                        && (event.chord_flags & arp_rhythm_flags) == arp_rhythm_flags);
       synth_sounding_layer[(uint8_t)event.page][pad] = event.layer;
+      if (play_recorded_tap) {
+        auto& pattern = part_pattern[(int)event.page];
+        pattern.short_voice = pad;
+        pattern.short_off = M5.millis() + 90;
+      }
     }
     return;
   }
@@ -23057,6 +26843,8 @@ static void trigger_loop_event(const loop_event_t& event, bool live_input = fals
       } else {
         stop_sample_grid_loop(pad);
       }
+    } else if (slot.loop_enabled) {
+      stop_sample_grid_loop(pad);
     }
     sample_sounding_layer[pad] = 0;
     sample_voice_live[pad] = false;
@@ -23087,6 +26875,8 @@ static void trigger_loop_event(const loop_event_t& event, bool live_input = fals
 
 static void loop_toggle_play(void)
 {
+  close_pattern_pads_now();
+  reset_part_pattern_inputs();
   uint32_t now = M5.millis();
   if (loop_playing) {
     finish_performance_recording();
@@ -23106,7 +26896,6 @@ static void loop_toggle_play(void)
     sampler_audio_t::stopAll();
     clear_sample_grid_loops();
     apply_synth_tones(true);
-    reset_mixer_mix();
     loop_reset_recording_state_if_empty();
   } else {
     if (performance_record_armed && !begin_performance_recording()) {
@@ -23114,7 +26903,6 @@ static void loop_toggle_play(void)
       request_header_draw();
       show_status_message("RECORDING UNAVAILABLE", 1800, false);
     }
-    apply_pending_mixer_snapshot();
     // 先頭(0ms)のイベントも、再生開始時の最初の境界通過として必ず発火させる。
     // 0msから始めると event_pos == 0 が既通過と見なされ、先頭の音だけ抜ける。
     loop_prev_pos_ms = loop_length_msec ? loop_length_msec - 1u : 0;
@@ -23296,7 +27084,7 @@ static bool apply_post_chop_timing(bool make_loop)
 
   const bool was_playing = loop_playing;
   if (was_playing) { loop_toggle_play(); }
-  stop_all_audio(false);
+  stop_all_audio();
   if (make_loop && !post_chop_fit_to_beat && audio_beat.isValid()
    && beat_format != beat_format_t::pattern) {
     clear_audio_beat();
@@ -23363,8 +27151,10 @@ static bool apply_post_chop_make_loop(void)
   return true;
 }
 
-static void stop_all_audio(bool reset_mixer)
+static void stop_all_audio(void)
 {
+  close_pattern_pads_now();
+  reset_part_pattern_inputs();
   const bool was_loop_playing = loop_playing;
   sampler_music_player_t::stop();
   if (was_loop_playing) { finish_performance_recording(); }
@@ -23388,7 +27178,7 @@ static void stop_all_audio(bool reset_mixer)
   std::fill(pitch_bend_record_layer,
             pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
   sampler_audio_t::stopAll();
-  if (reset_mixer && was_loop_playing) { reset_mixer_mix(); }
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   apply_synth_tones(true);
   loop_reset_recording_state_if_empty();
@@ -23436,8 +27226,59 @@ static bool loop_undo_current_page(void)
         return e.page == current_page && e.layer == layer;
       }), loop_events.end());
   }
+  loop_reset_recording_state_if_empty();
   invalidate_loop_timeline_cache();
   request_wave_draw();
+  return true;
+}
+
+// A second toggle tap edits the gate belonging to the audible (or queued)
+// attack. Replaying the sequence never has to infer toggle parity.
+static bool record_sample_repeat_stop(uint8_t pad, uint32_t raw_pos)
+{
+  const uint16_t pending = loop_deferred_note_on_layer[pad];
+  if (!pending && !sample_grid_loop_active[pad] && !sample_whole_loop_active[pad]) {
+    return false;
+  }
+  const uint16_t layer = pending ? pending : sample_sounding_layer[pad];
+  if (pending) { loop_deferred_note_on_layer[pad] = 0; }
+  if (!pending || sample_sounding_layer[pad] == layer) { stop_sample_grid_loop(pad); }
+  // A repeat started in PLAY has no recorded attack to attach a release to.
+  if (!layer) { return true; }
+
+  uint32_t pos = loop_length_fixed ? quantize_loop_note_off_pos_ms(raw_pos, loop_length_msec)
+                                   : raw_pos;
+  {
+    loop_events_guard_t guard;
+    auto matches = [pad, layer](const loop_event_t& e) {
+      return e.page == performance_page_t::sample && e.pad == pad && e.layer == layer;
+    };
+    auto attack = std::find_if(loop_events.begin(), loop_events.end(), [&](const auto& e) {
+      return matches(e) && e.type == loop_event_type_t::note_on;
+    });
+    if (attack == loop_events.end()) { return true; }
+    if (loop_length_fixed) {
+      if (pending || pos == attack->pos_ms
+       || (loop_forward_distance_ms(attack->pos_ms, raw_pos, loop_length_msec) < loop_length_msec / 2
+        && loop_forward_distance_ms(attack->pos_ms, pos, loop_length_msec) >= loop_length_msec / 2)) {
+        pos = loop_note_off_after_note_on(attack->pos_ms, loop_length_msec);
+      }
+    } else if (pos <= attack->pos_ms) {
+      pos = attack->pos_ms + 1;
+    }
+    auto release = std::find_if(loop_events.begin(), loop_events.end(), [&](const auto& e) {
+      return matches(e) && e.type == loop_event_type_t::note_off;
+    });
+    if (release != loop_events.end()) {
+      release->pos_ms = pos;
+    } else if (loop_events.size() < loop_event_max) {
+      loop_events.emplace_back(pad, loop_event_type_t::note_off, pos, layer);
+    } else {
+      loop_record_full_notice_pending = true;
+      return true;
+    }
+    invalidate_loop_timeline_cache();
+  }
   return true;
 }
 
@@ -23468,38 +27309,21 @@ static void loop_record_pad(int pad)
     }
   }
   uint32_t raw_pos = restarted_transport ? 0 : loop_record_pos_ms(now);
-  const bool anchor_sync = sampler_pool_t::slot[pad].beatAnchorValid()
-                        && !sampler_pool_t::slot[pad].loop_enabled
-                        && loop_length_fixed;
+  const auto& slot = sampler_pool_t::slot[pad];
+  if (slot.loop_enabled && !slot.hold_enabled && record_sample_repeat_stop(pad, raw_pos)) { return; }
+  const bool anchor_sync = slot.beatAnchorValid() && !slot.loop_enabled
+                        && loop_length_fixed && loop_length_msec;
   bool defer_note_on = false;
-  uint32_t pos = anchor_sync
-    ? weighted_quantize_loop_pos_ms(raw_pos, loop_length_msec, loop_quantize_steps())
+  uint16_t layer = loop_layer_seq++;
+  if (!layer) { layer = loop_layer_seq++; }
+  if (slot.hold_enabled) { loop_active_layer[pad] = layer; }
+  const uint32_t pos = anchor_sync
+    ? play_beat_point_pad(pad, raw_pos, layer)
     : loop_record_note_on_pos_ms(raw_pos, true, &defer_note_on);
   const bool missed_deferred_grid = defer_note_on && !loop_deferred_grid_is_still_ahead(pos);
-  uint16_t layer = loop_layer_seq++;
-  if (sampler_pool_t::slot[pad].hold_enabled) {
-    loop_active_layer[pad] = layer;
-  }
-  if (anchor_sync) {
-    if (restarted_transport) {
-      // performance_event_time() can precede the freshly assigned
-      // loop_start_msec by a few milliseconds. Recomputing transport time in
-      // trigger_anchor_synced_pad() would then wrap the unsigned position and
-      // may classify this first hit as a future event without queuing it.
-      // At transport zero there is no preceding cycle for Anchor pre-roll, so
-      // start explicitly at the beat anchor, matching PLAY-button startup.
-      trigger_loop_event({ (uint8_t)pad, loop_event_type_t::note_on,
-                           0, layer }, true, true);
-    } else {
-      // The recorded event normally supplies this attack. Keep a matching
-      // live reservation as a fallback because the 1ms playback scan may
-      // already have crossed the Anchor pre-roll while the event is appended.
-      // service_loop() compares the layer and emits only whichever path wins.
-      trigger_anchor_synced_pad(pad, true, layer);
-    }
-  } else if (defer_note_on && !missed_deferred_grid) {
+  if (defer_note_on && !missed_deferred_grid) {
     loop_deferred_note_on_layer[pad] = layer;
-  } else {
+  } else if (!anchor_sync) {
     trigger_loop_event({ (uint8_t)pad, loop_event_type_t::note_on, raw_pos, layer }, true);
     // A short Hold released in the same drained input batch must remain
     // audible until its recorded minimum-gate Note Off.
@@ -23512,19 +27336,39 @@ static void loop_record_pad(int pad)
   }
   // Live audio must never wait for vector maintenance or the playback task.
   push_loop_event((uint8_t)pad, loop_event_type_t::note_on, pos, layer);
-  request_fn_draw(0);  // 再生状態が変わるためPLAY/STOPアイコンを更新
 }
 
 static void loop_record_pad_release(int pad)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
-  if (!slot.isValid() || !slot.hold_enabled || loop_active_layer[pad] == 0) { return; }
+  if (!slot.isValid() || !slot.hold_enabled) { return; }
+  if (loop_active_layer[pad] == 0) {
+    // A Loop Section boundary closes the old section's recorded layer while the
+    // finger keeps ownership of the live voice. Its later release must stop
+    // audio without creating a Note Off in the newly selected page.
+    if (sample_voice_live[pad]) {
+      sampler_audio_t::release((uint8_t)pad);
+      stop_sample_grid_loop(pad, false);
+      sample_voice_live[pad] = false;
+      sample_sounding_layer[pad] = 0;
+    }
+    return;
+  }
   uint32_t now = performance_event_time();
   uint32_t raw_pos = loop_record_pos_ms(now);
   uint32_t pos = loop_length_fixed ? quantize_loop_note_off_pos_ms(raw_pos, loop_length_msec) : raw_pos;
   uint16_t layer = loop_active_layer[pad];
   loop_active_layer[pad] = 0;
+  if (loop_grid_transport_active() && slot.beatAnchorValid() && !slot.loop_enabled && loop_live_min_gate_until[pad]
+   && (int32_t)(loop_live_min_gate_until[pad] - now) > 0) {
+    const uint32_t remaining = loop_live_min_gate_until[pad] - now;
+    pos = (raw_pos + remaining) % loop_length_msec;
+    push_loop_event((uint8_t)pad, loop_event_type_t::note_off, pos, layer);
+    loop_live_release_layer[pad] = layer;
+    set_loop_live_release_pending((uint8_t)pad, true);
+    return;
+  }
   if (loop_deferred_note_on_layer[pad] == layer) {
     loop_deferred_note_on_layer[pad] = 0;
     auto note_on = std::find_if(loop_events.begin(), loop_events.end(), [layer](const loop_event_t& e) {
@@ -23550,6 +27394,10 @@ static void loop_record_pad_release(int pad)
     }
     invalidate_loop_timeline_cache();
     return;
+  }
+  if (loop_length_fixed) {
+    pos = separate_overlapping_note_off(
+      layer, pos, now - pads[pad].press_msec, loop_length_msec);
   }
   trigger_loop_event({ (uint8_t)pad, loop_event_type_t::note_off, raw_pos, layer });
   push_loop_event((uint8_t)pad, loop_event_type_t::note_off, pos, layer);
@@ -23585,10 +27433,10 @@ static void loop_record_synth_pad(performance_page_t page, int pad,
   bool defer_note_on = false;
   uint32_t pos = loop_record_note_on_pos_ms(raw_pos, true, &defer_note_on);
   const bool missed_deferred_grid = defer_note_on && !loop_deferred_grid_is_still_ahead(pos);
-  if (chord_root) {
+  if (chord_root || page == performance_page_t::melody) {
     for (uint8_t other = 0; other < def::pad::pad_count; ++other) {
       if (other == (uint8_t)pad
-       || chord_degree_for_order(pad_display_number(other) - 1) == 0) { continue; }
+       || (chord_root && chord_degree_for_order(pad_display_number(other) - 1) == 0)) { continue; }
       uint16_t old_layer = synth_loop_active_layer[(uint8_t)page][other];
       if (old_layer == 0) { continue; }
       synth_loop_active_layer[(uint8_t)page][other] = 0;
@@ -23625,7 +27473,6 @@ static void loop_record_synth_pad(performance_page_t page, int pad,
   }
   push_loop_event(page, (uint8_t)pad, loop_event_type_t::note_on,
                   pos, layer, chord_flags, velocity);
-  request_fn_draw(0);
 }
 
 static void loop_record_synth_pad_release(performance_page_t page, int pad)
@@ -23671,11 +27518,13 @@ static void loop_record_synth_pad_release(performance_page_t page, int pad)
     return;
   }
   if (layer == 0) { release_synth_trigger(page, (uint8_t)pad); return; }
-  uint32_t raw_pos = loop_record_pos_ms(performance_event_time());
+  const uint32_t now = performance_event_time();
+  uint32_t raw_pos = loop_record_pos_ms(now);
   uint32_t pos = loop_length_fixed
     ? quantize_loop_note_off_pos_ms(raw_pos, loop_length_msec) : raw_pos;
   if (loop_length_fixed) {
-    pos = separate_overlapping_note_off(layer, pos, loop_length_msec);
+    pos = separate_overlapping_note_off(
+      layer, pos, now - pads[pad].press_msec, loop_length_msec);
   }
   // Do not clear synth_loop_active_layer before this immediate release. On
   // Pad-sourced chords the audio clock can otherwise start an older loop
@@ -23700,9 +27549,25 @@ static uint8_t pad_repeat_interval_half_steps(void)
   return pad_repeat_mode == pad_repeat_mode_t::half_grid ? 1 : 2;
 }
 
+// Keep the musical deadline for REC separate from the live sample start.
+static void schedule_pad_repeat(int pad, uint32_t previous_beat, uint32_t gap)
+{
+  const auto& slot = sampler_pool_t::slot[pad];
+  const uint32_t preroll = pad_repeat_page[pad] == performance_page_t::sample
+    ? sample_anchor_preroll_ms(slot) : 0;
+  // Leave the previous attack audible even if the lead-in exceeds the grid.
+  const uint32_t lead = preroll < gap ? preroll : gap / 2;
+  pad_repeat_next_msec[pad] = previous_beat + gap;
+  pad_repeat_start_msec[pad] = pad_repeat_next_msec[pad] - lead;
+}
+
 static void arm_pad_repeat_next(int pad, uint32_t now, bool preserve_phase = false)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  // This function is also used when the lever is already held before the Pad
+  // press. Register the Pad here so that first pulse continues into Repeat;
+  // previously only Pad-first/lever-second gestures entered the service mask.
+  pad_repeat_active_mask |= (uint16_t)(1u << pad);
   if (loop_grid_transport_active()) {
     const uint32_t pos = loop_pos_ms(now);
     if (!preserve_phase || !pad_repeat_transport_locked[pad]) {
@@ -23713,10 +27578,11 @@ static void arm_pad_repeat_next(int pad, uint32_t now, bool preserve_phase = fal
     pad_repeat_transport_locked[pad] = true;
     pad_repeat_next_pos_ms[pad] = loop_next_phase_position_ms(
       pos, pad_repeat_phase_half_step[pad], pad_repeat_interval_half_steps());
-    pad_repeat_next_msec[pad] = loop_transport_deadline_msec(now, pad_repeat_next_pos_ms[pad]);
+    const uint32_t gap = loop_transport_deadline_msec(now, pad_repeat_next_pos_ms[pad]) - now;
+    schedule_pad_repeat(pad, now, gap ? gap : loop_length_msec);
   } else {
     pad_repeat_transport_locked[pad] = false;
-    pad_repeat_next_msec[pad] = now + pad_repeat_interval_ms();
+    schedule_pad_repeat(pad, now, pad_repeat_interval_ms());
   }
 }
 
@@ -23733,7 +27599,7 @@ static void refresh_pad_repeat_grid_schedule(void)
   }
 }
 
-static void trigger_pad_repeat(performance_page_t page, int pad, int chord_flags = -1)
+static void trigger_pad_repeat(performance_page_t page, int pad, uint32_t until_beat, int chord_flags = -1)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   if (page != performance_page_t::sample) {
@@ -23746,11 +27612,23 @@ static void trigger_pad_repeat(performance_page_t page, int pad, int chord_flags
   arm_live_chop_override(pad);
   sample_voice_live[pad] = true;
   sample_sounding_layer[pad] = 0;
-  play_sample_once(pad);
+  uint32_t offset = 0;
+  if (slot.beatAnchorValid()) {
+    const uint32_t anchor = slot.beat_anchor_frame - slot.playStart();
+    if (!until_beat) {
+      offset = anchor;
+    } else if (until_beat < sample_anchor_preroll_ms(slot)) {
+      const uint32_t before = (uint64_t)until_beat * slot.sample_rate * sample_playback_pitch(slot)
+                            * sample_synth_pitch_scale_q12(slot) / (256000ull * 4096);
+      offset = anchor - std::min(anchor, before);
+    }
+    loop_deferred_live_pad[pad] = false;
+  }
+  play_sample_once(pad, offset);
 }
 
 static void loop_record_pad_repeat(performance_page_t page, int pad, uint32_t now,
-                                   bool scheduled, uint32_t scheduled_pos_ms)
+                                   bool scheduled, uint32_t scheduled_pos_ms, uint32_t until_beat)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count
    || !performance_pad_has_sound(page, (uint8_t)pad)) { return; }
@@ -23765,7 +27643,7 @@ static void loop_record_pad_repeat(performance_page_t page, int pad, uint32_t no
       play_audio_beat_at(0);
     }
   }
-  const uint32_t raw_pos = loop_record_pos_ms(now);
+  const uint32_t raw_pos = loop_record_pos_ms(now + until_beat);
   // The scheduler has already selected the musical position, including
   // Swing. Store it directly instead of snapping 0.5 Grid back onto Note Grid.
   const uint32_t pos = scheduled && loop_length_fixed && loop_length_msec
@@ -23775,8 +27653,7 @@ static void loop_record_pad_repeat(performance_page_t page, int pad, uint32_t no
   push_loop_event(page, (uint8_t)pad, loop_event_type_t::note_on, pos, layer,
                   chord_flags);
   pad_repeat_last_layer[pad] = layer;
-  trigger_pad_repeat(page, pad, chord_flags);  // Leverを倒してから押したPadは即時発音する。
-  request_fn_draw(0);
+  trigger_pad_repeat(page, pad, until_beat, chord_flags);  // Leverを倒してから押したPadは即時発音する。
 }
 
 static void stop_pad_repeat(int pad, bool record_note_off)
@@ -23810,15 +27687,15 @@ static void stop_pad_repeat(int pad, bool record_note_off)
 
 static void trigger_pad_repeat_pulse(int pad, uint32_t now,
                                      bool scheduled = false,
-                                     uint32_t scheduled_pos_ms = 0)
+                                     uint32_t scheduled_pos_ms = 0, uint32_t until_beat = 0)
 {
   performance_page_t page = (pad_repeat_next_msec[pad] || pad_repeat_transport_locked[pad])
     ? pad_repeat_page[pad] : current_page;
   pad_repeat_page[pad] = page;
   if (current_mode == sampler_mode_t::mode_rec) {
-    loop_record_pad_repeat(page, pad, now, scheduled, scheduled_pos_ms);
+    loop_record_pad_repeat(page, pad, now, scheduled, scheduled_pos_ms, until_beat);
   } else {
-    trigger_pad_repeat(page, pad);
+    trigger_pad_repeat(page, pad, until_beat);
   }
   mark_sound_priority();
   request_pad_state_draw(pad);
@@ -23857,7 +27734,7 @@ static void service_pad_repeat(uint32_t now)
    && (int32_t)(now - pad_repeat_release_confirm_msec) >= 0) {
     // Confirm against the latest full button state, rather than trusting the
     // first release edge emitted by the expander.
-    if ((prev_bitmask & pad_repeat_lever_mask) == 0) {
+    if (((prev_bitmask | assigned_local_control_mask) & pad_repeat_lever_mask) == 0) {
       set_pad_repeat_mode(pad_repeat_mode_t::none);
       return;
     }
@@ -23870,29 +27747,38 @@ static void service_pad_repeat(uint32_t now)
     active &= active - 1;
     if ((!pad_repeat_next_msec[pad] && !pad_repeat_transport_locked[pad])
      || !pads[pad].pressed || !performance_pad_has_sound(pad_repeat_page[pad], (uint8_t)pad)) { continue; }
-    if (pad_repeat_transport_locked[pad]) {
-      if (!loop_grid_transport_active()) {
-        arm_pad_repeat_next(pad, now);
-        continue;
-      }
-      if ((int32_t)(now - pad_repeat_next_msec[pad]) < 0) { continue; }
-      const uint32_t scheduled_pos = pad_repeat_next_pos_ms[pad];
-      trigger_pad_repeat_pulse(pad, now, true, scheduled_pos);
-      pad_repeat_next_pos_ms[pad] = loop_next_phase_position_ms(
-        pad_repeat_next_pos_ms[pad], pad_repeat_phase_half_step[pad], pad_repeat_interval_half_steps());
-      pad_repeat_next_msec[pad] = loop_transport_deadline_msec(now, pad_repeat_next_pos_ms[pad]);
+    const bool locked = pad_repeat_transport_locked[pad];
+    if (locked && !loop_grid_transport_active()) {
+      arm_pad_repeat_next(pad, now);
       continue;
     }
-    if ((int32_t)(now - pad_repeat_next_msec[pad]) < 0) { continue; }
-    trigger_pad_repeat_pulse(pad, now);
-    // 描画やSDアクセスの遅れで追いつけない時も、連打を一気に発生させない。
-    pad_repeat_next_msec[pad] = now + interval;
+    if ((int32_t)(now - pad_repeat_start_msec[pad]) < 0) { continue; }
+    const uint32_t beat = pad_repeat_next_msec[pad];
+    const uint32_t until = std::max<int32_t>(0, (int32_t)(beat - now));
+    const uint32_t pos = pad_repeat_next_pos_ms[pad];
+    trigger_pad_repeat_pulse(pad, now, locked, pos, until);
+    if (locked) {
+      // Advance from the scheduled beat, which may still be in the future.
+      // Scheduling from the early audio start could select the same beat twice.
+      const uint32_t next = loop_next_phase_position_ms(
+        pos, pad_repeat_phase_half_step[pad], pad_repeat_interval_half_steps());
+      uint32_t gap = loop_forward_distance_ms(pos, next, loop_length_msec);
+      if (!gap) { gap = loop_length_msec; }
+      if ((int32_t)(now - (beat + gap)) >= 0) {
+        arm_pad_repeat_next(pad, now, true);
+      } else {
+        pad_repeat_next_pos_ms[pad] = next;
+        schedule_pad_repeat(pad, beat, gap);
+      }
+    } else {
+      schedule_pad_repeat(pad, until ? beat : now, interval);
+    }
   }
 }
 
 static uint32_t sample_render_frames(const sample_slot_t& slot, uint32_t out_rate)
 {
-  const uint16_t pitch_q8 = slot.samplerPlaybackPitchQ8();
+  const uint16_t pitch_q8 = sample_playback_pitch(slot);
   if (!slot.isValid() || slot.playFrames() == 0 || slot.sample_rate == 0 || pitch_q8 == 0) { return 0; }
   uint64_t frames = (uint64_t)slot.playFrames() * out_rate * 256u;
   frames /= (uint64_t)slot.sample_rate * pitch_q8;
@@ -23900,22 +27786,22 @@ static uint32_t sample_render_frames(const sample_slot_t& slot, uint32_t out_rat
   return frames < 1 ? 1 : (uint32_t)frames;
 }
 
-static int32_t sample_render_at(const sample_slot_t& slot, uint32_t out_index, uint32_t out_rate)
+static int32_t sample_render_at(const sample_slot_t& slot, const sample_playback_view_t& view,
+                                uint32_t out_index, uint32_t out_rate)
 {
-  uint32_t play_frames = slot.playFrames();
-  if (!slot.isValid() || play_frames == 0 || out_rate == 0) { return 0; }
+  const uint32_t play_frames = view.frames;
+  if (!play_frames || !out_rate) { return 0; }
   uint64_t pos_fp = (((uint64_t)out_index * slot.sample_rate
-                    * slot.samplerPlaybackPitchQ8()) << 16)
+                    * view.pitch) << 16)
                   / ((uint64_t)out_rate << 8);
   uint32_t idx = (uint32_t)(pos_fp >> 16);
   if (idx >= play_frames) { return 0; }
   uint32_t frac = (uint32_t)pos_fp & 0xFFFFu;
-  uint32_t base = slot.playStart();
-  uint32_t sample_idx = slot.reverse ? (slot.playEnd() - 1 - idx) : (base + idx);
-  int32_t s = slot.pcm[sample_idx];
+  uint32_t sample_idx = slot.reverse ? (play_frames - 1 - idx) : idx;
+  int32_t s = view.pcm[sample_idx];
   if (frac != 0 && idx + 1 < play_frames) {
-    uint32_t sample_idx1 = slot.reverse ? (slot.playEnd() - 2 - idx) : (base + idx + 1);
-    int32_t s1 = slot.pcm[sample_idx1];
+    uint32_t sample_idx1 = slot.reverse ? (play_frames - 2 - idx) : (idx + 1);
+    int32_t s1 = view.pcm[sample_idx1];
     s += ((s1 - s) * (int32_t)frac) >> 16;
   }
   if (slot.volume_q8 != 256) { s = (int32_t)(((int64_t)s * slot.volume_q8) >> 8); }
@@ -23943,6 +27829,7 @@ static void move_loop_events_pad(performance_page_t page, uint8_t from, uint8_t 
     loop_deferred_live_pos_ms[to] = loop_deferred_live_pos_ms[from];
     loop_deferred_live_start_frame[to] = loop_deferred_live_start_frame[from];
     loop_deferred_live_layer[to] = loop_deferred_live_layer[from];
+    loop_deferred_live_due_ms[to] = loop_deferred_live_due_ms[from];
   }
   loop_active_layer[from] = 0;
   loop_deferred_note_on_layer[from] = 0;
@@ -23997,6 +27884,8 @@ static bool sample_mix_to_pad(uint8_t from, uint8_t to)
   auto& dst = sampler_pool_t::slot[to];
   uint32_t out_rate = std::max<uint32_t>(src.sample_rate, dst.sample_rate);
   if (out_rate == 0 || out_rate > 48000) { out_rate = sampler_audio_t::sample_rate; }
+  const auto src_view = sample_playback_view(src);
+  const auto dst_view = sample_playback_view(dst);
   uint32_t out_frames = std::max(sample_render_frames(src, out_rate), sample_render_frames(dst, out_rate));
   if (out_frames < 16) { return false; }
   size_t out_bytes = (size_t)out_frames * sizeof(int16_t);
@@ -24015,7 +27904,7 @@ static bool sample_mix_to_pad(uint8_t from, uint8_t to)
   uint32_t next_visual = visual_step;
   int32_t peak = 1;
   for (uint32_t i = 0; i < out_frames; ++i) {
-    int32_t v = sample_render_at(dst, i, out_rate) + sample_render_at(src, i, out_rate);
+    int32_t v = sample_render_at(dst, dst_view, i, out_rate) + sample_render_at(src, src_view, i, out_rate);
     int32_t av = v < 0 ? -v : v;
     if (peak < av) { peak = av; }
     if (i >= next_visual) {
@@ -24028,7 +27917,7 @@ static bool sample_mix_to_pad(uint8_t from, uint8_t to)
   draw_recording_processing_frame("MIXING");
   next_visual = visual_step;
   for (uint32_t i = 0; i < out_frames; ++i) {
-    int32_t v = sample_render_at(dst, i, out_rate) + sample_render_at(src, i, out_rate);
+    int32_t v = sample_render_at(dst, dst_view, i, out_rate) + sample_render_at(src, src_view, i, out_rate);
     v = (int32_t)(((int64_t)v * gain_q15) >> 15);
     if (v > INT16_MAX) { v = INT16_MAX; }
     if (v < INT16_MIN) { v = INT16_MIN; }
@@ -24054,8 +27943,7 @@ static bool sample_mix_to_pad(uint8_t from, uint8_t to)
   int16_t dst_tune_cents = dst.synth_tune_cents;
   sampler_audio_t::stop(from);
   sampler_audio_t::stop(to);
-  sampler_pool_t::erase(from);
-  bool ok = sampler_pool_t::loadPcmOwned(to, "MIX", mixed, out_frames, out_rate);
+  bool ok = sampler_pool_t::loadMixedPcm(from, to, mixed, out_frames, out_rate);
   if (!ok) {
     free(mixed);
     return false;
@@ -24081,7 +27969,7 @@ static bool sample_mix_to_pad(uint8_t from, uint8_t to)
   remap_synth_pad_references(from, to);
   set_rec_wave_pad(to);
   draw_recording_processing_frame("SAVING");
-  if (save_session_pad(to)) { save_resume_kit(); }
+  save_session_pad(to);
   return true;
 }
 
@@ -24109,6 +27997,8 @@ static bool beat_mix_to_pad(uint8_t from, uint8_t to)
   auto& dst = beat_pool_t::slot[to];
   uint32_t out_rate = std::max<uint32_t>(src.sample_rate, dst.sample_rate);
   if (out_rate == 0 || out_rate > 48000) { out_rate = sampler_audio_t::sample_rate; }
+  const auto src_view = sample_playback_view(src);
+  const auto dst_view = sample_playback_view(dst);
   uint32_t out_frames = std::max(sample_render_frames(src, out_rate),
                                  sample_render_frames(dst, out_rate));
   out_frames = std::min<uint32_t>(out_frames, out_rate * beat_pool_t::max_sample_sec);
@@ -24123,16 +28013,16 @@ static bool beat_mix_to_pad(uint8_t from, uint8_t to)
   if (!mixed) { return false; }
   int32_t peak = 1;
   for (uint32_t i = 0; i < out_frames; ++i) {
-    const int32_t value = sample_render_at(dst, i, out_rate)
-                        + sample_render_at(src, i, out_rate);
+    const int32_t value = sample_render_at(dst, dst_view, i, out_rate)
+                        + sample_render_at(src, src_view, i, out_rate);
     peak = std::max<int32_t>(peak, std::abs(value));
   }
   const int32_t target_peak = (INT16_MAX * 90) / 100;
   const uint32_t gain_q15 = peak > target_peak
     ? (uint32_t)(((int64_t)target_peak << 15) / peak) : 32768u;
   for (uint32_t i = 0; i < out_frames; ++i) {
-    int32_t value = sample_render_at(dst, i, out_rate)
-                  + sample_render_at(src, i, out_rate);
+    int32_t value = sample_render_at(dst, dst_view, i, out_rate)
+                  + sample_render_at(src, src_view, i, out_rate);
     value = (int32_t)(((int64_t)value * gain_q15) >> 15);
     mixed[i] = (int16_t)std::clamp<int32_t>(value, INT16_MIN, INT16_MAX);
   }
@@ -24171,8 +28061,8 @@ static void cancel_sample_move(void)
   sample_move_copy_target_pad = -1;
   sample_edit_armed_pad = -1;
   sample_edit_pending_pad = -1;
-  shared_sample_assign_pad = -1;
-  sound_pad_release_action = sound_pad_release_action_t::none;
+
+
   cancel_hold_progress(hold_progress_kind_t::sample_move);
   if (src < 0 && copy_src < 0) { return; }
   request_wave_draw();
@@ -24259,12 +28149,19 @@ static bool copy_moved_sample_back(void)
     return false;
   }
   const bool beat_move = sample_move_source_page == performance_page_t::drum;
+  const bool copy_slice = !beat_move && sampler_pool_t::slot[target].isChopSlice();
   const bool cloned = beat_move
     ? beat_pool_t::clone((uint8_t)source, (uint8_t)target)
     : sampler_pool_t::clone((uint8_t)source, (uint8_t)target);
-  if (!cloned) {
-    show_status_message("Not enough memory", 1400, true);
-    return false;
+  const bool copied = cloned && (!copy_slice
+    || finish_pad_render(sampler_pool_t::slot[source], transport_bpm_x100()));
+  if (!copied) {
+    if (cloned) { sampler_pool_t::erase((uint8_t)source); }
+    if (!copy_slice) {
+      show_status_message("Not enough memory", 1400, true);
+      return false;
+    }
+    // Roll back the temporary Move as well as the failed Copy.
   }
 
   // The first target tap performs a move so the gesture remains immediately
@@ -24289,15 +28186,80 @@ static bool copy_moved_sample_back(void)
   invalidate_sample_pad_grid_cache((uint8_t)target);
   sample_move_copy_source_pad = -1;
   sample_move_copy_target_pad = -1;
-  char copied[24];
-  snprintf(copied, sizeof(copied), "COPIED TO P%u",
-           (unsigned)pad_display_number((uint8_t)target));
-  show_status_message(copied, 1000, false);
+  if (copy_slice) {
+    if (copied && kp::storage_sd.isMounted() && !loop_playing) { save_session_pad((uint8_t)target); }
+    save_resume_kit();
+  }
+  char message[24];
+  snprintf(message, sizeof(message), "COPIED TO P%u", (unsigned)pad_display_number((uint8_t)target));
+  show_status_message(copied ? message : "Not enough memory", 1400, false);
   request_header_draw();
   request_wave_draw();
   request_pad_draw(source);
   request_pad_draw(target);
-  return true;
+  return copied;
+}
+
+static void ask_sample_mix(int src, int target)
+{
+  sample_mix_prompt = {src, target, sampler_pool_t::slot[src].waveform_revision,
+                       sampler_pool_t::slot[target].waveform_revision};
+  // The gesture ends here. Neither release should enter Edit or start a new move.
+  pads[src].pressed = pads[target].pressed = false;
+  cancel_sample_move();
+  ui_surface_exclusive = true;
+  wait_wave_transfer_job();
+  wait_ui_dirty_transfers();
+  auto& d = M5.Display;
+  const int cx = d.width() / 2;
+  const bool ja = sampler_menu_is_japanese();
+  const unsigned from = pad_display_number(src), to = pad_display_number(target);
+  char line[80];
+  d.startWrite();
+  d.fillScreen(0x101018u);
+  d.setFont(&fonts::efontJA_16_b);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  d.setTextColor(0xFFFFFFu, 0x101018u);
+  d.setTextSize(1);
+  d.drawString(ja ? "重ねて良いですか？" : "Mix these samples?", cx, 35);
+  snprintf(line, sizeof(line), "P%u + P%u  >>  P%u", from, to, to);
+  d.setTextSize(1.5f);
+  d.setTextColor(0x70D8FFu, 0x101018u);
+  d.drawString(line, cx, 82);
+  d.setTextSize(1);
+  d.setTextColor(0xFFB050u, 0x101018u);
+  snprintf(line, sizeof(line), ja ? "P%u は空になります" : "P%u will be cleared", from);
+  d.drawString(line, cx, 125);
+  snprintf(line, sizeof(line), ja ? "P%u に上書きします" : "P%u will be overwritten", to);
+  d.drawString(line, cx, 148);
+  draw_confirmation_buttons();
+  d.endWrite();
+}
+
+static void answer_sample_mix(bool confirm)
+{
+  const auto pending = sample_mix_prompt;
+  if (!pending.active()) { return; }
+  sample_mix_prompt = {};
+  ui_surface_exclusive = false;
+  const int src = pending.source, target = pending.target;
+  const bool unchanged = current_page == performance_page_t::sample
+    && current_mode == sampler_mode_t::mode_sound
+    && sampler_pool_t::slot[src].waveform_revision == pending.source_revision
+    && sampler_pool_t::slot[target].waveform_revision == pending.target_revision;
+  const bool mixed = confirm && unchanged && sample_mix_to_pad(src, target);
+  processing_screen_visible = false;
+  if (mixed) { save_resume_kit(); }
+  draw_all();
+  update_all_leds();
+  if (!confirm) { return; }
+  if (!mixed) {
+    show_status_message(sampler_menu_is_japanese() ? "重ねられません" : "Mix failed", 1400, true);
+    return;
+  }
+  char line[24];
+  snprintf(line, sizeof(line), "MIXED INTO P%u", (unsigned)pad_display_number(target));
+  show_status_message(line, 1200, true);
 }
 
 static bool execute_sample_move_or_mix(int target)
@@ -24307,11 +28269,14 @@ static bool execute_sample_move_or_mix(int target)
   const bool beat_move = sample_move_source_page == performance_page_t::drum;
   const bool target_was_empty = beat_move ? !beat_pool_t::slot[target].isValid()
                                           : !sampler_pool_t::slot[target].isValid();
+  if (!beat_move && !target_was_empty) {
+    ask_sample_mix(src, target);
+    return true;
+  }
   bool ok = beat_move
     ? (target_was_empty ? beat_move_to_empty((uint8_t)src, (uint8_t)target)
                         : beat_mix_to_pad((uint8_t)src, (uint8_t)target))
-    : (target_was_empty ? sample_move_to_empty((uint8_t)src, (uint8_t)target)
-                        : sample_mix_to_pad((uint8_t)src, (uint8_t)target));
+    : sample_move_to_empty((uint8_t)src, (uint8_t)target);
   if (processing_screen_visible) {
     // ミックスは全画面の待機表示を使うため、完了・失敗どちらでも通常UIを
     // 一度だけ完全復帰する。dirty領域だけではヘッダーが残るためここで戻す。
@@ -24323,8 +28288,8 @@ static bool execute_sample_move_or_mix(int target)
     sample_move_source_pad = -1;
     sample_edit_pending_pad = -1;
     sample_edit_armed_pad = -1;
-    shared_sample_assign_pad = -1;
-    sound_pad_release_action = sound_pad_release_action_t::none;
+
+
     if (target_was_empty && pads[src].pressed) {
       sample_move_copy_source_pad = src;
       sample_move_copy_target_pad = target;
@@ -24394,39 +28359,11 @@ static int held_sample_move_source(int destination)
   return source;
 }
 
-static void service_sample_move_hold(uint32_t now)
-{
-  if (sample_move_source_pad >= 0
-   || current_mode != sampler_mode_t::mode_sound
-   || current_page == performance_page_t::sample
-   || current_page == performance_page_t::drum
-   || edit_pad >= 0
-   || recording_pad >= 0
-   || fn_pressed[0] || fn_pressed[1] || fn_pressed[2]) {
-    return;
-  }
-  for (int pad = 0; pad < (int)def::pad::pad_count; ++pad) {
-    if (sample_edit_pending_pad != pad || !pads[pad].pressed
-     || !sampler_pool_t::slot[pad].isValid()) { continue; }
-    if (now - pads[pad].press_msec >= sample_move_hold_ms) {
-      sample_edit_pending_pad = -1;
-      cancel_hold_progress(hold_progress_kind_t::sample_move);
-      sample_move_source_pad = pad;
-      clear_menu_preview();
-      stop_sample_page_audition();
-      sampler_audio_t::stop(pad);
-      request_wave_draw();
-      request_pad_state_draw(pad);
-      return;
-    }
-  }
-}
-
 static void service_edit_trim_reset_hold(uint32_t now)
 {
   const int control_pad = edit_trim_reset_control_pad;
   if (control_pad < 0 || edit_trim_reset_done) { return; }
-  if (edit_pad < 0 || edit_synth_page || edit_chop_page
+  if (edit_pad < 0 || edit_synth_page || edit_chop_page || edit_timing_page
    || control_pad >= (int)def::pad::pad_count || !pads[control_pad].pressed) {
     edit_trim_reset_control_pad = -1;
     cancel_hold_progress(hold_progress_kind_t::edit_trim_reset);
@@ -24461,7 +28398,7 @@ static void service_edit_trim_reset_hold(uint32_t now)
 static bool sample_add_available(void)
 {
   const bool sound_surface = current_mode == sampler_mode_t::mode_sound
-                          && (current_page != performance_page_t::drum
+                          && (current_page == performance_page_t::sample
                            || beat_sound_surface(current_page));
   const bool sampler_play_surface = current_page == performance_page_t::sample
                                  && current_mode == sampler_mode_t::mode_play;
@@ -24469,11 +28406,15 @@ static bool sample_add_available(void)
       && (sound_surface || sampler_play_surface);
 }
 
+static bool sample_record_fn1_available(void)
+{
+  return recording_via_fn1 || (sample_add_armed_pad >= 0 && sample_add_available());
+}
+
 static bool sample_add_immediate_sound_surface(void)
 {
   return current_mode == sampler_mode_t::mode_sound
-      && (current_page != performance_page_t::drum
-       || beat_sound_surface(current_page));
+      && (current_page == performance_page_t::sample || beat_sound_surface(current_page));
 }
 
 static bool sample_add_armed_active(void)
@@ -24503,7 +28444,7 @@ static void show_sample_add_prompt(void)
   sample_add_status_active = true;
 }
 
-static void cancel_sample_add(void)
+static void cancel_sample_add(bool keep_recording_standby)
 {
   const int candidate = sample_add_candidate_pad;
   const int armed = sample_add_armed_pad;
@@ -24511,12 +28452,22 @@ static void cancel_sample_add(void)
   sample_add_candidate_pad = -1;
   sample_add_armed_pad = -1;
   sample_add_action_pad = -1;
-  cancel_recording_standby();
+  if (!keep_recording_standby && recording_standby_active) { cancel_recording_standby(); }
   cancel_hold_progress(hold_progress_kind_t::sample_add);
   if (sample_add_status_active) { clear_status_message(false); }
+  sample_add_status_active = false;
   if (candidate >= 0) { request_pad_state_draw(candidate); }
-  if (armed >= 0) { request_pad_state_draw(armed); }
+  if (armed >= 0) { request_pad_state_draw(armed); request_fn_draw(0); }
   if (action >= 0 && action != armed) { request_pad_state_draw(action); }
+}
+
+static void show_sample_add_short_tap_hint(void)
+{
+  // Release resets the hold meter and its countdown, but the instruction
+  // needs to remain readable after a quick PLAY tap.
+  cancel_sample_add();
+  show_status_message("HOLD TO ADD", 1800, false);
+  sample_add_status_active = true;
 }
 
 static void begin_sample_shortcut_import(uint8_t pad)
@@ -24531,6 +28482,25 @@ static void begin_sample_shortcut_import(uint8_t pad)
   }
 }
 
+static void start_armed_sample_recording(bool via_fn1)
+{
+  const int pad = sample_add_armed_pad;
+  if (via_fn1 && !recording_standby_press_marked && !mark_recording_standby_press()) {
+    cancel_sample_add();
+    report_recording_prepare_error();
+    return;
+  }
+  cancel_sample_add(true);
+  recording_via_fn1 = commit_recording_standby(pad) && via_fn1;
+  request_fn_draw(0);
+}
+
+static void toggle_fn1_sample_recording(void)
+{
+  if (recording_via_fn1) { finish_pad_recording(); }
+  else { start_armed_sample_recording(true); }
+}
+
 static void service_sample_add_hold(uint32_t now)
 {
   if (!sample_add_available()) {
@@ -24541,14 +28511,19 @@ static void service_sample_add_hold(uint32_t now)
     const int pad = sample_add_candidate_pad;
     if (!pads[pad].pressed || sample_surface_slot((uint8_t)pad).isValid()) {
       // The release may be observed here before pad_release() handles the
-      // gesture. Clear both the state and its direct-LCD hold overlay; merely
-      // dropping the candidate leaves HOLD TO ADD frozen on PLAY.
-      cancel_sample_add();
+      // gesture. Preserve the short-tap instruction in that case too.
+      if (!pads[pad].pressed && !sample_add_immediate_sound_surface()
+       && !sample_surface_slot((uint8_t)pad).isValid()) {
+        show_sample_add_short_tap_hint();
+      } else {
+        cancel_sample_add();
+      }
       return;
     } else if (!sample_add_immediate_sound_surface()
             && now - pads[pad].press_msec >= sample_add_arm_hold_ms) {
       sample_add_candidate_pad = -1;
       sample_add_armed_pad = pad;
+      request_fn_draw(0);
       cancel_hold_progress(hold_progress_kind_t::sample_add);
       // Import/record may be timed against music playing elsewhere. Keep the
       // choice armed until an explicit Pad, mode, page, or menu action cancels
@@ -24572,37 +28547,9 @@ static void service_sample_add_hold(uint32_t now)
       return;
     }
     if (now - pads[pad].press_msec >= sample_add_action_hold_ms) {
-      sample_add_candidate_pad = -1;
-      sample_add_armed_pad = -1;
-      sample_add_action_pad = -1;
-      cancel_hold_progress(hold_progress_kind_t::sample_add);
-      if (sample_add_status_active) { clear_status_message(false); }
-      sample_add_status_active = false;
-      commit_recording_standby(pad);
-      request_pad_state_draw(pad);
+      start_armed_sample_recording(false);
     }
   }
-}
-
-static void service_fn_modifier_hint(uint32_t now)
-{
-  bool visible = false;
-  if (edit_pad < 0
-   && (current_mode == sampler_mode_t::mode_sound
-    || current_mode == sampler_mode_t::mode_play)
-   && sample_move_source_pad < 0
-   && sample_move_copy_source_pad < 0
-   && sample_edit_pending_pad < 0) {
-    for (const auto& pad : pads) {
-      if (pad.pressed && now - pad.press_msec >= fn_modifier_hint_hold_ms) {
-        visible = true;
-        break;
-      }
-    }
-  }
-  if (fn_modifier_hint_visible == visible) { return; }
-  fn_modifier_hint_visible = visible;
-  request_all_fn_draw();
 }
 
 static bool common_fn_mode(void)
@@ -24649,7 +28596,7 @@ static bool music_transport_pad_press(int pad)
 static void toggle_current_page_mute(void)
 {
   const mixer_part_t part = mixer_part_for_page(current_page);
-  const bool muted = !mixer_part_muted[(uint8_t)part];
+  const bool muted = !active_mix().muted[(uint8_t)part];
   set_mixer_part_muted(part, muted);
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) { request_pad_draw(pad); }
   request_wave_draw();
@@ -24723,6 +28670,95 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     request_pad_draw(pad);
     return;
   }
+  bool started_pattern_loop = false;
+  if (!loop_playing && loop_length_fixed && current_mode == sampler_mode_t::mode_rec
+   && uses_pattern_gate(current_page) && !free_play_for(current_page)) {
+    refresh_loop_playback_events();
+    if (part_pattern[(int)current_page].has_saved_phrase) {
+      loop_toggle_play();
+      started_pattern_loop = loop_playing;
+    }
+  }
+  if (has_pattern_play(current_page) && loop_grid_transport_active() && !part_in_free_play(current_page)) {
+#if !defined(M5UNIFIED_PC_BUILD)
+    // The clock must not dispatch the original Off between the replacement
+    // Note On and transferring its layer to the new voice.
+    while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) { vTaskDelay(1); }
+#endif
+    auto& pattern = part_pattern[(int)current_page];
+    const uint8_t flags = current_page == performance_page_t::chord ? chord_flags_from_pressed() : 0;
+    const uint32_t position = started_pattern_loop ? 0 : loop_pos_ms(performance_event_time());
+    pattern_input_mask |= 1u << pad;
+    const bool recording = current_mode == sampler_mode_t::mode_rec && loop_record_enabled;
+    bool play_now = true;
+    const uint32_t steps = bass_grid_steps();
+    const uint32_t index = (uint32_t)((uint64_t)position * steps / loop_length_msec);
+    const uint32_t grid_here = loop_repeat_grid_pos_ms(index, loop_length_msec, steps, false, loop_swing_amount);
+    pattern.fill_position = grid_here > position ? grid_here
+      : loop_repeat_grid_pos_ms(index + 1u, loop_length_msec, steps, false, loop_swing_amount);
+    uint16_t gesture_layer = 0;
+    if (recording) {
+      bool defer = false;
+      const uint32_t at = loop_record_note_on_pos_ms(position, true, &defer);
+      // Future grid points are armed by playback; positions already crossed
+      // need their live copy now.
+      play_now = !defer || !loop_deferred_grid_is_still_ahead(at);
+      if (defer && loop_forward_distance_ms(position, at, loop_length_msec)
+                 > loop_forward_distance_ms(position, pattern.fill_position, loop_length_msec)) {
+        pattern.fill_position = at;
+      }
+      bool replaced = false;
+      {
+        loop_events_guard_t guard;
+        for (auto& event : loop_events) {
+          if (event.page != current_page || event.pos_ms != at
+           || event.type != loop_event_type_t::note_on || !(event.chord_flags & bass_root_flag)) { continue; }
+          if (event.pad != pad) { pattern.held_layer[event.pad] = 0; }
+          event.pad = pad;
+          event.chord_flags = bass_root_flag | flags;
+          gesture_layer = event.layer;
+          replaced = true;
+          break;
+        }
+        if (replaced) {
+          loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(), [&](const loop_event_t& e) {
+            return e.page == current_page && e.layer == gesture_layer
+                && (is_linked_pattern_fill(e) || e.type == loop_event_type_t::note_off);
+          }), loop_events.end());
+        }
+      }
+      if (replaced) {
+        advance_loop_events_revision();
+        invalidate_loop_timeline_cache();
+      } else {
+        if (!loop_layer_seq) { ++loop_layer_seq; }
+        gesture_layer = loop_layer_seq++;
+        push_loop_event(current_page, pad, loop_event_type_t::note_on,
+                        at, gesture_layer, bass_root_flag | flags, velocity);
+      }
+      if (uses_pattern_gate(current_page)) { pattern.held_layer[pad] = gesture_layer; }
+      // The next clock tick already owns this recorded attack.
+      if (loop_event_crossed(loop_prev_pos_ms, loop_pos_ms(M5.millis()), at)) { play_now = false; }
+    }
+    pattern.pending_fill_layer = gesture_layer;
+    pattern.pending_fill = pad;
+    if (play_now) {
+      bool retrigger = true;
+      if (pattern.phrase_source >= 0 && loop_event_crossed(loop_prev_pos_ms, loop_pos_ms(M5.millis()), position)) {
+        loop_events_guard_t guard;
+        retrigger = std::none_of(loop_events.begin(), loop_events.end(), [&](const auto& e) {
+          return e.page == current_page && is_part_pattern_event(e) && e.pos_ms == position
+              && (e.type == loop_event_type_t::note_on ||
+                  (e.pad == pattern.phrase_source && e.layer == pattern.phrase_layer));
+        });
+      }
+      select_pattern_root(current_page, pad, flags, velocity, gesture_layer, retrigger);
+    }
+#if !defined(M5UNIFIED_PC_BUILD)
+    __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+    return;
+  }
   if (current_mode == sampler_mode_t::mode_rec) {
     loop_record_synth_pad(current_page, pad, velocity);
   } else {
@@ -24757,104 +28793,29 @@ static void performance_pad_release(int pad)
   request_pad_state_draw(pad);
 }
 
-static bool shared_sample_page_pad_press(int pad)
+static bool beat_sound_pad_press(int pad)
 {
   if (current_mode != sampler_mode_t::mode_sound
-   || current_page == performance_page_t::sample
-   || pad < 0 || pad >= (int)def::pad::pad_count) { return false; }
+   || current_page != performance_page_t::drum) { return false; }
 
   set_rec_wave_pad(pad);
-  if (current_page == performance_page_t::drum) {
-    clear_menu_preview();
-    if (beat_format == beat_format_t::pattern && beat_pool_t::slot[pad].isValid()) {
-      stop_beat_sample_page_audition();
-      // SOUND is an editing/selection surface. While the loop runs, Pad taps
-      // only move focus; explicit Fn1 preview uses an independent voice.
-      if (sample_edit_armed_pad != pad) {
-        sample_edit_armed_pad = pad;
-        sample_edit_pending_pad = -1;
-        if (!loop_playing) { trigger_beat_pad((uint8_t)pad, true); }
-      } else {
-        sample_edit_armed_pad = -1;
-        sample_edit_pending_pad = pad;
-      }
-    } else {
-      show_status_message(beat_format == beat_format_t::audio
-        ? "AUDIO BEAT" : "SELECT BEAT IN MENU", 1200, false);
-    }
-    request_wave_draw();
-    request_pad_state_draw(pad);
-    return true;
-  }
-
-  auto& source = sampler_pool_t::slot[pad];
-  if (!source.isValid()) {
-    clear_menu_preview();
-    shared_sample_assign_pad = -1;
-    show_status_message("EMPTY SAMPLE", 1000, false);
-    request_wave_draw();
-    return true;
-  }
-  if (source.isChopSlice()) {
-    clear_menu_preview();
-    sample_edit_armed_pad = -1;
-    sample_edit_pending_pad = -1;
-    shared_sample_assign_pad = -1;
-    sound_pad_release_action = sound_pad_release_action_t::none;
-    set_rec_wave_pad(pad);
-    show_status_message("CHOP: SAMPLER ONLY", 1600, false);
-    request_wave_draw();
-    request_pad_state_draw(pad);
-    return true;
-  }
-
-  const uint32_t now = M5.millis();
-  const bool confirm = sample_edit_armed_pad == pad
-                    && shared_sample_assign_pad == pad
-                    && shared_sample_assign_page == current_page;
-  if (!confirm) {
-    // This surface is a browser first: one Pad can be auditioned at a time,
-    // and no synth setting changes until the same Pad is tapped again.
-    clear_menu_preview();
-    if (sample_browser_preview_trigger >= 0) {
-      release_synth_trigger(current_page, (uint8_t)sample_browser_preview_trigger);
-      sample_browser_preview_trigger = -1;
-    }
-    const uint32_t start = source.reverse && source.playEnd() > 0
-      ? source.playEnd() - 1 : source.playStart();
-    if (!loop_playing
-     && sampler_audio_t::play(menu_preview_voice, source.pcm, source.frames,
-                              source.sample_rate, false, source.reverse,
-                              source.volume_q8, 256, start)) {
-      synth_menu_preview_sample_active = true;
-      synth_menu_preview_stop_msec = now + 700;
-    }
-    sample_edit_armed_pad = pad;
-    sample_edit_pending_pad = -1;
-    shared_sample_assign_pad = (int8_t)pad;
-    shared_sample_assign_page = current_page;
-    sound_pad_release_action = sound_pad_release_action_t::none;
-    clear_status_message(false);
-    set_rec_wave_pad(pad);
-    request_wave_draw();
-    request_pad_state_draw(pad);
-    return true;
-  }
-
-  // Do not assign on the press edge. A short release confirms SET/EDIT while
-  // holding the same press turns it into the shared Edit-or-Move gesture.
   clear_menu_preview();
-  const auto& settings = page_settings(current_page);
-  sound_pad_release_action = settings.source == synth_tone_source_t::pad
-                          && settings.pad == (uint8_t)pad
-    ? sound_pad_release_action_t::edit : sound_pad_release_action_t::assign;
-  sample_edit_armed_pad = -1;
-  sample_edit_pending_pad = pad;
-  begin_hold_progress(hold_progress_kind_t::sample_move, pads[pad].press_msec,
-                      sample_move_hold_ms, performance_page_colors[(uint8_t)current_page],
-                      sound_pad_release_action == sound_pad_release_action_t::assign
-                        ? "HOLD: EDIT / MOVE" : "HOLD: MOVE",
-                      "RELEASE EDIT / TAP MOVE");
+  if (beat_format == beat_format_t::pattern && beat_pool_t::slot[pad].isValid()) {
+    stop_beat_sample_page_audition();
+    // SOUND is an editing/selection surface. While the loop runs, Pad taps
+    // only move focus; explicit Fn1 preview uses an independent voice.
+    if (sample_edit_armed_pad != pad) {
+      sample_edit_armed_pad = pad;
+      sample_edit_pending_pad = -1;
+      if (!loop_playing) { trigger_beat_pad((uint8_t)pad, true); }
+    } else {
+      sample_edit_armed_pad = -1;
+      sample_edit_pending_pad = pad;
+    }
+  } else {
+    show_status_message(beat_format == beat_format_t::audio
+      ? "AUDIO BEAT" : "SELECT BEAT IN MENU", 1200, false);
+  }
   request_wave_draw();
   request_pad_state_draw(pad);
   return true;
@@ -24866,13 +28827,19 @@ static bool play_sound_page_preview(void)
   stop_sample_page_audition();
   stop_beat_sample_page_audition();
 
-  const int pad = rec_wave_pad;
+  const bool synth = synth_sound_surface_active();
+  if (synth && page_settings(current_page).source == synth_tone_source_t::general_midi) {
+    preview_synth_tone(page_settings(current_page).program, true, current_page);
+    sound_page_preview_active = synth_menu_preview_note_active;
+    return sound_page_preview_active;
+  }
   const int16_t* pcm = nullptr;
   uint32_t frames = 0;
   uint32_t sample_rate = sampler_audio_t::sample_rate;
   uint16_t volume_q8 = 256;
   bool reverse = false;
   uint32_t start = 0;
+  const sample_slot_t* sample = nullptr;
 
   if (current_page == performance_page_t::drum
    && beat_format == beat_format_t::audio) {
@@ -24882,24 +28849,26 @@ static bool play_sound_page_preview(void)
     sample_rate = audio_beat.sample_rate;
     volume_q8 = audio_beat.volume_q8;
   } else {
-    if (pad < 0 || pad >= (int)def::pad::pad_count) { return false; }
-    const auto& slot = sample_surface_slot((uint8_t)pad);
-    if (!slot.isValid() || slot.playFrames() == 0) { return false; }
-    if ((current_page == performance_page_t::melody
-      || current_page == performance_page_t::bass
-      || current_page == performance_page_t::chord)
-     && slot.isChopSlice()) { return false; }
-    pcm = slot.pcm + slot.playStart();
-    frames = slot.playFrames();
-    sample_rate = slot.sample_rate;
-    volume_q8 = slot.volume_q8;
-    reverse = slot.reverse;
+    const sample_slot_t* slot = synth ? synth_sample_slot_const(current_page)
+      : rec_wave_pad >= 0 && rec_wave_pad < (int)def::pad::pad_count
+        ? &sample_surface_slot((uint8_t)rec_wave_pad) : nullptr;
+    if (!slot || !slot->isValid() || slot->playFrames() == 0) { return false; }
+    pcm = slot->pcm + slot->playStart();
+    frames = slot->playFrames();
+    sample_rate = slot->sample_rate;
+    volume_q8 = slot->volume_q8;
+    reverse = slot->reverse;
     start = reverse ? frames - 1 : 0;
+    if (current_page != performance_page_t::drum) { sample = slot; }
   }
 
   if (!sampler_audio_t::play(menu_preview_voice, pcm, frames, sample_rate,
                              false, reverse, volume_q8, 256, start)) {
     return false;
+  }
+  if (sample) {
+    sampler_audio_t::setVoicePitchScaleQ12(menu_preview_voice,
+                                            sample_synth_pitch_scale_q12(*sample));
   }
   synth_menu_preview_sample_active = true;
   sound_page_preview_active = true;
@@ -24912,7 +28881,7 @@ static bool play_sound_page_preview(void)
 
 static bool toggle_sound_page_preview(void)
 {
-  if (sound_page_preview_active && synth_menu_preview_sample_active) {
+  if (sound_page_preview_active) {
     clear_menu_preview();
     request_fn_draw(0);
     return true;
@@ -24929,57 +28898,17 @@ static bool toggle_sound_page_preview(void)
   return false;
 }
 
-static bool shared_sample_page_pad_release(int pad)
+static bool beat_sound_pad_release(int pad)
 {
   if (current_mode != sampler_mode_t::mode_sound
-   || current_page == performance_page_t::sample) { return false; }
-  if (current_page == performance_page_t::drum) {
-    if (sample_edit_pending_pad == pad) {
-      sample_edit_pending_pad = -1;
-      enter_edit(pad);
-      request_grid_draw();
-      return true;
-    }
-    request_pad_state_draw(pad);
-    return true;
-  }
-
+   || current_page != performance_page_t::drum) { return false; }
   if (sample_edit_pending_pad == pad) {
-    const sound_pad_release_action_t action = sound_pad_release_action;
     sample_edit_pending_pad = -1;
-    sound_pad_release_action = sound_pad_release_action_t::none;
-    cancel_hold_progress(hold_progress_kind_t::sample_move);
-    if (action == sound_pad_release_action_t::edit) {
-      enter_edit(pad);
-      request_grid_draw();
-      return true;
-    }
-    if (action == sound_pad_release_action_t::assign) {
-      auto& settings = page_settings(current_page);
-      stop_synth_page(current_page);
-      settings.source = synth_tone_source_t::pad;
-      settings.pad = (uint8_t)pad;
-      sample_edit_armed_pad = pad;
-      shared_sample_assign_pad = (int8_t)pad;
-      shared_sample_assign_page = current_page;
-      apply_synth_tones(true);
-      char message[32];
-      snprintf(message, sizeof(message), "%s ASSIGNED: P%u",
-               performance_page_names[(uint8_t)current_page],
-               (unsigned)pad_display_number((uint8_t)pad));
-      show_status_message(message, 1200, false);
-      save_resume_kit();
-      request_wave_draw();
-      request_grid_draw();
-      request_pad_state_draw(pad);
-      return true;
-    }
+    enter_edit(pad);
+    request_grid_draw();
+  } else {
+    request_pad_state_draw(pad);
   }
-  if (current_page != performance_page_t::drum && sample_browser_preview_trigger >= 0) {
-    release_synth_trigger(current_page, (uint8_t)sample_browser_preview_trigger);
-    sample_browser_preview_trigger = -1;
-  }
-  request_pad_state_draw(pad);
   return true;
 }
 
@@ -24987,14 +28916,8 @@ static void stop_shared_sample_page_preview(performance_page_t page)
 {
   if (page == performance_page_t::sample) { stop_sample_page_audition(); }
   if (page == performance_page_t::drum) { stop_beat_sample_page_audition(); }
-  if (sample_browser_preview_trigger >= 0
-   && page != performance_page_t::sample && page != performance_page_t::drum) {
-    release_synth_trigger(page, (uint8_t)sample_browser_preview_trigger);
-  }
-  sample_browser_preview_trigger = -1;
   clear_menu_preview();
-  shared_sample_assign_pad = -1;
-  sound_pad_release_action = sound_pad_release_action_t::none;
+  synth_sound_selected_pad = 0;
   sample_edit_armed_pad = -1;
   sample_edit_pending_pad = -1;
 }
@@ -25008,23 +28931,8 @@ static int first_valid_sample_surface_pad(performance_page_t page)
     }
     return -1;
   }
-  if (page == performance_page_t::melody
-   || page == performance_page_t::bass
-   || page == performance_page_t::chord) {
-    const auto& settings = page_settings(page);
-    if (settings.source == synth_tone_source_t::pad
-     && settings.pad < def::pad::pad_count
-     && sample_is_synth_eligible(settings.pad)) {
-      return settings.pad;
-    }
-  }
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
-    if ((page == performance_page_t::melody
-      || page == performance_page_t::bass
-      || page == performance_page_t::chord)
-        ? sample_is_synth_eligible(pad) : sampler_pool_t::slot[pad].isValid()) {
-      return pad;
-    }
+    if (sampler_pool_t::slot[pad].isValid()) { return pad; }
   }
   return -1;
 }
@@ -25032,7 +28940,8 @@ static int first_valid_sample_surface_pad(performance_page_t page)
 static void prepare_shared_sample_page(performance_page_t page)
 {
   if (current_mode != sampler_mode_t::mode_sound) { return; }
-  if (page == performance_page_t::drum && beat_format == beat_format_t::audio) {
+  if (synth_sound_surface_active()
+   || (page == performance_page_t::drum && beat_format == beat_format_t::audio)) {
     set_rec_wave_pad(-1);
   } else {
     set_rec_wave_pad(first_valid_sample_surface_pad(page));
@@ -25041,6 +28950,10 @@ static void prepare_shared_sample_page(performance_page_t page)
 
 static void pad_press(int pad, uint8_t velocity) {
   if (pads[pad].pressed) { return; }
+  if (edit_pad < 0 && synth_sound_surface_active() && !post_chop_prompt_active) {
+    if (!menu_visible) { synth_sound_pad_press(pad_display_number(pad)); }
+    return;
+  }
   pads[pad].pressed = true;
   pads[pad].press_msec = performance_event_time();
   mark_sound_priority();
@@ -25050,7 +28963,7 @@ static void pad_press(int pad, uint8_t velocity) {
   if (post_chop_prompt_active) { dismiss_post_chop_prompt(); }
   if (edit_pad >= 0) {
     const uint8_t number = pad_display_number((uint8_t)pad);
-    const bool trim_reset_control = !edit_synth_page && !edit_chop_page
+    const bool trim_reset_control = !edit_synth_page && !edit_chop_page && !edit_timing_page
                                  && !edit_sample_slot_const().isChopSlice()
                                  && (number == 9 || number == 10);
     handle_edit_function_pad(pad);
@@ -25088,9 +29001,7 @@ static void pad_press(int pad, uint8_t velocity) {
     if (!music_transport_pad_press(pad)) { request_pad_draw(pad); }
     return;
   }
-  // On the Sampler SOUND surface, pressing any destination while a filled
-  // source Pad is still down is the complete Move/Mix gesture. There is no
-  // hold timer: the simultaneous two-Pad chord is the deliberate safety gate.
+  // Empty destinations move immediately. Mixing two Samples requires OK.
   if (sample_move_source_pad < 0 && sample_move_copy_source_pad < 0) {
     const int source = held_sample_move_source(pad);
     if (source >= 0 && begin_sample_move_immediately(source)) {
@@ -25099,9 +29010,6 @@ static void pad_press(int pad, uint8_t velocity) {
       return;
     }
   }
-  // Move/Copy and empty-Pad creation belong to every non-Beat SOUND page.
-  // Handle them before the synth browser so a destination Pad cannot be
-  // mistaken for a new tone selection while the source is held.
   if (sample_move_copy_source_pad >= 0) {
     if (pad == sample_move_copy_target_pad) {
       copy_moved_sample_back();
@@ -25115,17 +29023,25 @@ static void pad_press(int pad, uint8_t velocity) {
     request_pad_draw(pad);
     return;
   }
+  auto& slot = current_mode == sampler_mode_t::mode_sound
+    ? sample_surface_slot((uint8_t)pad) : sampler_pool_t::slot[pad];
+  // Moving the Add-Sample choice to another empty SOUND Pad does not require
+  // restarting the CoreS3 microphone. Keep its muted standby route while
+  // resetting only the old Pad's prompt and focus.
+  const bool reuse_recording_standby = sample_add_immediate_sound_surface()
+    && sample_add_armed_pad >= 0 && sample_add_armed_pad != pad
+    && sample_add_action_pad < 0 && recording_standby_active
+    && !recording_standby_press_marked
+    && !slot.isValid() && sample_add_available();
   // The Add-Sample prompt belongs to one empty Pad only. Touching any other
   // Pad is an explicit change of intent, regardless of PLAY/SOUND mode.
   if ((sample_add_candidate_pad >= 0 || sample_add_armed_pad >= 0
-    || sample_add_action_pad >= 0)
+    || sample_add_action_pad >= 0 || sample_add_status_active)
    && pad != sample_add_candidate_pad
    && pad != sample_add_armed_pad
    && pad != sample_add_action_pad) {
-    cancel_sample_add();
+    cancel_sample_add(reuse_recording_standby);
   }
-  auto& slot = current_mode == sampler_mode_t::mode_sound
-    ? sample_surface_slot((uint8_t)pad) : sampler_pool_t::slot[pad];
   if (!slot.isValid() && sample_add_available()) {
     const uint32_t now = performance_event_time();
     recording_target_page = beat_sound_surface(current_page)
@@ -25135,16 +29051,10 @@ static void pad_press(int pad, uint8_t velocity) {
     // Import/Record prompt visibly belongs to this Pad.
     clear_menu_preview();
     stop_sample_page_audition();
-    if (sample_browser_preview_trigger >= 0
-     && current_page != performance_page_t::sample
-     && current_page != performance_page_t::drum) {
-      release_synth_trigger(current_page, (uint8_t)sample_browser_preview_trigger);
-      sample_browser_preview_trigger = -1;
-    }
     sample_edit_armed_pad = -1;
     sample_edit_pending_pad = -1;
-    shared_sample_assign_pad = -1;
-    sound_pad_release_action = sound_pad_release_action_t::none;
+
+
     set_rec_wave_pad(pad);
     request_wave_draw();
     if (sample_add_armed_active() && sample_add_armed_pad == pad) {
@@ -25163,7 +29073,7 @@ static void pad_press(int pad, uint8_t velocity) {
       // two-choice popup visible for this second gesture: release opens Import,
       // continuing to hold moves directly to the recording screen.
     } else {
-      cancel_sample_add();
+      if (!reuse_recording_standby) { cancel_sample_add(); }
       sample_add_candidate_pad = pad;
       if (sample_add_immediate_sound_surface()) {
         // SOUND is already an editing surface, but the first press itself is
@@ -25172,6 +29082,7 @@ static void pad_press(int pad, uint8_t velocity) {
         // recording has already started.
         sample_add_candidate_pad = -1;
         sample_add_armed_pad = pad;
+        request_fn_draw(0);
         request_wave_draw();
         if (!begin_recording_standby()) {
           cancel_sample_add();
@@ -25188,7 +29099,7 @@ static void pad_press(int pad, uint8_t velocity) {
     request_pad_state_draw(pad);
     return;
   }
-  if (shared_sample_page_pad_press(pad)) { return; }
+  if (beat_sound_pad_press(pad)) { return; }
   if (current_page != performance_page_t::sample) {
     performance_pad_press(pad, velocity);
     return;
@@ -25238,7 +29149,8 @@ static void pad_press(int pad, uint8_t velocity) {
   } else if (current_mode == sampler_mode_t::mode_sound && !slot.isValid()) {
     start_pad_recording(pad);
   } else {
-    if (!trigger_anchor_synced_pad(pad) && !defer_live_pad_if_early(pad)) { trigger_pad(pad); }
+    if (!trigger_beat_synced_play_pad(pad) && !trigger_anchor_synced_pad(pad)
+     && !defer_live_pad_if_early(pad)) { trigger_pad(pad); }
   }
   if (pad_content_changed) { request_pad_draw(pad); }
   else { request_pad_state_draw(pad); }
@@ -25248,6 +29160,15 @@ static void pad_release(int pad) {
   if (!pads[pad].pressed) { return; }
   pads[pad].pressed = false;
   mark_sound_priority(60);
+  if (pattern_input_mask & (1u << pad)) {
+    pattern_input_mask &= ~(1u << pad);
+    if (uses_pattern_gate(current_page)) {
+      const uint32_t now = performance_event_time();
+      finish_pattern_pad(current_page, pad, loop_pos_ms(now), now);
+    }
+    request_pad_state_draw(pad);
+    return;
+  }
   if (edit_pad >= 0) {
     if (edit_trim_reset_control_pad == pad) {
       edit_trim_reset_control_pad = -1;
@@ -25278,7 +29199,7 @@ static void pad_release(int pad) {
   auto& slot = current_mode == sampler_mode_t::mode_sound
     ? sample_surface_slot((uint8_t)pad) : sampler_pool_t::slot[pad];
   if (recording_pad == pad) {
-    finish_pad_recording();
+    if (!recording_via_fn1) { finish_pad_recording(); }
     return;
   }
   if (sample_move_source_pad == pad) {
@@ -25308,12 +29229,14 @@ static void pad_release(int pad) {
         // allowing standby capture to be fully ready before its press edge.
         sample_add_candidate_pad = -1;
         sample_add_armed_pad = pad;
+        request_fn_draw(0);
         request_pad_state_draw(pad);
         request_wave_draw();
       } else {
         // PLAY keeps the initial hold gate so an accidental performance tap
-        // cannot open a file browser or arm the microphone.
-        cancel_sample_add();
+        // cannot open a file browser or arm the microphone. Leave only its
+        // instruction visible briefly after resetting the hold meter.
+        show_sample_add_short_tap_hint();
       }
       return;
     }
@@ -25341,7 +29264,7 @@ static void pad_release(int pad) {
     }
     return;
   }
-  if (shared_sample_page_pad_release(pad)) { return; }
+  if (beat_sound_pad_release(pad)) { return; }
   if (pad_repeat_next_msec[pad] || pad_repeat_transport_locked[pad]) {
     stop_pad_repeat(pad, true);
     request_pad_state_draw(pad);
@@ -25365,6 +29288,7 @@ static void pad_release(int pad) {
   }
   if (current_mode == sampler_mode_t::mode_rec) {
     loop_record_pad_release(pad);
+    if (loop_live_release_pending_mask & (1u << pad)) { request_pad_state_draw(pad); return; }
   }
   if (loop_deferred_live_pad[pad] && slot.isValid() && slot.hold_enabled) {
     loop_deferred_live_pad[pad] = false;
@@ -25387,15 +29311,6 @@ static void pad_release(int pad) {
   request_pad_state_draw(pad);
 }
 
-static void rebase_loop_transport(uint32_t now, uint32_t position_ms)
-{
-  if (!loop_playing) { return; }
-  uint32_t ratio_q8 = loop_speed_ratio_q8();
-  loop_start_msec = now - (uint32_t)(((uint64_t)position_ms << 8) / ratio_q8);
-  // loop_prev_pos_ms belongs to the 1ms loop clock. Updating it from the UI
-  // task turns a one-millisecond rounding correction into a false wrap.
-}
-
 static mixer_part_t mixer_part_for_page(performance_page_t page)
 {
   switch (page) {
@@ -25416,13 +29331,13 @@ static uint16_t mixer_scaled_volume_q8(mixer_part_t part, uint16_t base_q8)
   // Audio Beat has no separate live instrument. Every other Mute is a sequence gate,
   // so its mixer gain must remain available to newly played notes.
   if (part == mixer_part_t::beat && beat_format == beat_format_t::audio
-   && mixer_part_muted[index]) { return 0; }
+   && active_mix().muted[index]) { return 0; }
   if (part == mixer_part_t::sampler) {
     base_q8 = (uint16_t)std::min<uint32_t>(1024,
       ((uint32_t)base_q8 * sampler_volume + 50) / 100);
   }
   return (uint16_t)std::min<uint32_t>(1024,
-    ((uint32_t)base_q8 * mixer_part_volume[index] + 50) / 100);
+    ((uint32_t)base_q8 * active_mix().volume[index] + 50) / 100);
 }
 
 static void apply_synth_page_volume(performance_page_t page, bool force)
@@ -25444,7 +29359,7 @@ static void apply_synth_page_volume(performance_page_t page, bool force)
   const uint8_t channel = page == performance_page_t::melody ? kp::def::midi::channel_1
                         : page == performance_page_t::bass ? kp::def::midi::channel_3
                         : kp::def::midi::channel_2;
-  uint8_t volume = (uint8_t)((settings.volume * mixer_part_volume[(uint8_t)part] + 50) / 100);
+  uint8_t volume = (uint8_t)((settings.volume * active_mix().volume[(uint8_t)part] + 50) / 100);
   set_volume(channel, midi_volume(volume));
 }
 
@@ -25625,8 +29540,8 @@ static void apply_mixer_part(mixer_part_t part)
     const uint8_t index = (uint8_t)part;
     uint16_t volume_q8 = (uint16_t)((256u * music_output_headroom_percent + 50u) / 100u);
     volume_q8 = (uint16_t)(((uint32_t)volume_q8 * music_track_volume + 50u) / 100u);
-    volume_q8 = mixer_part_muted[index] ? 0
-      : (uint16_t)(((uint32_t)volume_q8 * mixer_part_volume[index] + 50u) / 100u);
+    volume_q8 = active_mix().muted[index] ? 0
+      : (uint16_t)(((uint32_t)volume_q8 * active_mix().volume[index] + 50u) / 100u);
     sampler_audio_t::setDeckStreamVolumeQ8(volume_q8);
     break; }
   default:
@@ -25636,19 +29551,17 @@ static void apply_mixer_part(mixer_part_t part)
 
 static void mixer_clear_applied_snapshot(void)
 {
-  const int8_t previous = mixer_applied_snapshot;
-  mixer_applied_snapshot = -1;
+  const int8_t previous = active_mix().scene;
+  active_mix().scene = -1;
   if (mixer_active && previous >= 0 && previous < 4) {
-    request_pad_draw(display_order_to_pad((uint8_t)(8 + previous)));
+    const auto pad = display_order_to_pad((uint8_t)(8 + previous));
+    request_pad_draw(pad);
+    update_pad_led(pad);
   }
 }
 
-static void set_mixer_part_muted(mixer_part_t part, bool muted)
+static void apply_mixer_mute(mixer_part_t part, bool muted)
 {
-  const uint8_t index = (uint8_t)part;
-  if (index >= mixer_part_count) { return; }
-  mixer_clear_applied_snapshot();
-  mixer_part_muted[index] = muted;
   if (muted && (part == mixer_part_t::bass
              || part == mixer_part_t::melody
              || part == mixer_part_t::chord)) {
@@ -25681,6 +29594,15 @@ static void set_mixer_part_muted(mixer_part_t part, bool muted)
   apply_mixer_part(part);
 }
 
+static void set_mixer_part_muted(mixer_part_t part, bool muted)
+{
+  const uint8_t index = (uint8_t)part;
+  if (index >= mixer_part_count || active_mix().muted[index] == muted) { return; }
+  mixer_clear_applied_snapshot();
+  active_mix().muted[index] = muted;
+  apply_mixer_mute(part, muted);
+}
+
 static void apply_all_mixer_parts(void)
 {
   for (uint8_t part = 0; part < mixer_part_count; ++part) {
@@ -25688,20 +29610,23 @@ static void apply_all_mixer_parts(void)
   }
 }
 
-// Mixer changes are performance-only. Once transport stops, restore the
-// normal Kit balance so another page never starts with an invisible mute or
-// reduced part volume. Stored MIX snapshots remain available for recall.
-static void reset_mixer_mix(void)
+// The section or scene already owns the new levels. Only changed mutes
+// should stop voices or restart Audio Beat, especially at the loop head.
+static void apply_mix_changes(const section_mix_t& previous)
 {
-  std::fill(mixer_part_volume, mixer_part_volume + mixer_part_count, 100);
-  std::fill(mixer_part_muted, mixer_part_muted + mixer_part_count, false);
-  mixer_pending_snapshot = -1;
-  mixer_applied_snapshot = -1;
-  apply_all_mixer_parts();
-  if (mixer_active) {
-    request_wave_draw();
-    request_grid_draw();
+  const auto& mix = active_mix();
+  for (uint8_t i = 0; i < mixer_part_count; ++i) {
+    if (previous.muted[i] != mix.muted[i]) {
+      apply_mixer_mute((mixer_part_t)i, mix.muted[i]);
+    } else if (previous.volume[i] != mix.volume[i]) {
+      apply_mixer_part((mixer_part_t)i);
+    }
   }
+  if (mixer_active) {
+    request_grid_draw();
+    update_all_leds();
+  }
+  request_all_fn_draw();
 }
 
 static void set_mixer_notice(const char* text)
@@ -25714,23 +29639,13 @@ static void set_mixer_notice(const char* text)
 static void apply_mixer_snapshot(uint8_t snapshot)
 {
   if (snapshot >= 4 || !mixer_snapshot[snapshot].valid) { return; }
-  memcpy(mixer_part_volume, mixer_snapshot[snapshot].volume, sizeof(mixer_part_volume));
-  memcpy(mixer_part_muted, mixer_snapshot[snapshot].muted, sizeof(mixer_part_muted));
-  mixer_pending_snapshot = -1;
-  for (uint8_t part = 0; part < mixer_part_count; ++part) {
-    set_mixer_part_muted((mixer_part_t)part, mixer_part_muted[part]);
-  }
-  mixer_applied_snapshot = (int8_t)snapshot;
+  const auto previous = active_mix();
+  active_mix() = mixer_snapshot[snapshot].mix;
+  active_mix().scene = (int8_t)snapshot;
+  apply_mix_changes(previous);
   char message[16];
   snprintf(message, sizeof(message), "MIX %c", 'A' + snapshot);
   set_mixer_notice(message);
-  request_grid_draw();
-}
-
-static void apply_pending_mixer_snapshot(void)
-{
-  if (mixer_pending_snapshot < 0 || mixer_pending_snapshot >= 4) { return; }
-  apply_mixer_snapshot((uint8_t)mixer_pending_snapshot);
 }
 
 static void mixer_set_active(bool active)
@@ -25745,12 +29660,8 @@ static void mixer_set_active(bool active)
     fx_pad_active = -1;
   }
   mixer_active = active;
-  if (!active) { motion_yaw_end(motion_yaw_owner_t::mixer); }
-  mixer_held_part = -1;
-  std::fill(mixer_pad_armed, mixer_pad_armed + def::pad::pad_count, false);
-  std::fill(mixer_pad_adjusted, mixer_pad_adjusted + def::pad::pad_count, false);
-  mixer_notice[0] = 0;
-  mixer_notice_until_msec = 0;
+  cancel_mixer_gestures();
+  update_all_leds();
   request_wave_draw();
   request_grid_draw();
   request_fn_draw(2);
@@ -25761,18 +29672,23 @@ static void mixer_pad_press(int pad)
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   const uint8_t number = pad_display_number((uint8_t)pad);
   const mixer_part_t part = mixer_part_for_pad_number(number);
-  if (part != mixer_part_t::count || (number >= 9 && number <= 12)) {
+  const bool apply = number == 8 && loop_section_count > 1;
+  if (apply || part != mixer_part_t::count || (number >= 9 && number <= 12)) {
     mixer_pad_armed[pad] = true;
     mixer_pad_adjusted[pad] = false;
     if (part != mixer_part_t::count) {
       mixer_held_part = (int8_t)part;
       motion_yaw_begin(motion_yaw_owner_t::mixer, M5.millis());
     }
-    if (number >= 9 && number <= 12) {
+    if (apply) {
+      begin_hold_progress(hold_progress_kind_t::mix_save, pads[pad].press_msec,
+                          mixer_snapshot_hold_msec, mixer_apply_color,
+                          "HOLD TO APPLY S1-S4", "RELEASE TO APPLY S1-S4");
+    } else if (number >= 9 && number <= 12) {
       char waiting[28];
       char ready[28];
-      snprintf(waiting, sizeof(waiting), "HOLD TO SAVE MIX %u", (unsigned)(number - 8));
-      snprintf(ready, sizeof(ready), "RELEASE TO SAVE MIX %u", (unsigned)(number - 8));
+      snprintf(waiting, sizeof(waiting), "HOLD TO SAVE MIX %c", 'A' + number - 9);
+      snprintf(ready, sizeof(ready), "RELEASE TO SAVE MIX %c", 'A' + number - 9);
       begin_hold_progress(hold_progress_kind_t::mix_save, pads[pad].press_msec,
                           mixer_snapshot_hold_msec, 0x70C8FFu, waiting, ready);
     }
@@ -25784,14 +29700,23 @@ static void mixer_pad_release(int pad)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count || !mixer_pad_armed[pad]) { return; }
   const uint8_t number = pad_display_number((uint8_t)pad);
-  if (number >= 9 && number <= 12) { cancel_hold_progress(hold_progress_kind_t::mix_save); }
+  if (number >= 8) { cancel_hold_progress(hold_progress_kind_t::mix_save); }
   mixer_pad_armed[pad] = false;
+  if (number == 8) {
+    if (loop_section_count > 1 && M5.millis() - pads[pad].press_msec >= mixer_snapshot_hold_msec) {
+      const auto mix = active_mix();
+      for (uint8_t i = 0; i < loop_section_count; ++i) { loop_sections[i].mix = mix; }
+      set_mixer_notice("MIX APPLIED");
+    }
+    request_pad_draw(pad);
+    return;
+  }
 
   const mixer_part_t mapped_part = mixer_part_for_pad_number(number);
   if (mapped_part != mixer_part_t::count) {
     const uint8_t part = (uint8_t)mapped_part;
     if (!mixer_pad_adjusted[pad]) {
-      set_mixer_part_muted((mixer_part_t)part, !mixer_part_muted[part]);
+      set_mixer_part_muted((mixer_part_t)part, !active_mix().muted[part]);
     }
     mixer_held_part = -1;
     // If several parts are held, the most recently found held pad remains
@@ -25816,20 +29741,21 @@ static void mixer_pad_release(int pad)
     const uint8_t snapshot = number - 9;
     const uint32_t held_msec = M5.millis() - pads[pad].press_msec;
     if (held_msec >= mixer_snapshot_hold_msec) {
-      mixer_snapshot[snapshot].valid = true;
-      memcpy(mixer_snapshot[snapshot].volume, mixer_part_volume, sizeof(mixer_part_volume));
-      memcpy(mixer_snapshot[snapshot].muted, mixer_part_muted, sizeof(mixer_part_muted));
+      // Keep the levels of every section that previously recalled this slot.
+      for (auto& section : loop_sections) {
+        if (section.mix.scene == snapshot) { section.mix.scene = -1; }
+      }
+      mixer_snapshot[snapshot] = { true, active_mix() };
+      mixer_snapshot[snapshot].mix.scene = -1;
+      active_mix().scene = snapshot;
+      update_all_leds();
+      request_grid_draw();
       char message[20];
       snprintf(message, sizeof(message), "SAVED MIX %c", 'A' + snapshot);
       set_mixer_notice(message);
     } else if (!mixer_snapshot[snapshot].valid) {
       char message[20];
       snprintf(message, sizeof(message), "EMPTY MIX %c", 'A' + snapshot);
-      set_mixer_notice(message);
-    } else if (loop_playing && loop_length_fixed) {
-      mixer_pending_snapshot = snapshot;
-      char message[20];
-      snprintf(message, sizeof(message), "NEXT MIX %c", 'A' + snapshot);
       set_mixer_notice(message);
     } else {
       apply_mixer_snapshot(snapshot);
@@ -25845,17 +29771,17 @@ static void mixer_volume_add(int diff)
   const uint8_t pad = mixer_pad_for_part(part);
   if (!mixer_pad_armed[pad] || !pads[pad].pressed) { return; }
   mixer_pad_adjusted[pad] = true;
-  if (mixer_part_muted[part]) {
+  if (active_mix().muted[part]) {
     // A short press restores the stored level immediately. Turning upward
     // instead starts a performance fade-in from silence; turning downward
     // keeps the part muted and must not toggle it when the pad is released.
     if (diff < 0) { return; }
-    mixer_part_volume[part] = 0;
+    active_mix().volume[part] = 0;
     set_mixer_part_muted((mixer_part_t)part, false);
   }
-  const int value = std::clamp<int>((int)mixer_part_volume[part] + diff * 5, 0, 100);
-  if (value == mixer_part_volume[part]) { return; }
-  mixer_part_volume[part] = (uint8_t)value;
+  const int value = std::clamp<int>((int)active_mix().volume[part] + diff * 5, 0, 100);
+  if (value == active_mix().volume[part]) { return; }
+  active_mix().volume[part] = (uint8_t)value;
   mixer_clear_applied_snapshot();
   apply_mixer_part((mixer_part_t)part);
   request_pad_draw(pad);
@@ -25879,6 +29805,7 @@ static void set_performance_page(performance_page_t page)
    && current_mode != sampler_mode_t::mode_play) {
     set_mode(sampler_mode_t::mode_play);
   }
+  close_pattern_pads_now();
   const performance_page_t previous_page = current_page;
   stop_shared_sample_page_preview(previous_page);
   // Recorded events remain audible across pages, but Undo is deliberately a
@@ -25908,8 +29835,7 @@ static void set_performance_page(performance_page_t page)
   advance_ui_surface_generation();
   reset_live_wave();
   invalidate_loop_timeline_cache();
-  repair_pitched_pad_sources();
-  apply_synth_tones(true);
+  if (repair_pitched_pad_sources()) { apply_synth_tones(true); }
   // Header, information canvas, and pad tiles are independent retained
   // regions. Keep the unchanged mode tabs and background in place, and let
   // flush_dirty_ui() compose the new page over several short turns.
@@ -25928,200 +29854,64 @@ static void move_performance_page(int direction)
   set_performance_page(performance_page_order[page]);
 }
 
-static uint32_t fx_speed_reference_pos(uint32_t now)
+static void begin_master_scratch_motion(int8_t direction,
+                                        master_scratch_phase_t phase)
 {
-  if (!fx_speed_reference_active || fx_speed_reference_length_ms == 0) { return 0; }
-  return (uint32_t)(((uint64_t)fx_speed_reference_origin_pos_ms
-        + (uint32_t)(now - fx_speed_reference_origin_msec)) % fx_speed_reference_length_ms);
+  direction = direction < 0 ? -1 : 1;
+  master_scratch_phase = phase;
+  master_scratch_neutral_until_msec = 0;
+  sampler_audio_t::setMasterScratchTargetDirection(direction);
 }
 
-static int32_t fx_speed_phase_error_ms(uint32_t target, uint32_t current, uint32_t length)
+static void reset_master_scratch_control(bool release_audio)
 {
-  if (length == 0) { return 0; }
-  int32_t error = (int32_t)(target % length) - (int32_t)(current % length);
-  const int32_t half = (int32_t)(length / 2u);
-  if (error > half) { error -= (int32_t)length; }
-  if (error < -half) { error += (int32_t)length; }
-  return error;
+  if (release_audio) { sampler_audio_t::setMasterScratch(false); }
+  sampler_audio_t::setMasterScratchTargetDirection(0);
+  master_scratch_active = false;
+  master_scratch_phase = master_scratch_phase_t::idle;
+  master_scratch_neutral_until_msec = 0;
+  master_scratch_outward_direction = 0;
 }
 
-static uint32_t fx_speed_return_duration(int32_t error_ms)
+static void begin_master_scratch_outward(int8_t direction)
 {
-  const uint32_t distance = (uint32_t)std::abs(error_ms);
-  // This is a performance flourish, not a forensic phase correction. Give a
-  // small error a quick flick and cap even a long-held Tempo gesture at one
-  // second; the existing faded seek handles the remaining distance.
-  const uint32_t physical = error_ms >= 0 ? distance : distance * 2u;
-  return std::clamp<uint32_t>(std::max<uint32_t>(240u + distance / 4u,
-                                                 physical + 80u),
-                              240u, 1000u);
-}
-
-static void finish_fx_speed_return(uint32_t now)
-{
-  uint32_t reference_pos = 0;
-  const bool align_transport = fx_speed_reference_active && loop_playing
-                            && loop_length_fixed && loop_length_msec != 0
-                            && loop_length_msec == fx_speed_reference_length_ms;
-  if (align_transport) { reference_pos = fx_speed_reference_pos(now); }
-
-  fx_speed_ratio_current_q8 = 256;
-  fx_speed_ratio_target_q8 = 256;
-  sampler_audio_t::setFxSpeedRatioQ8(256);
-  if (align_transport) {
-    rebase_loop_transport(now, reference_pos);
-    if (audio_beat.isValid() && audio_beat.frames) {
-      const uint32_t frame = (uint32_t)(((uint64_t)reference_pos
-        * audio_beat.sample_rate) / 1000u) % audio_beat.frames;
-      // seek() performs its own 2ms fade, hiding the final sub-frame residue
-      // after the audible catch-up/deceleration has done the real work.
-      sampler_audio_t::seek(audio_beat_voice, frame);
-    }
-  }
-  audio_beat_resync_pending = false;
-  fx_speed_active = false;
-  fx_speed_returning = false;
-  fx_speed_reference_active = false;
-  sampler_audio_t::setFxActive(0, false);
-}
-
-static void fx_set_speed_active(bool active)
-{
-  fx_speed_pressed = active;
-  if (active) {
-    // Keep the current ratio as the start of the ramp. A stored parameter can
-    // therefore be applied musically when Fn is pressed, rather than jumping.
-    fx_speed_active = true;
-    fx_speed_returning = false;
-    if (!fx_speed_reference_active && loop_playing && loop_length_fixed
-     && loop_length_msec != 0) {
-      const uint32_t now = M5.millis();
-      fx_speed_reference_active = true;
-      fx_speed_reference_origin_msec = now;
-      fx_speed_reference_origin_pos_ms = loop_pos_ms(now);
-      fx_speed_reference_length_ms = loop_length_msec;
-    }
-    sampler_audio_t::setFx(0, true, fx_param[0]);
-  } else if (fx_speed_reference_active && loop_playing && loop_length_fixed
-          && loop_length_msec == fx_speed_reference_length_ms) {
-    const uint32_t now = M5.millis();
-    const int32_t error = fx_speed_phase_error_ms(
-      fx_speed_reference_pos(now), loop_pos_ms(now), loop_length_msec);
-    fx_speed_returning = true;
-    fx_speed_return_started_msec = now;
-    fx_speed_return_duration_msec = fx_speed_return_duration(error);
-  }
-  if (!fx_speed_returning) {
-    const int param = active ? fx_param[0] : 0;
-    fx_speed_ratio_target_q8 = param >= 0
-      ? (uint16_t)(256 + param * 512 / 100)
-      : (uint16_t)(256 + param * 256 / 100);
-  }
-  fx_speed_last_msec = M5.millis();
-}
-
-static void service_fx_speed(uint32_t now)
-{
-  if (!fx_speed_active) { return; }
-  if (fx_speed_last_msec == 0) {
-    fx_speed_last_msec = now;
-    return;
-  }
-  uint32_t elapsed = now - fx_speed_last_msec;
-  if (elapsed == 0) { return; }
-  // A stalled UI must not turn the next frame into a sudden speed jump.
-  if (elapsed > 24) { elapsed = 24; }
-  fx_speed_last_msec = now;
-
-  if (fx_speed_returning) {
-    const bool reference_valid = fx_speed_reference_active && loop_playing
-                              && loop_length_fixed && loop_length_msec != 0
-                              && loop_length_msec == fx_speed_reference_length_ms;
-    const uint32_t return_elapsed = now - fx_speed_return_started_msec;
-    if (!reference_valid || return_elapsed >= fx_speed_return_duration_msec) {
-      finish_fx_speed_return(now);
-      return;
-    }
-    const uint32_t remaining = std::max<uint32_t>(1,
-      fx_speed_return_duration_msec - return_elapsed);
-    const int32_t error = fx_speed_phase_error_ms(
-      fx_speed_reference_pos(now), loop_pos_ms(now), loop_length_msec);
-    if (return_elapsed >= 120u && std::abs(error) <= 2
-     && std::abs((int)fx_speed_ratio_current_q8 - 256) <= 2) {
-      finish_fx_speed_return(now);
-      return;
-    }
-    // rate = 1 + phase_error / remaining_time. This continuously follows the
-    // moving normal-speed reference instead of aiming at a stale release point.
-    const int32_t correction_q8 = (int32_t)(((int64_t)error * 256ll) / remaining);
-    fx_speed_ratio_target_q8 = (uint16_t)std::clamp<int32_t>(256 + correction_q8, 128, 512);
-  }
-
-  const int current = fx_speed_ratio_current_q8;
-  const int target = fx_speed_ratio_target_q8;
-  int next = current;
-  if (current != target) {
-    const int distance = target - current;
-    const uint32_t ramp_msec = fx_speed_returning ? 72u : fx_speed_ramp_msec;
-    int step = (std::abs(distance) * (int)elapsed + (int)ramp_msec - 1)
-             / (int)ramp_msec;
-    if (step < 1) { step = 1; }
-    if (step > std::abs(distance)) { step = std::abs(distance); }
-    next += distance > 0 ? step : -step;
-  }
-  if (next != current) {
-    // Preserve the old transport position before switching to the next small
-    // speed increment. This is a piecewise integration of the DJ-style ramp.
-    const uint32_t position = loop_playing ? loop_pos_ms(now) : 0;
-    fx_speed_ratio_current_q8 = (uint16_t)next;
-    sampler_audio_t::setFxSpeedRatioQ8(fx_speed_ratio_current_q8);
-    if (loop_playing) {
-      rebase_loop_transport(now, position);
-    }
-  }
-  if (!fx_speed_pressed && !fx_speed_returning && fx_speed_ratio_current_q8 == 256) {
-    finish_fx_speed_return(now);
-  }
+  master_scratch_outward_direction = direction < 0 ? -1 : 1;
+  begin_master_scratch_motion(master_scratch_outward_direction,
+                              master_scratch_phase_t::outward);
 }
 
 static void set_master_scratch_lever(int8_t direction, bool pressed)
 {
   if (!sampler_audio_t::masterScratchAvailable()
    || loop_repeat_armed || loop_repeat_running) { return; }
-  const uint32_t now = M5.millis();
+  direction = direction < 0 ? -1 : 1;
   if (pressed) {
     sampler_audio_t::setTapeStop(false);
     if (fx_pad_active >= 0 && pad_display_number((uint8_t)fx_pad_active) == 12) {
       request_urgent_pad_draw(fx_pad_active);
       fx_pad_active = -1;
     }
-    // The lever makes a short deck gesture, then holds the record still.
-    // Down is a natural forward push; up is a natural pull backwards.
-    master_scratch_active = true;
-    master_scratch_return_pending = false;
-    master_scratch_rejoin_after_stop = false;
-    master_scratch_target_q8 = direction < 0 ? -384 : 384;
-    master_scratch_ramp_from_q8 = master_scratch_rate_q8;
-    master_scratch_ramp_started_msec = now;
-    master_scratch_gesture_until_msec = now + master_scratch_gesture_msec;
-    sampler_audio_t::setMasterScratchRateQ8(master_scratch_rate_q8);
-    sampler_audio_t::setMasterScratch(true);
+    if (!master_scratch_active) {
+      // Capture one symmetric window and start at its centre. The audio task
+      // then freezes that exact PCM until this Scratch session rejoins live.
+      master_scratch_active = true;
+      begin_master_scratch_outward(direction);
+      sampler_audio_t::setMasterScratch(true);
+      return;
+    }
+    // Follow the hand immediately. The audio task starts a new S-curve from
+    // the exact current cursor, rather than finishing a queued old stroke.
+    begin_master_scratch_outward(direction);
     return;
   }
 
-  // If the other lever direction is still held, its press edge has already
-  // selected the new target speed and must not schedule a return yet.
   namespace bb = kp::def::button_bitmask;
-  if (prev_bitmask & (bb::KNOB_L | bb::KNOB_R)) { return; }
+  if ((prev_bitmask | assigned_local_control_mask) & (bb::KNOB_L | bb::KNOB_R)) { return; }
   if (!master_scratch_active) { return; }
-  // Returning the spring-loaded lever is the opposing hand movement. Make
-  // one short reverse gesture before parking the record and snapping home.
-  master_scratch_return_pending = false;
-  master_scratch_rejoin_after_stop = true;
-  master_scratch_target_q8 = direction < 0 ? 384 : -384;
-  master_scratch_ramp_from_q8 = master_scratch_rate_q8;
-  master_scratch_ramp_started_msec = now;
-  master_scratch_gesture_until_msec = now + master_scratch_gesture_msec;
+  if (master_scratch_phase == master_scratch_phase_t::outward) {
+    begin_master_scratch_motion(-master_scratch_outward_direction,
+                                master_scratch_phase_t::returning);
+  }
 }
 
 static void service_master_scratch(uint32_t now)
@@ -26129,42 +29919,22 @@ static void service_master_scratch(uint32_t now)
   if (!master_scratch_active) { return; }
   if (current_mode != sampler_mode_t::mode_fx
    || loop_repeat_armed || loop_repeat_running) {
-    sampler_audio_t::setMasterScratch(false);
-    sampler_audio_t::setMasterScratchRateQ8(256);
-    master_scratch_active = false;
-    master_scratch_return_pending = false;
-    master_scratch_rejoin_after_stop = false;
+    reset_master_scratch_control(true);
     return;
   }
-  if (master_scratch_gesture_until_msec != 0
-   && (int32_t)(now - master_scratch_gesture_until_msec) >= 0) {
-    master_scratch_gesture_until_msec = 0;
-    master_scratch_ramp_from_q8 = master_scratch_rate_q8;
-    master_scratch_ramp_started_msec = now;
-    master_scratch_target_q8 = 0;
+
+  const bool reached = sampler_audio_t::masterScratchTargetReached();
+  if (reached && master_scratch_phase == master_scratch_phase_t::returning) {
+    master_scratch_phase = master_scratch_phase_t::neutral;
+    master_scratch_neutral_until_msec = now + master_scratch_neutral_hold_msec;
   }
-  if (master_scratch_rate_q8 != master_scratch_target_q8) {
-    const uint32_t elapsed = now - master_scratch_ramp_started_msec;
-    const uint32_t progress = std::min<uint32_t>(elapsed, master_scratch_ramp_msec);
-    const int32_t distance = (int32_t)master_scratch_target_q8
-                           - (int32_t)master_scratch_ramp_from_q8;
-    master_scratch_rate_q8 = progress >= master_scratch_ramp_msec
-      ? master_scratch_target_q8
-      : (int16_t)((int32_t)master_scratch_ramp_from_q8
-        + distance * (int32_t)progress / (int32_t)master_scratch_ramp_msec);
-    sampler_audio_t::setMasterScratchRateQ8(master_scratch_rate_q8);
-  }
-  if (master_scratch_rejoin_after_stop && master_scratch_gesture_until_msec == 0
-   && master_scratch_rate_q8 == 0) {
-    master_scratch_rejoin_after_stop = false;
-    // The dry mix never stopped. A short audio-task crossfade is enough to
-    // return without moving Audio Beat, loop events or synth envelopes.
-    sampler_audio_t::setMasterScratch(false);
-    sampler_audio_t::setMasterScratchRateQ8(256);
-    master_scratch_rate_q8 = 256;
-    master_scratch_target_q8 = 256;
-    master_scratch_return_pending = false;
-    master_scratch_active = false;
+
+  if (master_scratch_phase == master_scratch_phase_t::neutral
+   && master_scratch_neutral_until_msec != 0
+   && (int32_t)(now - master_scratch_neutral_until_msec) >= 0) {
+    // The dry mix never stopped. After a short neutral re-flick window, rejoin
+    // its current position without seeking Beat, loop events or synth voices.
+    reset_master_scratch_control(true);
   }
 }
 
@@ -26175,6 +29945,9 @@ static void set_mode(sampler_mode_t mode) {
     mode = sampler_mode_t::mode_play;
   }
   if (mode == current_mode) { return; }
+  close_pattern_pads_now();
+  if (recording_via_fn1) { finish_pad_recording(); }
+  apply_pending_synth_sound_swing();
   if (post_chop_prompt_active) { dismiss_post_chop_prompt(false); }
   const sampler_mode_t previous_mode = current_mode;
   if (previous_mode == sampler_mode_t::mode_sound) {
@@ -26189,7 +29962,6 @@ static void set_mode(sampler_mode_t mode) {
   }
   cancel_sample_move();
   cancel_sample_add();
-  fn_modifier_hint_visible = false;
   if (edit_pad >= 0) { exit_edit(); }
   // Wave Canvas is shared by Edit, piano roll and Play's incremental waveform.
   // A mode change must force Play's first frame to clear the previous view.
@@ -26199,13 +29971,12 @@ static void set_mode(sampler_mode_t mode) {
                        && mode != sampler_mode_t::mode_fx;
   if (leaving_fx) {
     const bool transient_fx_surface = mixer_active || fx_pad_active >= 0;
-    for (uint8_t i = 0; i < 4; ++i) {
-      if (i == 0) { fx_set_speed_active(false); }
-      else { sampler_audio_t::setFxActive(i, false); }
+    for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
+      sampler_audio_t::setFxActive(i, false);
     }
     loop_repeat_set_active(false);
     sampler_audio_t::setMasterDelay(false);
-    sampler_audio_t::setMasterScratch(false);
+    reset_master_scratch_control(true);
     sampler_audio_t::setTapeStop(false);
     sampler_audio_t::setDeckBufferEnabled(false);
     fx_pad_active = -1;
@@ -26213,10 +29984,8 @@ static void set_mode(sampler_mode_t mode) {
     if (fx_target_pending_mask != 0) {
       apply_fx_target(fx_target_pending_mask, false);
     }
+    if (mixer_active) { cancel_mixer_gestures(); }
     mixer_active = false;
-    mixer_held_part = -1;
-    std::fill(mixer_pad_armed, mixer_pad_armed + def::pad::pad_count, false);
-    std::fill(mixer_pad_adjusted, mixer_pad_adjusted + def::pad::pad_count, false);
     if (transient_fx_surface) {
       grid_cache_pad_mask[fx_grid_cache_index] = 0;
       grid_cache_fn_mask[fx_grid_cache_index] = 0;
@@ -26231,13 +30000,8 @@ static void set_mode(sampler_mode_t mode) {
     prepare_shared_sample_page(current_page);
   }
   update_mode_leds();
-  // A mode press is a performance gesture. Finish any tiny LCD transfer that
-  // was already in flight, then update only the mode strip synchronously.
-  // The larger information and control surfaces are retained dirty regions
-  // and will be composed over subsequent main-loop turns on Core 0.
-  wait_wave_transfer_job();
-  wait_ui_dirty_transfers();
-  draw_tabs();
+  // Finish the input batch before taking the LCD bus for the mode strip.
+  dirty_tabs = true;
   request_all_fn_draw();
   request_wave_draw();
   request_header_draw();
@@ -26279,13 +30043,7 @@ static void fx_set_active(uint8_t index, bool active)
     if (active) {
       // Tape Stop and Scratch share one Deck Buffer. The most recent gesture
       // wins, and the other reader is released before this Pad becomes active.
-      sampler_audio_t::setMasterScratch(false);
-      master_scratch_active = false;
-      master_scratch_return_pending = false;
-      master_scratch_rejoin_after_stop = false;
-      master_scratch_rate_q8 = 256;
-      master_scratch_target_q8 = 256;
-      master_scratch_gesture_until_msec = 0;
+      reset_master_scratch_control(true);
       // Tape Stop reacts immediately, but its brake length follows two
       // musical Note Grids whenever a real loop/Audio Beat has established one.
       // Free play has no trustworthy grid, so keep the deliberate 660ms feel.
@@ -26300,13 +30058,23 @@ static void fx_set_active(uint8_t index, bool active)
     return;
   }
   if (index == fx_delay_index) {
-    if (active) { sampler_audio_t::setMasterDelayFrames(fx_delay_frames()); }
+    if (active) {
+      reset_master_scratch_control(true);
+      sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
+    }
     sampler_audio_t::setMasterDelay(active);
   } else if (index == fx_repeat_index) {
     loop_repeat_set_active(active);
   } else {
-    if (index == fx_tempo_index) { fx_set_speed_active(active); }
-    else { sampler_audio_t::setFx(index, active, fx_param[index]); }
+    sampler_audio_t::setFx(index, active, fx_param[index]);
+    if (index == fx_gater_index && active) {
+      // Period alone is not enough for a musical gate: anchor its phase to
+      // the current Beat/Rec Loop position instead of the pad press time.
+      const uint32_t phase_ms = loop_playing && loop_length_fixed
+                             && loop_length_msec != 0
+        ? loop_pos_ms(M5.millis()) : 0;
+      sampler_audio_t::setFxGaterTransportPhaseMs(phase_ms);
+    }
   }
   // Fn labels do not depend on momentary FX state. Redrawing all three here
   // delayed the pressed Pad feedback and the next audio gesture.
@@ -26389,8 +30157,6 @@ static void fx_pad_press(int pad)
       return;
     }
     fx = fx_delay_index;
-  } else if (number == 11) {
-    fx = fx_tempo_index;
   } else if (number == 12) {
     if (!sampler_audio_t::tapeStopAvailable()) {
       show_status_message("TAPE STOP UNAVAILABLE", 1800, false);
@@ -26414,17 +30180,14 @@ static void fx_pad_press(int pad)
   }
   if (repeat_index >= 0) { fx_param[fx_repeat_index] = (int8_t)repeat_index; }
   fx_pad_active = pad;
-  if (fx == fx_filter_index || fx == fx_gater_index
-   || fx == fx_crusher_index || fx == fx_delay_index) {
+  const bool motion_effect = fx == fx_filter_index || fx == fx_gater_index
+                          || fx == fx_crusher_index || fx == fx_delay_index;
+  if (motion_effect) {
     // Each touch effect starts at an audible centre. Motion then replaces the
     // touch position over the same +/-60-degree up/down tilt gesture.
     fx_param[fx] = fx == fx_filter_index ? -25
                  : fx == fx_delay_index ? 1 : 50;
     fx_selected = (uint8_t)fx;
-    fx_motion_pitch_begin(M5.millis());
-  } else if (fx == fx_tempo_index) {
-    fx_param[fx_tempo_index] = 0;
-    fx_selected = fx_tempo_index;
   }
   if (preserve_repeat_start) {
     // Switching Repeat 4 -> 2 (or similar) changes only its window width.
@@ -26435,6 +30198,7 @@ static void fx_pad_press(int pad)
   } else {
     fx_set_active((uint8_t)fx, true);
   }
+  if (motion_effect) { fx_motion_pitch_begin(M5.millis()); }
   request_urgent_pad_draw(pad);
 }
 
@@ -26519,9 +30283,6 @@ static void fx_param_add(int diff)
     if (value > 50) { value = 50; }
   }
 
-  // Speed changes are ramped from the current transport position, so changing
-  // this value only updates the destination and never jumps the Audio Beat or loop.
-  const uint32_t speed_change_now = index == 0 ? M5.millis() : 0;
   fx_param[index] = (int8_t)value;
   if (index == fx_repeat_index) {
     if (fn_pressed[2]) {
@@ -26534,19 +30295,7 @@ static void fx_param_add(int diff)
   } else if (index == fx_delay_index) {
     sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
   } else {
-    if (index == 0) {
-      // Parameter changes set a new destination. The actual transport and
-      // sample-speed transition is performed gradually by service_fx_speed().
-      if (fx_speed_pressed) {
-        const int param = fx_param[0];
-        fx_speed_ratio_target_q8 = param >= 0
-          ? (uint16_t)(256 + param * 512 / 100)
-          : (uint16_t)(256 + param * 256 / 100);
-        fx_speed_last_msec = speed_change_now;
-      }
-    } else {
-      sampler_audio_t::setFxParam((uint8_t)index, fx_param[index]);
-    }
+    sampler_audio_t::setFxParam((uint8_t)index, fx_param[index]);
   }
   request_wave_draw();
 }
@@ -26655,10 +30404,7 @@ static bool loop_event_crossed(uint32_t prev_pos, uint32_t pos, uint32_t event_p
 {
   if (prev_pos == pos) { return false; }
   if (prev_pos < pos) { return event_pos > prev_pos && event_pos <= pos; }
-  // During a smooth Speed FX, transport rebasing can round the reported
-  // position back by a few milliseconds. That is not a cycle wrap and must
-  // never retrigger the tail/head events (or seek the Audio Beat). Master Repeat no
-  // longer changes this dry transport timeline.
+  // Reject short backward clock corrections as cycle wraps.
   const uint32_t cycle_length = loop_length_msec;
   if (cycle_length == 0 || prev_pos - pos < cycle_length / 2) { return false; }
   return event_pos > prev_pos || event_pos <= pos;
@@ -26688,16 +30434,27 @@ static void apply_master_repeat_width(void)
     std::max<uint32_t>(1, repeat_frames), std::max<uint32_t>(1, capture_frames));
 }
 
-static uint32_t loop_next_quantize_pos_ms(uint32_t pos_ms)
+// Signed distance from the physical pad edge to the chosen groove boundary.
+static int32_t fx_repeat_grid_offset_ms(uint32_t pos)
 {
+  uint32_t previous = 0;
+  uint32_t next = loop_length_msec;
   const uint32_t steps = loop_quantize_steps();
-  if (!steps || !loop_length_msec) { return 0; }
-  pos_ms %= loop_length_msec;
-  for (uint32_t index = 0; index < steps; ++index) {
-    const uint32_t candidate = loop_quantize_grid_pos_ms(index, loop_length_msec, steps);
-    if (candidate >= pos_ms) { return candidate; }
+  for (uint32_t index = 1; index < steps; ++index) {
+    const uint32_t grid = loop_quantize_grid_pos_ms(index, loop_length_msec, steps);
+    if (grid > pos) { next = grid; break; }
+    previous = grid;
   }
-  return 0;
+  const uint32_t late = pos - previous;
+  const uint32_t grace = std::min<uint32_t>(40, (next - previous) / 3);
+  return late <= grace ? -(int32_t)late : (int32_t)(next - pos);
+}
+
+static void start_fx_repeat(uint32_t elapsed_ms)
+{
+  loop_repeat_armed = false;
+  loop_repeat_running = true;
+  sampler_audio_t::setMasterRepeat(true, (uint64_t)elapsed_ms * sampler_audio_t::sample_rate / 1000u);
 }
 
 static void loop_repeat_set_active(bool active)
@@ -26711,16 +30468,24 @@ static void loop_repeat_set_active(bool active)
     loop_repeat_release_confirm_msec = 0;
     return;
   }
-  uint32_t now = M5.millis();
-  loop_repeat_start_pos_ms = loop_next_quantize_pos_ms(loop_pos_ms(now));
   loop_repeat_length_ms = loop_repeat_width_ms();
   apply_master_repeat_width();
-  // A sequence has a musical transport, so retain its next-grid start. Music
-  // playback has no analysed grid yet; capture immediately and repeat the
-  // selected Note-Grid duration without starting or modifying Rec transport.
-  loop_repeat_armed = loop_source;
-  loop_repeat_running = music_source;
-  if (music_source) { sampler_audio_t::setMasterRepeat(true); }
+  if (music_source) {
+    start_fx_repeat(0);
+  } else {
+    const uint32_t edge = performance_event_time();
+    const uint32_t now = M5.millis();
+    const uint32_t age = (now - edge) % loop_length_msec;
+    const uint32_t pos = (loop_pos_ms(now) + loop_length_msec - age) % loop_length_msec;
+    const int32_t offset = fx_repeat_grid_offset_ms(pos);
+    loop_repeat_start_pos_ms = (pos + loop_length_msec + offset) % loop_length_msec;
+    if (offset <= (int32_t)age) {
+      start_fx_repeat(age - offset);
+    } else {
+      loop_repeat_armed = true;
+      loop_repeat_running = false;
+    }
+  }
   loop_repeat_release_confirm_msec = 0;
 }
 
@@ -26743,13 +30508,40 @@ static void refresh_loop_playback_events(void)
 {
   const uint32_t revision = loop_events_revision;
   if (loop_playback_revision == revision) { return; }
+  size_t playback_event_count = 0;
+  uint32_t first_note[(int)performance_page_t::max];
+  std::fill_n(first_note, std::size(first_note), UINT32_MAX);
+  for (auto page : pattern_parts) {
+    part_pattern[(int)page].phrase_root = -1;
+    part_pattern[(int)page].has_saved_phrase = false;
+  }
+  bass_imported_root_note = 0xFF;
+  uint32_t first_imported_note = UINT32_MAX;
   {
     loop_events_guard_t guard;
-    loop_playback_event_count = std::min<size_t>(loop_events.size(), loop_event_max);
-    for (size_t i = 0; i < loop_playback_event_count; ++i) {
-      loop_playback_events[i] = loop_events[i];
+    for (const auto& event : loop_events) {
+      // Audio Beat PCM is Project-wide. Keep every Loop Section's Pattern data
+      // intact for a later Pattern selection, but never layer it under the
+      // shared Audio Beat while that source is active.
+      if (beat_format == beat_format_t::audio
+       && event.page == performance_page_t::drum) { continue; }
+      if (playback_event_count >= loop_event_max) { break; }
+      loop_playback_events[playback_event_count++] = event;
+      if (is_bass_pattern_event(event) && event.type == loop_event_type_t::note_on
+       && event.pos_ms < first_imported_note) {
+        first_imported_note = event.pos_ms;
+        bass_imported_root_note = event.midi_note;
+      }
+      if (is_part_pattern_event(event) && event.type == loop_event_type_t::note_on) {
+        auto& pattern = part_pattern[(int)event.page];
+        pattern.has_saved_phrase = true;
+        if (event.pos_ms >= first_note[(int)event.page]) { continue; }
+        first_note[(int)event.page] = event.pos_ms;
+        pattern.phrase_root = event.pad;
+      }
     }
   }
+  loop_playback_event_count = playback_event_count;
   memset(loop_playback_bucket_mask, 0, sizeof(loop_playback_bucket_mask));
   loop_playback_bucket_length_ms = loop_length_fixed ? loop_length_msec : 0;
   for (size_t i = 0; i < loop_playback_event_count; ++i) {
@@ -26758,57 +30550,76 @@ static void refresh_loop_playback_events(void)
   loop_playback_revision = revision;
 }
 
-// Dispatch directly from the indexed playback snapshot in musical priority
-// order. Storage capacity can therefore grow independently from simultaneous
-// events, with no second fixed array that can drop a Note Off when it fills.
+// Keep gate edges in musical time order even when one clock tick crosses several events.
 static void dispatch_due_loop_events(uint32_t prev_pos, uint32_t pos)
 {
   if (prev_pos == pos || loop_playback_event_count == 0) { return; }
   const uint32_t probe_started = performance_probe::clockUsec();
-  bool dispatched = false;
+  static uint16_t due[loop_event_max];
+  size_t count = 0;
   const bool indexed = loop_playback_buckets_ready() && loop_playback_event_count >= 24;
-  for (uint8_t priority = 0; priority < 3; ++priority) {
-    auto dispatch_index = [&](size_t index) {
-      if (index >= loop_playback_event_count) { return; }
-      const auto& event = loop_playback_events[index];
-      if (loop_event_dispatch_priority(event.type) == priority
-       && loop_event_crossed(prev_pos, pos, loop_event_playback_pos(event))) {
-        dispatched = true;
-        trigger_loop_event(event);
-      }
-    };
-    auto dispatch_bucket = [&](uint8_t bucket) {
-      for (uint8_t word = 0; word < loop_playback_bucket_words; ++word) {
-        uint32_t bits = loop_playback_bucket_mask[bucket][word];
-        while (bits) {
-          const uint8_t bit = (uint8_t)__builtin_ctz(bits);
-          dispatch_index((size_t)word * 32u + bit);
-          bits &= bits - 1u;
-        }
-      }
-    };
-
-    if (!indexed) {
-      for (size_t index = 0; index < loop_playback_event_count; ++index) {
-        dispatch_index(index);
-      }
-      continue;
+  auto dispatch_index = [&](size_t index) {
+    if (index < loop_playback_event_count
+     && loop_event_crossed(prev_pos, pos, loop_event_playback_pos(loop_playback_events[index]))) {
+      due[count++] = index;
     }
-    if (prev_pos < pos) {
-      const uint8_t first = loop_playback_bucket_for_pos(prev_pos);
-      const uint8_t last = loop_playback_bucket_for_pos(pos);
-      for (uint8_t bucket = first; bucket <= last; ++bucket) { dispatch_bucket(bucket); }
-    } else if (prev_pos > pos && loop_length_msec != 0
-            && prev_pos - pos >= loop_length_msec / 2u) {
-      const uint8_t first = loop_playback_bucket_for_pos(prev_pos);
-      const uint8_t last = loop_playback_bucket_for_pos(pos);
-      for (uint8_t bucket = first; bucket < loop_playback_bucket_count; ++bucket) {
-        dispatch_bucket(bucket);
+  };
+  auto dispatch_bucket = [&](uint8_t bucket) {
+    for (uint8_t word = 0; word < loop_playback_bucket_words; ++word) {
+      uint32_t bits = loop_playback_bucket_mask[bucket][word];
+      while (bits) {
+        const uint8_t bit = (uint8_t)__builtin_ctz(bits);
+        dispatch_index((size_t)word * 32u + bit);
+        bits &= bits - 1u;
       }
-      for (uint8_t bucket = 0; bucket <= last; ++bucket) { dispatch_bucket(bucket); }
+    }
+  };
+
+  if (!indexed) {
+    for (size_t index = 0; index < loop_playback_event_count; ++index) {
+      dispatch_index(index);
+    }
+  } else if (prev_pos < pos) {
+    const uint8_t first = loop_playback_bucket_for_pos(prev_pos);
+    const uint8_t last = loop_playback_bucket_for_pos(pos);
+    for (uint8_t bucket = first; bucket <= last; ++bucket) { dispatch_bucket(bucket); }
+  } else if (prev_pos > pos && loop_length_msec != 0
+          && prev_pos - pos >= loop_length_msec / 2u) {
+    const uint8_t first = loop_playback_bucket_for_pos(prev_pos);
+    const uint8_t last = loop_playback_bucket_for_pos(pos);
+    for (uint8_t bucket = first; bucket < loop_playback_bucket_count; ++bucket) {
+      dispatch_bucket(bucket);
+    }
+    for (uint8_t bucket = 0; bucket <= last && bucket < first; ++bucket) { dispatch_bucket(bucket); }
+  }
+  auto priority = [](const loop_event_t& e) -> uint8_t {
+    if (e.type != loop_event_type_t::note_on) { return loop_event_dispatch_priority(e.type); }
+    return is_part_pattern_event(e) || (e.chord_flags & bass_fill_flag) ? 3 : 2;
+  };
+  std::sort(due, due + count, [&](uint16_t a, uint16_t b) {
+    const auto& left = loop_playback_events[a];
+    const auto& right = loop_playback_events[b];
+    const uint32_t x = loop_event_playback_pos(left), y = loop_event_playback_pos(right);
+    if (x != y) { return (x <= prev_pos) != (y <= prev_pos) ? x > prev_pos : x < y; }
+    const auto px = priority(left), py = priority(right);
+    return px == py ? a < b : px < py;
+  });
+  for (size_t first = 0; first < count;) {
+    const uint32_t at = loop_event_playback_pos(loop_playback_events[due[first]]);
+    uint32_t attacks = 0;
+    size_t end = first;
+    do {
+      const auto& e = loop_playback_events[due[end++]];
+      if (is_part_pattern_event(e) && e.type == loop_event_type_t::note_on && !loop_is_muted(e.page, e.pad)) {
+        attacks |= 1u << (uint8_t)e.page;
+      }
+    } while (end < count && loop_event_playback_pos(loop_playback_events[due[end]]) == at);
+    for (; first < end; ++first) {
+      const auto& e = loop_playback_events[due[first]];
+      trigger_loop_event(e, false, false, attacks & (1u << (uint8_t)e.page));
     }
   }
-  if (dispatched) {
+  if (count) {
     performance_probe::record(performance_probe::metric_t::rec_dispatch_batch,
                               performance_probe::clockUsec() - probe_started);
   }
@@ -26826,10 +30637,7 @@ static bool service_loop_repeat(uint32_t now, uint32_t loop_pos)
      && !loop_event_crossed(loop_prev_pos_ms, loop_pos, loop_repeat_start_pos_ms)) {
       return false;
     }
-    loop_repeat_armed = false;
-    loop_repeat_running = true;
-    apply_master_repeat_width();
-    sampler_audio_t::setMasterRepeat(true);
+    start_fx_repeat(loop_forward_distance_ms(loop_repeat_start_pos_ms, loop_pos, loop_length_msec));
   }
   // The dry Audio Beat, loop events and live notes continue underneath the repeated
   // final-mix PCM, so normal scheduling must never be suppressed here.
@@ -26853,25 +30661,14 @@ static uint32_t circular_frame_distance(uint32_t a, uint32_t b, uint32_t frames)
 
 static void resync_audio_beat_at_cycle_head(uint32_t loop_pos_ms)
 {
-  if (!audio_beat.isValid()
-   || mixer_part_muted[(uint8_t)mixer_part_t::beat]) { return; }
+  if (!audio_beat.isValid() || loop_sections[current_loop_section].audio_beat_removed
+   || active_mix().muted[(uint8_t)mixer_part_t::beat]) { return; }
 
   uint32_t frame = 0;
   uint32_t frames = 0;
   const bool reading = sampler_audio_t::getPlaybackPosition(audio_beat_voice, &frame, &frames);
-  const bool speed_correction = audio_beat_resync_pending;
-  audio_beat_resync_pending = false;
   if (!reading || frames == 0) {
     play_audio_beat_at(loop_pos_ms);
-    return;
-  }
-
-  if (speed_correction) {
-    // Speed FX後だけは、すでに鳴った頭拍を繰り返さないよう少し先へ置く。
-    const uint32_t skip = std::min<uint32_t>((audio_beat.sample_rate * background_resync_skip_ms) / 1000,
-                                             frames - 1);
-    const bool already_near_head = frame <= skip || frame >= frames - skip;
-    if (!already_near_head) { sampler_audio_t::seek(audio_beat_voice, skip); }
     return;
   }
 
@@ -26917,6 +30714,47 @@ static void service_live_min_gate_releases(uint32_t now)
   }
 }
 
+static uint32_t bass_grid_steps()
+{
+  const uint32_t bpm = transport_bpm_x100();
+  const uint32_t bars = (uint32_t)std::clamp<uint64_t>(
+    ((uint64_t)bpm * loop_length_msec + 12000000u) / 24000000u, 1, 16);
+  return bars * 16u;
+}
+
+static void expire_pattern_tail(performance_page_t page, uint32_t now)
+{
+  auto& pattern = part_pattern[(int)page];
+  if (!pattern.tail_active || (int32_t)(now - pattern.tail_until) < 0) { return; }
+  pattern.tail_active = false;
+  const int old = pattern.active_root;
+  // Close the attack window. Playing voices keep their own scheduled release.
+  pattern.active_root = pattern.pending_fill = -1;
+  if (old >= 0 && page == current_page) { request_pad_state_draw(old); }
+}
+
+static void service_part_pattern(performance_page_t page, uint32_t now, uint32_t previous, uint32_t position)
+{
+  auto& pattern = part_pattern[(int)page];
+  if (pattern.short_voice >= 0 && (int32_t)(now - pattern.short_off) >= 0) {
+    release_synth_trigger(page, (uint8_t)pattern.short_voice, 4);
+    pattern.short_voice = -1;
+  }
+  if (free_play_for(page) || !pattern.has_saved_phrase || !loop_length_msec || previous == position) return;
+  if (pattern.pending_fill < 0 || !loop_event_crossed(previous, position, pattern.fill_position)) return;
+  const auto pad = (uint8_t)(pattern.active_root >= 0 ? pattern.active_root : pattern.pending_fill);
+  const uint16_t gesture_layer = pattern.pending_fill_layer;
+  pattern.pending_fill = -1;
+  // A new gesture can replace a protected short voice before its deadline.
+  if (pattern.last_hit_position == pattern.fill_position || pattern.phrase_voice >= 0) { return; }
+  pattern_play_short(page, pad, 85);
+  if (gesture_layer && current_mode == sampler_mode_t::mode_rec && loop_record_enabled
+   && !performance_page_part_muted(page)) {
+    push_loop_event(page, pad, loop_event_type_t::note_on, pattern.fill_position, gesture_layer,
+                    bass_fill_flag | linked_fill_flag | pattern.chord_flags, 85);
+  }
+}
+
 static void service_loop(uint32_t now)
 {
   service_live_min_gate_releases(now);
@@ -26931,34 +30769,59 @@ static void service_loop(uint32_t now)
   }
   if (loop_record_enabled && !loop_length_fixed) { return; }
   acquire_music_loop_sync(now);
-  if (music_loop_sync_active
-   && (!sampler_music_player_t::isPlaying() || loop_speed_ratio_q8() != 256u)) {
-    // Music may be paused or Tempo FX may deliberately move the Rec clock.
-    // Preserve the last audible phase and continue from there without a jump.
-    const uint32_t ratio_q8 = std::max<uint32_t>(1u, loop_speed_ratio_q8());
+  if (music_loop_sync_active && !sampler_music_player_t::isPlaying()) {
+    // Preserve the last audible phase if Music pauses.
     loop_prev_pos_ms = std::min<uint32_t>(
       music_loop_sync_last_pos_ms, loop_length_msec ? loop_length_msec - 1u : 0u);
-    loop_start_msec = now
-      - (uint32_t)(((uint64_t)loop_prev_pos_ms << 8) / ratio_q8);
+    loop_start_msec = now - loop_prev_pos_ms;
     music_loop_sync_active = false;
   }
   uint32_t pos = loop_pos_ms(now);
   const bool loop_wrapped = pos < loop_prev_pos_ms
                          && loop_length_msec != 0
                          && loop_prev_pos_ms - pos >= loop_length_msec / 2;
+  // Commit page selection/deletion before rebuilding and dispatching the
+  // playback snapshot. The old page is closed at the boundary and the new
+  // page's 0ms events are then seen exactly once by the normal wrap scan.
+  if (loop_wrapped) {
+    commit_pending_loop_section_at_boundary();
+    if (!loop_playing) { return; }
+  }
+  if (pattern_section != current_loop_section) {
+    if (pattern_section != UINT8_MAX) {
+      reset_part_pattern_inputs();
+    }
+    pattern_section = current_loop_section;
+  }
   refresh_loop_playback_events();
   service_soft_snap_live(now, loop_prev_pos_ms, pos);
-  if (loop_wrapped) { apply_pending_mixer_snapshot(); }
   if (loop_wrapped && audio_beat.isValid()) {
     resync_audio_beat_at_cycle_head(pos);
   }
+  if (loop_length_fixed && loop_length_msec > 0) {
+    static uint8_t prev_beat_quarter = 0xFF;
+    const uint8_t step64 = (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+    const uint8_t quarter = step64 >> 4;  // 0..3 (quarter-note / beat boundaries)
+    if (loop_wrapped || quarter != prev_beat_quarter) {
+      prev_beat_quarter = quarter;
+      espnow::enqueueTick(step64, beat_dance_bpm_x10(), beat_dance_key_mood(),
+                          beat_dance_flags(false));
+    }
+  }
   bool repeating = service_loop_repeat(now, pos);
+  for (auto page : pattern_parts) {
+    auto& pattern = part_pattern[(int)page];
+    pattern.last_hit_position = UINT32_MAX;
+    expire_pattern_tail(page, now);
+  }
   if (!repeating) {
     dispatch_due_loop_events(loop_prev_pos_ms, pos);
   }
+  for (auto page : pattern_parts) { service_part_pattern(page, now, loop_prev_pos_ms, pos); }
   for (int i = 0; !repeating && i < (int)def::pad::pad_count; ++i) {
     if (loop_deferred_live_pad[i]
-     && loop_event_crossed(loop_prev_pos_ms, pos, loop_deferred_live_pos_ms[i])) {
+     && (loop_event_crossed(loop_prev_pos_ms, pos, loop_deferred_live_pos_ms[i])
+      || (loop_deferred_live_layer[i] && (int32_t)(now - loop_deferred_live_due_ms[i]) >= 0))) {
       loop_deferred_live_pad[i] = false;
       const uint32_t start_frame = loop_deferred_live_start_frame[i];
       const uint16_t layer = loop_deferred_live_layer[i];
@@ -27064,7 +30927,7 @@ static void draw_page_selector(bool slide_in)
   render_page_selector();
   // The selector remains available during BLE performance, but its staged
   // slide is cosmetic and should not compete with incoming note bursts.
-  if (ble_midi_cache_guard_active() || sound_priority_active(M5.millis())
+  if (loop_playing || ble_midi_cache_guard_active() || sound_priority_active(M5.millis())
    || physical_input_pending()) { slide_in = false; }
   if (slide_in) {
     // The selector itself is cached in a sprite. Sliding that one surface is
@@ -27145,7 +31008,7 @@ static bool page_selector_confirm(bool defer_visual_restore)
   const performance_page_t target = performance_page_order[page_selector_index];
   const bool page_changed = target != current_page;
   set_performance_page(target);
-  draw_tabs();
+  dirty_tabs = true;
   // A performance input must reach audio before this cosmetic restoration.
   // The retained Wave Canvas already contains the covered surface, so a
   // same-page close never needs an expensive full-screen reconstruction.
@@ -27195,7 +31058,11 @@ static bool any_performance_pad_pressed(void)
 
 static void process_encoder_delta(uint8_t encoder, int8_t delta)
 {
-  if (delta == 0) { return; }
+  if (loop_clear_prompt.active || sample_mix_prompt.active() || chop_prompt.active || source_save_active() || tempo_lock.active() || delta == 0) { return; }
+  // Learn captures the physical turn before ENC3's UI-direction correction,
+  // so Left/Right names always match the hand movement on the hardware.
+  if (learn_capture_encoder_target(encoder, delta)) { return; }
+  if (web_manual_qr_active) { return; }
   // ENC3 is the jog dial. It mirrors ENC2 wherever a value can be edited,
   // but keeps its intentionally reversed physical direction.
   if (encoder == 2) { delta = -delta; }
@@ -27231,10 +31098,11 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
 
   // Touch Play owns the performance surface. Discard the page/edit encoder
   // deltas here as well as their button pushes below, so a queued jog turn
-  // cannot change pages after the player lifts Fn3.
+  // cannot change pages after the player lifts Fn2.
   if (touch_play_active) { return; }
 
   if (encoder != 1 && encoder != 2) { return; }
+  if (edit_pad < 0 && synth_sound_surface_active() && adjust_synth_sound_value(delta)) { return; }
   if (current_mode == sampler_mode_t::mode_fx) {
     // A physical dial is an explicit precision override. Once ENC2/ENC3 moves,
     // ignore body motion for the rest of this held FX/MIXER gesture; pressing
@@ -27255,21 +31123,17 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
       const int8_t active_fx = fx_index_for_pad_number(
         pad_display_number((uint8_t)fx_pad_active));
       if (active_fx == fx_filter_index || active_fx == fx_gater_index
-       || active_fx == fx_crusher_index || active_fx == fx_delay_index
-       || active_fx == fx_tempo_index) {
+       || active_fx == fx_crusher_index || active_fx == fx_delay_index) {
         fx_selected = (uint8_t)active_fx;
         fx_param_add(delta);
       }
-    } else if (!any_performance_pad_pressed()) {
-      // FX and MIXER keep the same idle jog rule as PLAY/SOUND/REC. A held
-      // control Pad temporarily owns the dial; otherwise both lower encoders
-      // open the shared Part selector instead of editing stale parameters.
-      page_selector_move(delta);
+    } else if (encoder == 2 && !any_performance_pad_pressed()) {
+      // Keep ENC2 idle after release so a trailing turn cannot switch parts.
+      request_loop_section(delta);
     }
   } else {
-    // ENC2 also opens the selector when it has no context-specific editing
-    // task, matching the dedicated ENC3 jog dial for quick page changes.
-    page_selector_move(delta);
+    if (encoder == 2) { request_loop_section(delta); }
+    else { page_selector_move(delta); }
   }
 }
 
@@ -27311,6 +31175,93 @@ static void flush_encoder_values(void)
   }
 }
 
+static uint8_t chop_occupied_pads()
+{
+  uint8_t occupied = 0;
+  for (uint8_t i = 0; i < edit_chop_preview_count; ++i) {
+    if (sampler_pool_t::slot[display_order_to_pad(i)].isValid()) { ++occupied; }
+  }
+  return occupied;
+}
+
+static void open_chop_prompt()
+{
+  sampler_audio_t::stop((uint8_t)edit_pad);
+  if ((edit_chop_tap_cut_active && !finish_tap_cut_capture())
+   || (!edit_chop_preview_plan_valid && !prepare_chop_preview_plan())
+   || !edit_chop_preview_count) {
+    show_status_message("CHECK CUT POINTS", 1400, true);
+    return;
+  }
+  chop_prompt = {};
+  chop_prompt.active = true;
+  chop_prompt.opening = true;
+  chop_prompt.fit = audio_beat.isValid() || (loop_length_fixed && loop_length_msec);
+  chop_prompt.occupied = chop_occupied_pads();
+  edit_chop_preview_last = -1;
+  request_wave_draw();
+  request_all_fn_draw();
+  update_all_leds();
+}
+
+static void handle_chop_choice(int fn, bool press)
+{
+  auto& prompt = chop_prompt;
+  if (prompt.opening) {
+    // The CHOP button is also KEEP. Its first release only arms the dialog.
+    if (!press) {
+      fn_pressed[fn] = false;
+      if (fn == 1) { prompt.opening = false; }
+      request_fn_draw(fn);
+    }
+    return;
+  }
+  if (press && fn == 2) {
+    if (prompt.held >= 0) {
+      fn_modal_release_mask |= 1u << prompt.held;
+      fn_pressed[prompt.held] = false;
+    }
+    fn_modal_release_mask |= 1u << fn;
+    cancel_hold_progress(hold_progress_kind_t::chop_overwrite);
+    prompt = {};
+    request_edit_target_draw();
+    update_all_leds();
+    return;
+  }
+  if (press) {
+    if (prompt.held >= 0 || (fn == 0 && !prompt.fit)) { return; }
+    prompt.held = fn;
+    prompt.started = performance_event_time();
+    fn_pressed[fn] = true;
+    request_fn_draw(fn);
+    if (prompt.occupied) {
+      begin_hold_progress(hold_progress_kind_t::chop_overwrite, prompt.started,
+        chop_hold_ms, fn == 0 ? chop_tempo_color : button_green_label,
+        fn == 0 ? "HOLD: TEMPO FIT" : "HOLD: TEMPO KEEP", "RELEASE TO CHOP");
+    }
+    return;
+  }
+  fn_pressed[fn] = false;
+  request_fn_draw(fn);
+  if (prompt.held != fn) { return; }
+  prompt.held = -1;
+  const uint32_t elapsed = performance_event_time() - prompt.started;
+  cancel_hold_progress(hold_progress_kind_t::chop_overwrite);
+  const uint8_t occupied = chop_occupied_pads();
+  if (occupied != prompt.occupied || (occupied && elapsed < chop_hold_ms)) {
+    prompt.occupied = occupied;
+    request_wave_draw();
+    return;
+  }
+  prompt = {};
+  if (!chop_edit_sample(fn == 0)) {
+    processing_screen_visible = false;
+    draw_all();
+    update_all_leds();
+    show_status_message("CHOP FAILED", 1800, true);
+  }
+}
+
 static void handle_fn_button(int fn, bool press)
 {
   if (fn < 0 || fn >= 3) { return; }
@@ -27321,13 +31272,32 @@ static void handle_fn_button(int fn, bool press)
     request_fn_draw(fn);
     return;
   }
+  if (chop_prompt.active) {
+    handle_chop_choice(fn, press);
+    return;
+  }
   // Physical menu input is normally consumed before this function.  This
   // guard also covers Fn actions arriving through Input Assign, which bypass
   // the physical menu dispatcher and must never operate the performance page
   // behind a modal Menu/Learn surface.
-  if (menu_visible || learn_state != learn_state_t::idle) {
+  if (menu_visible || learn_session.phase() != learn_state_t::idle) {
     if (press) { fn_modal_release_mask |= fn_mask; }
     fn_pressed[fn] = false;
+    return;
+  }
+  if (fn == 0 && press && sample_record_fn1_available()) {
+    if (fn_modal_release_mask & fn_mask) { return; }
+    fn_modal_release_mask |= fn_mask;
+    toggle_fn1_sample_recording();
+    return;
+  }
+  if (press && edit_pad >= 0 && edit_source_page == performance_page_t::sample
+   && !edit_chop_page && !(fn == 2 && (edit_synth_page || edit_timing_page))
+   && pitch_needs_source_save(edit_sample_slot(), edit_original_pitch)) {
+    stop_edit_preview_if_playing();
+    fn_pressed[fn] = false;
+    ask_source_save(fn == 0 ? source_save_t::preview
+                  : fn == 1 ? source_save_t::commit : source_save_t::leave);
     return;
   }
   fn_pressed[fn] = press;
@@ -27397,7 +31367,9 @@ static void handle_fn_button(int fn, bool press)
     if (!press) {
       // Chop preview is a one-shot slice audition. Releasing PLAY must not
       // route through the normal Hold/Repeat preview transport.
-      if (fn == 0 && !edit_chop_page) { preview_edit_transport(false); }
+      if (fn == 0 && !edit_chop_page && edit_slice_preview_start == UINT32_MAX) {
+        preview_edit_transport(false);
+      }
       request_fn_draw(fn);
       return;
     }
@@ -27405,19 +31377,10 @@ static void handle_fn_button(int fn, bool press)
       if (edit_chop_tap_cut_active) {
         finish_tap_cut_capture();
       } else if (!preview_next_chop_slice()) {
-        show_edit_notice(edit_chop_fit_mode == chop_fit_mode_t::fit_bgm
-          ? edit_notice_t::chop_needs_bgm : edit_notice_t::none,
-          edit_notice_duration_msec);
+        show_status_message("CHECK CUT POINTS", 1400, true);
       }
     } else if (edit_chop_page && fn == 1) {
-      if (!chop_edit_sample()) {
-        processing_screen_visible = false;
-        show_status_message(edit_chop_fit_mode == chop_fit_mode_t::fit_bgm
-          && !audio_beat.isValid() && !loop_length_fixed
-            ? "NOTHING TO FIT" : "CHOP FAILED: NO MEMORY", 1800, false);
-        draw_all();
-        update_all_leds();
-      }
+      open_chop_prompt();
     } else if (edit_chop_page) {
       sampler_audio_t::stop((uint8_t)edit_pad);
       edit_chop_page = false;
@@ -27425,8 +31388,27 @@ static void handle_fn_button(int fn, bool press)
       edit_notice = edit_notice_t::none;
       edit_notice_until_msec = 0;
       request_edit_target_draw();
+    } else if ((edit_timing_page || edit_synth_page) && fn == 2) {
+      stop_edit_preview_if_playing();
+      edit_slice_preview_start = UINT32_MAX;
+      edit_timing_page = false;
+      edit_synth_page = false;
+      edit_param = 0;
+      refresh_edit_slice_waveforms();
+      edit_notice = edit_notice_t::none;
+      edit_notice_until_msec = 0;
+      edit_value_compact_visible = false;
+      request_edit_target_draw();
+      update_all_leds();
     } else if (fn == 0) {
-      if (!stop_edit_preview_if_playing()) { preview_edit_transport(true); }
+      if (!stop_edit_preview_if_playing()) {
+        edit_slice_preview_start = UINT32_MAX;
+        if (edit_timing_page && (edit_param == edit_param_slice_start || edit_param == edit_param_slice_end)) {
+          preview_chop_edit_edge();
+        } else if (edit_source_page != performance_page_t::sample || !queue_pitch_preview()) {
+          preview_edit_transport(true);
+        }
+      }
     } else if (fn == 1) {
       // commit_edit() closes EDIT immediately. Its later release still
       // belongs to OK and must not toggle the newly revealed part's Mute.
@@ -27449,14 +31431,34 @@ static void handle_fn_button(int fn, bool press)
       loop_toggle_play();
     } else if (fn == 1 && !press) {
       set_mixer_part_muted(mixer_part_t::music,
-        !mixer_part_muted[(uint8_t)mixer_part_t::music]);
+        !active_mix().muted[(uint8_t)mixer_part_t::music]);
       request_wave_draw();
     }
     request_fn_draw(fn);
     return;
   }
   if (current_mode == sampler_mode_t::mode_play && fn == 2
-   && (current_page == performance_page_t::melody || current_page == performance_page_t::bass)) {
+   && has_pattern_play(current_page)) {
+    if (press && !section_has_part_pattern(current_page)) {
+      show_status_message(sampler_menu_is_japanese() ? "パターンなし" : "No pattern", 1000, false);
+    } else if (press) {
+      release_other_mono_notes(current_page, UINT8_MAX);
+      close_pattern_pads_now();
+      part_pattern[(int)current_page] = {};
+      bool& free = free_play_for(current_page);
+      free = !free;
+      advance_loop_events_revision();
+      if (loop_playing) { session_state_save_pending = true; }
+      else { save_resume_kit(); }
+      show_status_message(free ? "FREE ON" : "FREE OFF", 1000, false);
+      request_grid_draw();
+      request_wave_draw();
+    }
+    request_fn_draw(fn);
+    return;
+  }
+  if (current_mode == sampler_mode_t::mode_play && fn == 1
+   && current_page == performance_page_t::melody) {
     set_touch_play_active(press);
     return;
   }
@@ -27526,6 +31528,61 @@ static void handle_fn_button(int fn, bool press)
   request_fn_draw(fn);
 }
 
+static void handle_performance_lever_control(uint32_t mask, bool pressed)
+{
+  namespace bb = kp::def::button_bitmask;
+  if (mask != bb::KNOB_L && mask != bb::KNOB_R) { return; }
+  const bool down = mask == bb::KNOB_L;
+
+  if (touch_play_active) {
+    if (current_page == performance_page_t::melody
+     || current_page == performance_page_t::bass) {
+      set_page_pitch_bend_lever(down, pressed);
+    }
+    return;
+  }
+
+  const bool master_scratch_context = current_mode == sampler_mode_t::mode_fx
+                                && sampler_audio_t::masterScratchAvailable()
+                                && !loop_repeat_armed && !loop_repeat_running;
+  if (current_mode == sampler_mode_t::mode_fx) {
+    // FX owns both lever directions even if the scratch cache is unavailable.
+    if (master_scratch_context) {
+      set_master_scratch_lever(down ? 1 : -1, pressed);
+    }
+    return;
+  }
+  if (current_page == performance_page_t::melody
+   || current_page == performance_page_t::bass) {
+    set_page_pitch_bend_lever(down, pressed);
+    return;
+  }
+  if (current_page == performance_page_t::music) { return; }
+
+  if (pressed) {
+    pad_repeat_lever_mask = mask;
+    set_pad_repeat_mode(down ? pad_repeat_mode_t::grid
+                             : pad_repeat_mode_t::half_grid);
+  } else if ((down && pad_repeat_mode == pad_repeat_mode_t::grid)
+          || (!down && pad_repeat_mode == pad_repeat_mode_t::half_grid)) {
+    pad_repeat_release_confirm_msec = M5.millis() + pad_repeat_lever_release_debounce_msec;
+  }
+}
+
+static void release_assigned_local_controls(void)
+{
+  namespace bb = kp::def::button_bitmask;
+  const uint32_t held = assigned_local_control_mask;
+  assigned_local_control_mask = 0;
+  assigned_menu_consumed_release_mask = 0;
+  if ((held & bb::KNOB_L) && !(prev_bitmask & bb::KNOB_L)) {
+    handle_performance_lever_control(bb::KNOB_L, false);
+  }
+  if ((held & bb::KNOB_R) && !(prev_bitmask & bb::KNOB_R)) {
+    handle_performance_lever_control(bb::KNOB_R, false);
+  }
+}
+
 static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
   // A menu command can close the menu on its press edge. Its later release
   // must still belong to the menu; otherwise the shared Fn button can execute
@@ -27554,6 +31611,42 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     release_menu_ktsynth_preview();
   }
   released_edge &= ~menu_consumed_releases;
+  if (chop_prompt.active) {
+    // Consume unrelated keys through release, even if Cancel closes the dialog.
+    const uint32_t choices = (1u << fn_to_button(0)) | (1u << fn_to_button(1))
+                           | (1u << fn_to_button(2));
+    menu_consumed_release_mask |= pressed_edge & ~choices;
+    for (int btn = 0; btn < 15; ++btn) {
+      if (!(released_edge & (1u << btn))) { continue; }
+      const int pad = button_to_pad(btn);
+      if (pad >= 0) { pad_release(pad); }
+    }
+    for (int fn : {2, 0, 1}) {
+      const uint32_t mask = 1u << fn_to_button(fn);
+      if ((pressed_edge | released_edge) & mask) {
+        handle_fn_button(fn, (pressed_edge & mask) != 0);
+        if (!chop_prompt.active) { break; }
+      }
+    }
+    return;
+  }
+  if (loop_clear_prompt.active || sample_mix_prompt.active() || source_save_active()) {
+    // Match menu OK on a fresh dial press. A simultaneous Back always wins.
+    menu_consumed_release_mask |= pressed_edge;
+    const uint32_t back_mask = (1u << fn_to_button(2)) | (sample_mix_prompt.active() ? 0u : bb::SIDE_2);
+    const bool back = (pressed_edge & back_mask) != 0;
+    const bool ok = (pressed_edge & ((1u << fn_to_button(1)) | bb::ENC2_PUSH)) != 0;
+    if (back || ok) {
+      if (loop_clear_prompt.active) { answer_loop_clear(!back); }
+      else if (sample_mix_prompt.active()) { answer_sample_mix(!back); }
+      else { answer_source_save(!back); }
+    }
+    return;
+  }
+  if (tempo_lock.active()) {
+    menu_consumed_release_mask |= pressed_edge;
+    return;
+  }
 
   if (sd_safe_remove_overlay) {
     if (pressed_edge) {
@@ -27579,11 +31672,12 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     return;
   }
   if (wifi_file_server_qr_active) {
-    // 上側エンコーダー押込みは全音停止、下側エンコーダーは無視する。
-    // それ以外の本体ボタンを押した時だけFile Editorを終了する。
-    if (pressed_edge & bb::ENC1_PUSH) { stop_all_audio(); }
-    const uint32_t encoder_pushes = bb::ENC1_PUSH | bb::ENC2_PUSH;
-    if (pressed_edge & ~encoder_pushes) { stop_file_server_session("button"); }
+    // File Editorも他のQR画面と同じく、どのボタンでも終了できる。
+    // stop_file_server_session()を通し、WebサーバーとWi-Fiを先に停止する。
+    if (pressed_edge) {
+      menu_consumed_release_mask |= pressed_edge;
+      stop_file_server_session("button");
+    }
     return;
   }
 
@@ -27607,23 +31701,29 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
   if (learn_capture_target(pressed_edge)) { return; }
 
   if (touch_play_active) {
-    // Touch Play owns the performance surface. Only the Fn3 release that
+    // Touch Play owns the performance surface. Only the Fn2 release that
     // opened it is meaningful; physical pads and mode buttons stay inert.
     // Enc1 remains the global volume/stop control, and the lever keeps the
     // Melody/Bass semitone bend available while the touch surface is held.
     for (int btn = 0; btn < 15; ++btn) {
       const uint32_t mask = 1u << btn;
       if ((pressed_edge | released_edge) & mask) {
-        if (button_to_pad(btn) == -1 && button_to_fn(btn) == 2) {
-          handle_fn_button(2, (pressed_edge & mask) != 0);
+        if (button_to_pad(btn) == -1 && button_to_fn(btn) == 1) {
+          handle_fn_button(1, (pressed_edge & mask) != 0);
         }
       }
     }
-    if (current_page == performance_page_t::melody || current_page == performance_page_t::bass) {
-      if (pressed_edge & bb::KNOB_L) { set_page_pitch_bend_lever(true, true); }
-      if (pressed_edge & bb::KNOB_R) { set_page_pitch_bend_lever(false, true); }
-      if (released_edge & bb::KNOB_L) { set_page_pitch_bend_lever(true, false); }
-      if (released_edge & bb::KNOB_R) { set_page_pitch_bend_lever(false, false); }
+    if ((pressed_edge & bb::KNOB_L) && !(assigned_local_control_mask & bb::KNOB_L)) {
+      handle_performance_lever_control(bb::KNOB_L, true);
+    }
+    if ((pressed_edge & bb::KNOB_R) && !(assigned_local_control_mask & bb::KNOB_R)) {
+      handle_performance_lever_control(bb::KNOB_R, true);
+    }
+    if ((released_edge & bb::KNOB_L) && !(assigned_local_control_mask & bb::KNOB_L)) {
+      handle_performance_lever_control(bb::KNOB_L, false);
+    }
+    if ((released_edge & bb::KNOB_R) && !(assigned_local_control_mask & bb::KNOB_R)) {
+      handle_performance_lever_control(bb::KNOB_R, false);
     }
     if (pressed_edge & bb::ENC1_PUSH) { stop_all_audio(); }
     return;
@@ -27645,44 +31745,19 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     return;
   }
 
-  // FX lever scratches the cached final mix. The dry transport continues, so
-  // this works for Audio Beat, Samples and both Pad/GM synth sources without seeking.
-  const bool master_scratch_context = current_mode == sampler_mode_t::mode_fx
-                                && sampler_audio_t::masterScratchAvailable()
-                                && !loop_repeat_armed && !loop_repeat_running;
-  if (current_mode == sampler_mode_t::mode_fx) {
-    // FX reserves the lever exclusively for Master Scratch. When its buffer
-    // is unavailable, swallow the edges instead of falling
-    // through to Sample Repeat or Melody/Bass pitch bend.
-    if (master_scratch_context) {
-      if (pressed_edge & bb::KNOB_L) { set_master_scratch_lever(1, true); }
-      if (pressed_edge & bb::KNOB_R) { set_master_scratch_lever(-1, true); }
-      if (released_edge & bb::KNOB_L) { set_master_scratch_lever(1, false); }
-      if (released_edge & bb::KNOB_R) { set_master_scratch_lever(-1, false); }
-    }
-  // Melody/Bass page: lever is a one-semitone pitch bend. Other pages preserve
-  // the existing Repeat behaviour (down=1 grid, up=0.5 grid).
-  } else if (current_page == performance_page_t::melody
-   || current_page == performance_page_t::bass) {
-    if (pressed_edge & bb::KNOB_L) { set_page_pitch_bend_lever(true, true); }
-    if (pressed_edge & bb::KNOB_R) { set_page_pitch_bend_lever(false, true); }
-    if (released_edge & bb::KNOB_L) { set_page_pitch_bend_lever(true, false); }
-    if (released_edge & bb::KNOB_R) { set_page_pitch_bend_lever(false, false); }
-  } else if (current_page != performance_page_t::music) {
-    if (pressed_edge & bb::KNOB_L) {
-      pad_repeat_lever_mask = bb::KNOB_L;
-      set_pad_repeat_mode(pad_repeat_mode_t::grid);
-    }
-    if (pressed_edge & bb::KNOB_R) {
-      pad_repeat_lever_mask = bb::KNOB_R;
-      set_pad_repeat_mode(pad_repeat_mode_t::half_grid);
-    }
-    if ((released_edge & bb::KNOB_L) && pad_repeat_mode == pad_repeat_mode_t::grid) {
-      pad_repeat_release_confirm_msec = M5.millis() + pad_repeat_lever_release_debounce_msec;
-    }
-    if ((released_edge & bb::KNOB_R) && pad_repeat_mode == pad_repeat_mode_t::half_grid) {
-      pad_repeat_release_confirm_msec = M5.millis() + pad_repeat_lever_release_debounce_msec;
-    }
+  // The same contextual lever path is also used by Input Assign, so an
+  // external controller gets identical Scratch, Pitch Bend and Repeat rules.
+  if ((pressed_edge & bb::KNOB_L) && !(assigned_local_control_mask & bb::KNOB_L)) {
+    handle_performance_lever_control(bb::KNOB_L, true);
+  }
+  if ((pressed_edge & bb::KNOB_R) && !(assigned_local_control_mask & bb::KNOB_R)) {
+    handle_performance_lever_control(bb::KNOB_R, true);
+  }
+  if ((released_edge & bb::KNOB_L) && !(assigned_local_control_mask & bb::KNOB_L)) {
+    handle_performance_lever_control(bb::KNOB_L, false);
+  }
+  if ((released_edge & bb::KNOB_R) && !(assigned_local_control_mask & bb::KNOB_R)) {
+    handle_performance_lever_control(bb::KNOB_R, false);
   }
 
   // メイン15ボタン (Pad 4x3 + Fn列)
@@ -27693,8 +31768,11 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     int pad = button_to_pad(btn);
     if (pad >= 0) {
       press ? pad_press(pad) : pad_release(pad);
+      if (sample_mix_prompt.active()) { menu_consumed_release_mask |= pressed_edge; return; }
+      if (menu_visible) { return; }
     } else if (pad == -1) {
       handle_fn_button(button_to_fn(btn), press);
+      if (chop_prompt.active || source_save_active()) { return; }
     }
   }
 
@@ -27710,9 +31788,31 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
 }
 
 static void process_touch(uint32_t value) {
+  if (chop_prompt.active) { return; }
   bool pressed = value & 1;
   int x = ((int16_t)(value & 0xFFFF)) >> 1;
   int y = ((int16_t)(value >> 16)) >> 1;
+
+  static bool sample_record_touch_down = false;
+  if (loop_clear_prompt.active || sample_mix_prompt.active() || source_save_active()) {
+    const bool edge = pressed && !sample_record_touch_down;
+    sample_record_touch_down = pressed;
+    const int fn = source_save_button_at(x, y);
+    if (edge && fn >= 0) {
+      if (loop_clear_prompt.active) { answer_loop_clear(fn == 1); }
+      else if (sample_mix_prompt.active()) { answer_sample_mix(fn == 1); }
+      else { answer_source_save(fn == 1); }
+    }
+    return;
+  }
+  if (tempo_lock.active()) {
+    sample_record_touch_down = pressed;
+    return;
+  }
+  if (sample_record_touch_down) {
+    if (!pressed) { sample_record_touch_down = false; }
+    return;
+  }
 
   if (wifi_update_active || startup_update_check_active || startup_update_check_returning) {
     if (pressed) {
@@ -27725,12 +31825,26 @@ static void process_touch(uint32_t value) {
     if (pressed) { stop_file_server_session("touch"); }
     return;
   }
+  if (web_manual_qr_active || wifi_setup_qr_active) {
+    if (pressed) { menu_back(); }
+    return;
+  }
   if (performance_record_confirm_active) {
     const uint32_t synthetic_fn1 = 1u << fn_to_button(0);
     handle_performance_record_confirmation_input(
       pressed ? synthetic_fn1 : 0,
       pressed ? 0 : synthetic_fn1,
       M5.millis());
+    return;
+  }
+
+  if (pressed && !menu_visible && sample_record_fn1_available()
+   && x >= fn_x && x < fn_x + fn_w && y >= grid_y && y < grid_y + cell_h) {
+    if (touch_pad >= 0) { pad_release(touch_pad); touch_pad = -1; }
+    if (sample_record_fn1_available()) {
+      sample_record_touch_down = true;
+      toggle_fn1_sample_recording();
+    }
     return;
   }
 
@@ -27793,6 +31907,37 @@ static uint8_t* temp_alloc(size_t bytes) {
 #endif
 }
 
+// Ordinary factory WAVs are borrowed from flash. Only packed IMA samples
+// need temporary PSRAM while the existing WAV loader builds the playback slot.
+struct builtin_wav_view_t {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  uint8_t* expanded = nullptr;
+  ~builtin_wav_view_t() { free(expanded); }
+  bool open(const sample_source_t& source) {
+    if (data) { return true; }
+    if (source.size() < 44) { return false; }
+    if (memcmp(source.data, "KIMA", 4) != 0) {
+      data = source.data;
+      size = source.size();
+      return true;
+    }
+    uint32_t pcm_bytes;
+    memcpy(&pcm_bytes, source.data + 40, sizeof(pcm_bytes));
+    if (!pcm_bytes || pcm_bytes % 2 || pcm_bytes > 2 * 1024 * 1024
+     || source.size() - 44 != (pcm_bytes + 3) / 4) { return false; }
+    size = 44 + pcm_bytes;
+    expanded = temp_alloc(size);
+    if (!expanded) { return false; }
+    memcpy(expanded, source.data, 44);
+    memcpy(expanded, "RIFF", 4);
+    decode_factory_ima(source.data + 44, reinterpret_cast<int16_t*>(expanded + 44),
+                       pcm_bytes / 2);
+    data = expanded;
+    return true;
+  }
+};
+
 static int16_t* audio_pcm_alloc(size_t bytes) {
 #if defined (M5UNIFIED_PC_BUILD)
   return (int16_t*)malloc(bytes);
@@ -27814,8 +31959,30 @@ static void release_menu_ktsynth_preview(void)
   if (menu_visible) { draw_menu_keypad(true); }
 }
 
-static void clear_menu_preview(void)
+#include "sampler_menu_beat_preview.inl"
+
+static bool start_menu_audio_beat(const char* path)
 {
+  if (!menu_beat::preview.start(path)) {
+    menu_beat::preview.stop();
+    return false;
+  }
+  synth_menu_preview_sample_active = true;
+  return true;
+}
+
+static void clear_menu_preview(bool keep_beat)
+{
+  if (keep_beat) menu_beat::preview.park();
+  else menu_beat::preview.stop();
+  stop_web_beat_preview();
+  web_preview_result.fetch_and(~1u);
+  if (midi_bass_preview.pad >= 0) {
+    stop_synth_trigger(performance_page_t::bass, (uint8_t)midi_bass_preview.pad);
+  }
+  midi_bass_preview.pad = -1;
+  midi_bass_preview.notes.clear();
+  midi_bass_preview.next = 0;
   sampler_audio_t::stop(menu_preview_voice);
   sampler_audio_t::stop(menu_preview_layer2_voice);
   if (synth_menu_preview_note_active) {
@@ -27853,6 +32020,29 @@ static void clear_menu_preview(void)
 
 static void service_synth_menu_preview(uint32_t now)
 {
+  auto& preview = menu_beat::preview;
+  if ((preview.pcm || preview.decoding()) && !preview.parked && !preview.pump()) {
+    clear_menu_preview();
+    if (menu_visible) draw_menu_keypad(true);
+    show_status_message("Preview unavailable", 1400, true);
+    return;
+  }
+  auto& bass = midi_bass_preview;
+  if (!bass.notes.empty() && (int32_t)(now - midi_preview_start) >= 0
+   && (int32_t)(now - synth_menu_preview_stop_msec) < 0) {
+    const uint32_t elapsed = now - midi_preview_start;
+    if (bass.pad >= 0 && elapsed >= bass.end) {
+      release_synth_trigger(performance_page_t::bass, (uint8_t)bass.pad);
+      bass.pad = -1;
+    }
+    while (bass.next < bass.notes.size() && bass.notes[bass.next].start_ms <= elapsed) {
+      const auto& note = bass.notes[bass.next++];
+      if (elapsed >= note.end_ms) { continue; }
+      bass.pad = display_order_to_pad(note.note % def::pad::pad_count);
+      bass.end = note.end_ms;
+      trigger_synth_pad(performance_page_t::bass, (uint8_t)bass.pad, 0, false, note.velocity, note.note, true);
+    }
+  }
   if (menu_ktsynth_preview_releasing) {
     if (!sampler_audio_t::isPlaying(menu_preview_voice)
      && !sampler_audio_t::isPlaying(menu_preview_layer2_voice)) {
@@ -27879,35 +32069,55 @@ static void service_synth_menu_preview(uint32_t now)
   }
 }
 
+static void preview_synth_tone(uint8_t program, bool part_sound, performance_page_t part)
+{
+  const uint32_t preview_ms = 450;
+  const bool bass_preview = part_sound && part == performance_page_t::bass;
+  program = std::min<uint8_t>(program, 127);
+  clear_menu_preview();
+#if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
+  if (part_sound) {
+    const uint8_t part_index = part == performance_page_t::chord ? 1
+                       : part == performance_page_t::bass ? 2 : 0;
+    synth_menu_preview_note = bass_preview ? 36 : 60;
+    if (sampler_amy_engine::previewTone(part_index, program,
+                                        synth_menu_preview_note, 108)) {
+      synth_menu_preview_note_active = true;
+      synth_menu_preview_uses_amy = true;
+      synth_menu_preview_stop_msec = M5.millis() + preview_ms;
+    }
+    return;
+  }
+#endif
+  send_sam_midi(0xC0 | synth_menu_preview_channel, program);
+  send_sam_midi(0xB0 | synth_menu_preview_channel, 7, 110);
+  send_sam_midi(0xB0 | synth_menu_preview_channel, 10, 64);
+  synth_menu_preview_note = bass_preview ? 36 : 60;
+  send_sam_midi(0x90 | synth_menu_preview_channel, synth_menu_preview_note, 108);
+  synth_menu_preview_note_active = true;
+  synth_menu_preview_stop_msec = M5.millis() + preview_ms;
+}
+
 static void preview_synth_menu_selection(void)
 {
   const uint32_t preview_ms = 450;
   const bool bass_preview = synth_sound_select_active
                          && synth_menu_target == performance_page_t::bass;
-  if (kit_edit_state == kit_edit_state_t::select_external_tone) {
-    const uint8_t program = (uint8_t)std::min<uint16_t>(menu_cursor, 127);
+  if (kit_edit_state == kit_edit_state_t::select_external_pad_base_note
+   && synth_sound_select_active) {
+    // The 81st displayed GM tone is LD1.square (zero-based program 80).
     clear_menu_preview();
-#if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
-    if (synth_sound_select_active) {
-      const uint8_t part = synth_menu_target == performance_page_t::chord ? 1
-                         : synth_menu_target == performance_page_t::bass ? 2 : 0;
-      synth_menu_preview_note = bass_preview ? 36 : 60;
-      if (sampler_amy_engine::previewTone(part, program,
-                                          synth_menu_preview_note, 108)) {
-        synth_menu_preview_note_active = true;
-        synth_menu_preview_uses_amy = true;
-        synth_menu_preview_stop_msec = M5.millis() + preview_ms;
-      }
-      return;
-    }
-#endif
-    send_sam_midi(0xC0 | synth_menu_preview_channel, program);
+    send_sam_midi(0xC0 | synth_menu_preview_channel, 80);
     send_sam_midi(0xB0 | synth_menu_preview_channel, 7, 110);
     send_sam_midi(0xB0 | synth_menu_preview_channel, 10, 64);
-    synth_menu_preview_note = bass_preview ? 36 : 60;
+    synth_menu_preview_note = menu_cursor;
     send_sam_midi(0x90 | synth_menu_preview_channel, synth_menu_preview_note, 108);
     synth_menu_preview_note_active = true;
     synth_menu_preview_stop_msec = M5.millis() + preview_ms;
+    return;
+  }
+  if (kit_edit_state == kit_edit_state_t::select_external_tone) {
+    preview_synth_tone(menu_cursor, synth_sound_select_active, synth_menu_target);
     return;
   }
   if (kit_edit_state != kit_edit_state_t::select_external_pad
@@ -27922,6 +32132,8 @@ static void preview_synth_menu_selection(void)
   if (sampler_audio_t::play(menu_preview_voice, slot.pcm, slot.frames, slot.sample_rate,
                             false, slot.reverse, slot.volume_q8,
                             bass_preview ? 64 : 256, start)) {
+    sampler_audio_t::setVoicePitchScaleQ12(menu_preview_voice,
+                                            sample_synth_pitch_scale_q12(slot));
     synth_menu_preview_sample_active = true;
     synth_menu_preview_stop_msec = M5.millis() + preview_ms;
   }
@@ -28117,7 +32329,8 @@ static bool play_menu_builtin_preview(const char* builtin_id, uint32_t max_ms)
   const char* name = builtin_sample_name(builtin_id);
   for (const auto& src : builtin_samples) {
     if (strcmp(name, src.name) == 0) {
-      return decode_menu_wav_preview(src.data, src.size(), max_ms);
+      builtin_wav_view_t view;
+      return view.open(src) && decode_menu_wav_preview(view.data, view.size, max_ms);
     }
   }
   for (const auto& src : builtin_ktsynths) {
@@ -28148,7 +32361,7 @@ static bool load_audio_memory_to_pad(uint8_t pad, const char* source_path, const
   if (mp3_result) { *mp3_result = mp3_decode_result_t::ok; }
   const bool ktsynth = has_lower_suffix(source_path ? source_path : "", ".ktsynth");
   if (ktsynth && beat_target) { return false; }
-  if (beat_target) { clear_sound_pad_sample(performance_page_t::drum, pad, false); }
+  if (beat_target) { stop_beat_voices(); }
   else { prepare_pad_for_new_sample(pad); }
   sampler_pool_t::setProgressCallback(draw_busy_status_dots_tick);
   if (has_lower_suffix(source_path ? source_path : "", ".mp3")) {
@@ -28165,6 +32378,7 @@ static bool load_audio_memory_to_pad(uint8_t pad, const char* source_path, const
         : sampler_pool_t::loadPcmOwned(pad, display_name ? display_name : "", pcm,
                                        frames, sampler_audio_t::sample_rate));
     if (!ok && pcm) { free(pcm); }
+    if (ok && !beat_target) { sampler_pool_t::slot[pad].setSourceTempo(read_source_tempo(data, size)); }
     sampler_pool_t::setProgressCallback(nullptr);
     return ok;
   }
@@ -28173,6 +32387,7 @@ static bool load_audio_memory_to_pad(uint8_t pad, const char* source_path, const
     : beat_target
     ? beat_pool_t::loadWav(pad, display_name ? display_name : "", data, size)
     : sampler_pool_t::loadWav(pad, display_name ? display_name : "", data, size);
+  if (ok && !beat_target && !ktsynth) { sampler_pool_t::slot[pad].setSourceTempo(read_source_tempo(data, size)); }
   sampler_pool_t::setProgressCallback(nullptr);
   return ok;
 }
@@ -28250,6 +32465,11 @@ static void select_synth_file(void)
     apply_synth_tones(true);
     save_resume_kit();
     schedule_internal_synth_restore(80);
+    if (synth_sound_menu_entry != menu_page_t::root) {
+      menu_close();
+      show_status_message("Sound Set", 1600, false);
+      return;
+    }
     show_status_message("Sound Set", 1600, false);
   } else {
     show_status_message("Sound Load Failed", 1800, false);
@@ -28259,7 +32479,8 @@ static void select_synth_file(void)
 }
 
 static bool load_audio_to_pad(uint8_t pad, const char* path, const char* display_name,
-                              char* error, size_t error_len, bool beat_target)
+                              char* error, size_t error_len, bool beat_target,
+                              bool keep_beat_events)
 {
   static constexpr const size_t max_audio_file_size = 3200 * 1024;
   if (pad >= def::pad::pad_count || !path || !path[0]) {
@@ -28292,13 +32513,15 @@ static bool load_audio_to_pad(uint8_t pad, const char* path, const char* display
   }
 
   mp3_decode_result_t mp3_result = mp3_decode_result_t::ok;
-  bool ok = load_audio_memory_to_pad(pad, path, display_name, tmp, (size_t)len,
+  const char* filename = strrchr(path, '/');
+  const char* name = beat_target ? (filename ? filename + 1 : path) : display_name;
+  bool ok = load_audio_memory_to_pad(pad, path, name, tmp, (size_t)len,
                                      &mp3_result, beat_target);
   free(tmp);
   if (!ok) {
     const bool valid = beat_target ? beat_pool_t::slot[pad].isValid()
                                    : sampler_pool_t::slot[pad].isValid();
-    if (!valid) {
+    if (!valid && !keep_beat_events) {
       if (beat_target) { loop_remove_page_pad_events(performance_page_t::drum, pad); }
       else { loop_remove_pad_events(pad); }
       loop_reset_recording_state_if_empty();
@@ -28312,9 +32535,16 @@ static bool load_audio_to_pad(uint8_t pad, const char* path, const char* display
     return false;
   }
 
-  if (beat_target) { loop_remove_page_pad_events(performance_page_t::drum, pad); }
-  else { loop_remove_pad_events(pad); }
-  loop_reset_recording_state_if_empty();
+  if (beat_target) {
+    if (!keep_beat_events) {
+      loop_remove_page_pad_events(performance_page_t::drum, pad);
+      loop_reset_recording_state_if_empty();
+      beat_pad_overlap[pad] = true;
+    }
+  } else {
+    loop_remove_pad_events(pad);
+    loop_reset_recording_state_if_empty();
+  }
   auto& slot = beat_target ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
   snprintf(slot.file_path, sizeof(slot.file_path), "%s", path);
   set_rec_wave_pad(pad);
@@ -28398,6 +32628,7 @@ static void clear_all_pad_samples(void)
   edit_pad = -1;
   edit_source_page = performance_page_t::sample;
   recording_pad = -1;
+  recording_via_fn1 = false;
   {
     loop_events_guard_t guard;
     loop_events.clear();
@@ -28444,8 +32675,8 @@ static void stop_audio_beat(void)
 
 static void play_audio_beat_at(uint32_t pos_ms)
 {
-  if (!audio_beat.isValid()
-   || mixer_part_muted[(uint8_t)mixer_part_t::beat]) { return; }
+  if (!audio_beat.isValid() || loop_sections[current_loop_section].audio_beat_removed
+   || active_mix().muted[(uint8_t)mixer_part_t::beat]) { return; }
   // Half/Double Time changes how many source cycles fit in one transport
   // without changing its length, so source position follows playback speed.
   const uint32_t tempo_q16 = audio_beat_tempo_q16();
@@ -28465,16 +32696,20 @@ static void play_audio_beat_at(uint32_t pos_ms)
 static void clear_audio_beat(void)
 {
   stop_audio_beat();
+  for (auto& section : loop_sections) { section.audio_beat_removed = false; }
   if (audio_beat.pcm) {
     M5.delay(8);
     free(audio_beat.pcm);
   }
+  audio_beat.auto_trim = false;
   audio_beat.pcm = nullptr;
+  sampler_pool_t::setAudioBeatBytes(0);
   audio_beat.frames = 0;
   audio_beat.sample_rate = sampler_audio_t::sample_rate;
   audio_beat.volume_q8 = volume_q8_from_20_percent_step(4);
   audio_beat.loop_repeats = 2;
   audio_beat.tempo_q8 = 256;
+  audio_beat.source_bpm_x100 = 0;
   audio_beat_runtime_tempo_q16 = 0;
   audio_beat.fitted_length_msec = 0;
   audio_beat.name[0] = 0;
@@ -28487,13 +32722,18 @@ static void clear_audio_beat(void)
 
 static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sample_rate,
                                         const char* display_name, const char* file_path,
-                                        uint8_t loop_repeats, bool auto_detect_key = false)
+                                        uint8_t loop_repeats, bool auto_detect_key = false,
+                                        uint16_t source_bpm_x100 = 0)
 {
+  const uint32_t previous_loop_length = loop_length_fixed ? loop_length_msec : 0;
   last_auto_beat_key = -1;
-  if (auto_detect_key) { apply_audio_beat_key_detection(pcm, frames, sample_rate); }
+  if (auto_detect_key) {
+    apply_audio_beat_key_detection(pcm, frames, sample_rate, file_path, source_bpm_x100);
+  }
   clear_audio_beat();
   stop_beat_voices();
   beat_pool_t::clear();
+  current_beat_kit_path[0] = 0;
   beat_format = beat_format_t::audio;
   beat_pattern_base_length_msec = 0;
   beat_tempo_bpm_x2 = 0;
@@ -28502,9 +32742,11 @@ static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sampl
   snprintf(beat_name, sizeof(beat_name), "%s", display_name ? display_name : "AUDIO BEAT");
   audio_beat.pcm = pcm;
   audio_beat.frames = frames;
+  sampler_pool_t::setAudioBeatBytes((size_t)frames * sizeof(int16_t));
   audio_beat.sample_rate = sample_rate;
   audio_beat.loop_repeats = loop_repeats;
   audio_beat.tempo_q8 = 256;
+  audio_beat.source_bpm_x100 = source_bpm_x100;
   audio_beat_runtime_tempo_q16 = 0;
   audio_beat.fitted_length_msec = 0;
   snprintf(audio_beat.name, sizeof(audio_beat.name), "%s", display_name ? display_name : "Audio Beat");
@@ -28531,6 +32773,7 @@ static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sampl
   memset(synth_sounding_layer, 0, sizeof(synth_sounding_layer));
   loop_layer_seq = 1;
   loop_length_msec = audio_beat_length_ms();
+  scale_inactive_loop_sections(previous_loop_length, loop_length_msec);
   loop_length_fixed = true;
   loop_playing = false;
   loop_prev_pos_ms = 0;
@@ -28538,12 +32781,20 @@ static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sampl
   loop_capture_zero_until_msec = 0;
   loop_record_enabled = true;
   auto_configure_loop_grid(loop_length_msec);
+  advance_loop_events_revision();
   clear_sample_grid_loops();
   if (!startup_loading_active) {
     draw_wave();
     for (int i = 0; i < 3; ++i) { draw_fn(i); }
   }
   set_audio_beat_error("");
+}
+
+static size_t audio_beat_pcm_budget_bytes(void)
+{
+  const size_t samples = sampler_pool_t::usedBytes();
+  return samples < sampler_pool_t::pool_budget_bytes
+    ? sampler_pool_t::pool_budget_bytes - samples : 0;
 }
 
 static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* display_name,
@@ -28573,6 +32824,10 @@ static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* 
     return false;
   }
   size_t bytes = (size_t)frames * sizeof(int16_t);
+  if (bytes > audio_beat_pcm_budget_bytes()) {
+    set_audio_beat_error("Audio Beat + Samples > 5MiB");
+    return false;
+  }
   int16_t* pcm = audio_pcm_alloc(bytes);
   if (!pcm && audio_beat.pcm) {
     clear_audio_beat();
@@ -28592,7 +32847,7 @@ static bool load_audio_beat_memory(const uint8_t* data, size_t len, const char* 
   return true;
 }
 
-static bool load_audio_beat_file(const char* path, const char* display_name)
+static bool load_audio_beat_file(const char* path, const char* display_name, bool auto_trim, bool reuse_preview)
 {
   set_audio_beat_error("");
   if (!path) {
@@ -28603,50 +32858,104 @@ static bool load_audio_beat_file(const char* path, const char* display_name)
     set_audio_beat_error("No SD");
     return false;
   }
-  int size = kp::storage_sd.getFileSize(path);
-  if (size <= 4) {
-    set_audio_beat_error("Empty Audio Beat");
-    return false;
+  uint16_t source_bpm_x100 = 0;
+  uint32_t cached_frames = 0;
+  beat_trim::range_t cached_range{};
+  int16_t* cached = nullptr;
+  if (reuse_preview && auto_trim && menu_beat::preview.parked) {
+    const auto& preview = menu_beat::preview;
+    const size_t size = preview.stream.isOpen() ? preview.stream.size : kp::storage_sd.getFileSize(path);
+    cached = menu_beat::preview.take(path, size, audio_beat_pcm_budget_bytes(),
+                                     cached_frames, source_bpm_x100, cached_range);
+    menu_beat::preview.stop();
   }
-  if ((size_t)size > audio_beat_max_wav_file_size) {
-    set_audio_beat_error("Audio Beat file too big");
-    return false;
+  const auto install = [&](int16_t* pcm, uint32_t frames, uint32_t rate) {
+    const auto range = cached ? cached_range : auto_trim ? beat_trim::apply(pcm,frames,rate,source_bpm_x100)
+                                                        : beat_trim::range_t{0,frames};
+    if (range.start) memmove(pcm,pcm+range.start,range.size()*sizeof(int16_t));
+    install_audio_beat_pcm(pcm,range.size(),rate,display_name,path,1,true,
+                           source_bpm_x100 ? source_bpm_x100 : range.grid_bpm100);
+    // Allocation remains at the original size even after a logical trim.
+    sampler_pool_t::setAudioBeatBytes(size_t(frames)*sizeof(int16_t));
+    audio_beat.auto_trim = auto_trim;
+  };
+  if (cached) {
+    install(cached, cached_frames, sampler_audio_t::sample_rate);
+    return true;
   }
-  uint8_t* data = temp_alloc((size_t)size);
-  if (!data) {
-    set_audio_beat_error("No temp memory");
-    return false;
-  }
-  int len = kp::storage_sd.loadFromFileToMemory(path, data, (size_t)size);
-  if (len <= 4) {
-    free(data);
+  kp::storage_read_stream_t stream;
+  if (!kp::storage_sd.openReadStream(path, &stream)) {
     set_audio_beat_error("Audio Beat read failed");
     return false;
   }
+  if (stream.size <= 4) {
+    kp::storage_sd.closeReadStream(&stream);
+    set_audio_beat_error("Empty Audio Beat");
+    return false;
+  }
+  if (stream.size > audio_beat_max_wav_file_size) {
+    kp::storage_sd.closeReadStream(&stream);
+    set_audio_beat_error("Audio Beat file too big");
+    return false;
+  }
   bool ok = false;
+  source_bpm_x100 = read_source_tempo(&stream);
   if (has_lower_suffix(path, ".mp3")) {
     int16_t* pcm = nullptr;
     uint32_t frames = 0;
-    mp3_decode_result_t result = decode_mp3_mono_48k(data, (size_t)len,
-      sampler_audio_t::sample_rate * audio_beat_max_sec, false, &pcm, &frames);
+    mp3_decode_result_t result = decode_mp3_stream_mono_48k(&stream,
+      sampler_audio_t::sample_rate * audio_beat_max_sec,
+      audio_beat_pcm_budget_bytes(), &pcm, &frames, draw_busy_status_dots_tick);
     if (result == mp3_decode_result_t::no_memory && audio_beat.pcm) {
       clear_audio_beat();
-      result = decode_mp3_mono_48k(data, (size_t)len,
-        sampler_audio_t::sample_rate * audio_beat_max_sec, false, &pcm, &frames);
+      result = decode_mp3_stream_mono_48k(&stream,
+        sampler_audio_t::sample_rate * audio_beat_max_sec,
+        audio_beat_pcm_budget_bytes(), &pcm, &frames, draw_busy_status_dots_tick);
     }
     if (result == mp3_decode_result_t::ok && frames >= sampler_audio_t::sample_rate / 2) {
-      install_audio_beat_pcm(pcm, frames, sampler_audio_t::sample_rate, display_name, path, 1, true);
+      install(pcm,frames,sampler_audio_t::sample_rate);
       ok = true;
     } else {
       free(pcm);
       set_audio_beat_error(result == mp3_decode_result_t::too_long ? "Audio Beat too long"
+                              : result == mp3_decode_result_t::over_budget ? "Audio Beat + Samples > 5MiB"
                               : result == mp3_decode_result_t::no_memory ? "No Audio Beat memory"
                               : "Bad Audio Beat MP3");
     }
   } else {
-    ok = load_audio_beat_memory(data, (size_t)len, display_name, path, 1, true);
+    audio_beat_wav_stream_t info;
+    if (!parse_audio_beat_wav_stream(&stream, &info)) {
+      set_audio_beat_error("Bad Audio Beat WAV");
+    } else {
+      const uint32_t target_rate = auto_trim || info.sample_rate == 44100
+        ? sampler_audio_t::sample_rate : info.sample_rate;
+      const uint32_t frames = resampled_frame_count(info.frames, info.sample_rate, target_rate);
+      const size_t bytes = (size_t)frames * sizeof(int16_t);
+      if (frames < target_rate / 2) {
+        set_audio_beat_error("Audio Beat too short");
+      } else if (frames > target_rate * audio_beat_max_sec) {
+        set_audio_beat_error("Audio Beat too long");
+      } else if (bytes > audio_beat_pcm_budget_bytes()) {
+        set_audio_beat_error("Audio Beat + Samples > 5MiB");
+      } else {
+        int16_t* pcm = audio_pcm_alloc(bytes);
+        if (!pcm && audio_beat.pcm) {
+          clear_audio_beat();
+          pcm = audio_pcm_alloc(bytes);
+        }
+        if (!pcm) {
+          set_audio_beat_error("No Audio Beat memory");
+        } else if (!decode_audio_beat_wav_stream(&stream, info, target_rate, pcm, frames)) {
+          free(pcm);
+          set_audio_beat_error("Audio Beat read failed");
+        } else {
+          install(pcm,frames,target_rate);
+          ok = true;
+        }
+      }
+    }
   }
-  free(data);
+  kp::storage_sd.closeReadStream(&stream);
   return ok;
 }
 
@@ -28696,6 +33005,8 @@ static void load_sampler_folder_settings(void)
   }
   wifi_auto_update_check = doc["autoUpdate"] | false;
   menu_sound_enabled = doc["menuSound"] | true;
+  pad_labels.sample_name = doc["samplePadName"] | false;
+  pad_labels.beat_name = doc["beatPadName"] | true;
 }
 
 static void save_sampler_folder_settings(void)
@@ -28707,18 +33018,103 @@ static void save_sampler_folder_settings(void)
   doc["kits"] = sampler_sd_folders[2];
   doc["autoUpdate"] = wifi_auto_update_check;
   doc["menuSound"] = menu_sound_enabled;
+  doc["samplePadName"] = pad_labels.sample_name;
+  doc["beatPadName"] = pad_labels.beat_name;
   std::string out;
   serializeJson(doc, out);
   kp::storage_littlefs.saveFromMemoryToFile(sampler_folder_settings_path, (const uint8_t*)out.data(), out.size());
 }
 
+// Groove values are part of the Project/Resume document, but rewriting that
+// large document stops active voices while flash is busy. Keep a tiny latest-
+// value overlay so menu edits survive an immediate hardware reset without
+// interrupting loop playback. Every full Resume save refreshes this overlay.
+static void load_sampler_groove_resume(void)
+{
+  if (!kp::storage_littlefs.beginStorage()) { return; }
+  const int size = kp::storage_littlefs.getFileSize(sampler_groove_resume_path);
+  if (size <= 2 || size > 192) { return; }
+  uint8_t data[193] = {};
+  if (kp::storage_littlefs.loadFromFileToMemory(
+        sampler_groove_resume_path, data, (size_t)size) != size) { return; }
+  JsonDocument doc;
+  if (deserializeJson(doc, data, size) || (doc["version"] | 0) != 1) { return; }
+  loop_quantize_enabled = doc["quantize"] | loop_quantize_enabled;
+  loop_quantize_option_index = std::min<uint8_t>(
+    doc["noteGridIndex"] | loop_quantize_option_index,
+    loop_quantize_option_count() - 1u);
+  loop_swing_amount = quantized_swing_amount(doc["swingAmount"] | loop_swing_amount);
+  sync_loop_note_off_grid();
+  sampler_audio_t::setFxQuantizeStepMs(
+    loop_quantize_step_ms(loop_display_length_ms(M5.millis())));
+  refresh_sample_grid_loop_intervals();
+}
+
+static void save_sampler_groove_resume(void)
+{
+  if (!kp::storage_littlefs.beginStorage()) { return; }
+  JsonDocument doc;
+  doc["version"] = 1;
+  doc["quantize"] = loop_quantize_enabled;
+  doc["noteGridIndex"] = loop_quantize_option_index;
+  doc["swingAmount"] = loop_swing_amount;
+  char out[128] = {};
+  const size_t size = serializeJson(doc, out, sizeof(out));
+  if (size != 0 && size < sizeof(out)) {
+    kp::storage_littlefs.saveFromMemoryToFile(
+      sampler_groove_resume_path, reinterpret_cast<const uint8_t*>(out), size);
+  }
+}
+
+// Keep saved projects and kits that reference a renamed built-in sound readable.
+static const char* current_builtin_sample_id(const char* name)
+{
+  static constexpr struct { const char* former; const char* current; } aliases[] = {
+    { "HAT", "Hat-O_Ac" },
+    { "HAT CLOSE", "Hat-C_Ac" },
+    { "CRASH", "Crash_Ac" },
+    { "RIDE", "Ride_Ac" },
+    { "CHIP HAT C", "Hat-C_CHIP" },
+    { "CHIP HAT O", "Hat-O_CHIP" },
+    { "Fx_01b.wav", "Fx_01.wav" },
+    { "Fx_02.wav", "Fall_01.wav" },
+    { "Fx_03b.wav", "Laser.wav" },
+    { "Fx_04.wav", "Fall_02.wav" },
+    { "SYNTH CRASH", "Crash_CHIP" },
+    { "SYNTH RIDE", "Ride_Electro" },
+  };
+  for (const auto& alias : aliases) {
+    if (!strcmp(name, alias.former)) { return alias.current; }
+  }
+  return name;
+}
+
 static const sample_source_t* find_builtin_sample_source(const char* name)
 {
   if (!name) { return nullptr; }
+  // Older Resume and .ktkit files may reference the previous Dance library IDs.
+  static constexpr const char* old_dance_ids[] = {
+    "DANCE KICK", "DANCE SNARE", "DANCE RIM", "DANCE CLAP", "DANCE TOM L", "DANCE TOM M",
+    "DANCE TOM H", "DANCE HAT C", "DANCE SHAKER", "DANCE CRASH", "DANCE RIDE", "DANCE HAT O"
+  };
+  for (size_t i = 0; i < std::size(old_dance_ids); ++i) {
+    if (!strcmp(name, old_dance_ids[i])) { name = dance_beat_sounds[i].source; break; }
+  }
+  name = current_builtin_sample_id(name);
   for (const auto& source : builtin_samples) {
     if (!strcmp(source.name, name)) { return &source; }
   }
   return nullptr;
+}
+
+static std::string builtin_drum_display_name(const sample_source_t& source)
+{
+  if (!source.drum_filename) { return source.name; }
+  const char* basename = strrchr(source.drum_filename, '/');
+  std::string name = basename ? basename + 1 : source.drum_filename;
+  name.resize(name.size() - 4);  // Embedded drum filenames end in .wav.
+  std::replace(name.begin(), name.end(), '_', ' ');
+  return name;
 }
 
 static const ktsynth_source_t* find_builtin_ktsynth_source(const char* name)
@@ -28776,12 +33172,18 @@ static const beat_sound_t* find_builtin_beat_sound(const char* name,
     || !strcmp(name, "AMY COWBELL LOW") || !strcmp(name, "AMY HAT ACCENT"))) {
     return &selected_beat_sounds()[order_hint];
   }
+  name = current_builtin_sample_id(name);
   const beat_sound_t* kits[] = {
     acoustic_beat_sounds, dance_beat_sounds, chiptune_beat_sounds
   };
   for (const auto* kit : kits) {
+    // Old projects used one identifier for all three pitched Chip toms.
+    if (order_hint < def::pad::pad_count && !strcmp(name, kit[order_hint].source)) {
+      return &kit[order_hint];
+    }
     for (uint8_t order = 0; order < def::pad::pad_count; ++order) {
-      if (!strcmp(name, kit[order].source)) { return &kit[order]; }
+      if (!strcmp(name, builtin_beat_sound_id(kit[order]))
+       || !strcmp(name, kit[order].source)) { return &kit[order]; }
     }
   }
 #if defined(KANPLAY_AMY_INTEGRATION)
@@ -28818,19 +33220,25 @@ static const beat_sound_t* find_builtin_beat_sound(const char* name,
   return nullptr;
 }
 
-static bool load_builtin_beat_sound(uint8_t pad, const char* display_name,
-                                    const beat_sound_t& sound)
+static bool load_builtin_beat_sound(uint8_t pad, const beat_sound_t& sound)
 {
+  bool loaded = false;
   if (sound.amy_pcm != 0xFF) {
     const int16_t* pcm = nullptr;
     uint32_t frames = 0;
     uint32_t sample_rate = 0;
-    return sampler_amy_engine::pcmSample(sound.amy_pcm, &pcm, &frames, &sample_rate)
-        && beat_pool_t::loadPcm(pad, display_name, pcm, frames, sample_rate);
+    loaded = sampler_amy_engine::pcmSample(sound.amy_pcm, &pcm, &frames, &sample_rate)
+          && beat_pool_t::loadPcm(pad, sound.source, pcm, frames, sample_rate);
+  } else if (const auto* source = find_builtin_sample_source(sound.source)) {
+    const std::string name = sound.variant ? sound.variant : builtin_drum_display_name(*source);
+    builtin_wav_view_t view;
+    loaded = view.open(*source) && beat_pool_t::loadWav(pad, name.c_str(), view.data, view.size);
   }
-  const auto* source = find_builtin_sample_source(sound.source);
-  return source && beat_pool_t::loadWav(pad, display_name,
-                                        source->data, source->size());
+  if (loaded) {
+    auto& slot = beat_pool_t::slot[pad];
+    snprintf(slot.file_path, sizeof(slot.file_path), "builtin:%s", builtin_beat_sound_id(sound));
+  }
+  return loaded;
 }
 
 static bool load_builtin_beat_sounds(void)
@@ -28843,24 +33251,36 @@ static bool load_builtin_beat_sounds(void)
   stop_beat_voices();
   M5.delay(8);
   beat_pool_t::clear();
+  current_beat_kit_path[0] = 0;
   std::fill(beat_pad_overlap, beat_pad_overlap + def::pad::pad_count, true);
   bool ok = true;
   for (uint8_t order = 0; order < def::pad::pad_count; ++order) {
     draw_busy_status_dots_tick();
     const uint8_t pad = display_order_to_pad(order);
-    if (!load_builtin_beat_sound(pad, beat_pad_labels[order], sounds[order])) {
+    if (!load_builtin_beat_sound(pad, sounds[order])) {
       ok = false;
       continue;
     }
     auto& slot = beat_pool_t::slot[pad];
     slot.pitch_q8 = sounds[order].pitch_q8;
-    snprintf(slot.file_path, sizeof(slot.file_path), "builtin:%s", sounds[order].source);
   }
   // P8/P12 are the closed/open hat pair. `false` means membership in the
   // Beat choke group, not that the Pad itself is disabled.
-  beat_pad_overlap[display_order_to_pad(7)] = false;
-  beat_pad_overlap[display_order_to_pad(11)] = false;
+  if (beat_drum_kit != beat_drum_kit_t::dance) {
+    beat_pad_overlap[display_order_to_pad(7)] = false;
+    beat_pad_overlap[display_order_to_pad(11)] = false;
+  }
   return ok;
+}
+
+static bool restore_builtin_beat_pad(uint8_t pad, const char* id, bool library_sample)
+{
+  if (!library_sample) {
+    if (const auto* sound = find_builtin_beat_sound(id, pad_display_number(pad) - 1u)) {
+      return load_builtin_beat_sound(pad, *sound);
+    }
+  }
+  return load_builtin_sample_to_pad(pad, id, true);
 }
 
 static bool select_builtin_beat_kit(beat_drum_kit_t kit)
@@ -28874,13 +33294,42 @@ static bool select_builtin_beat_kit(beat_drum_kit_t kit)
   return true;
 }
 
-static bool load_builtin_beat_pattern(uint8_t preset)
+static void append_synth_pattern_notes(const parsed_beat_pattern_t& pattern, uint32_t offset)
 {
-  preset = std::min<uint8_t>(preset, (uint8_t)std::size(builtin_beat_patterns) - 1u);
+  auto append = [&](performance_page_t page, const auto& notes) {
+    const bool bass = page == performance_page_t::bass;
+    const uint8_t flags = bass ? bass_pattern_flag : arp_rhythm_flags;
+    for (const auto& note : notes) {
+      const uint8_t pad = display_order_to_pad(bass ? note.note % def::pad::pad_count : 0);
+      const uint16_t layer = loop_layer_seq++;
+      const uint32_t start = offset + note.start_ms;
+      const uint32_t end = (offset + note.end_ms) % loop_length_msec;
+      loop_events.emplace_back(page, pad, loop_event_type_t::note_on, start, layer, flags, note.velocity);
+      if (bass) { loop_events.back().midi_note = note.note; }
+      loop_events.emplace_back(page, pad, loop_event_type_t::note_off,
+                               end == start ? loop_length_msec - 1 : end, layer, flags);
+    }
+  };
+  append(performance_page_t::bass, pattern.bass_notes);
+  append(performance_page_t::melody, pattern.melody_notes);
+  append(performance_page_t::chord, pattern.chord_notes);
+}
+
+static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events)
+{
+  const auto* entry = beat_catalog_lookup(preset);
+  if (!entry) { return false; }
   parsed_beat_pattern_t pattern;
   if (!parse_builtin_beat_pattern(preset, &pattern)) { return false; }
+  const uint8_t section_repeats = beat_format == beat_format_t::pattern
+    ? (audio_beat.loop_repeats <= 1 ? 1 : audio_beat.loop_repeats <= 2 ? 2 : 4)
+    : 2;
 
+  if (retained_events + pattern.event_count() * section_repeats
+      > loop_event_max) { return false; }
+  const uint16_t next_layer = loop_layer_seq;
   clear_audio_beat();
+  audio_beat.loop_repeats = section_repeats;
   loop_reset_recording_state();
   if (!load_builtin_beat_sounds()) {
     beat_pool_t::clear();
@@ -28889,7 +33338,8 @@ static bool load_builtin_beat_pattern(uint8_t preset)
     return false;
   }
   beat_format = beat_format_t::pattern;
-  snprintf(beat_name, sizeof(beat_name), "%s", builtin_beat_patterns[preset].display_name);
+  snprintf(beat_name, sizeof(beat_name), "%s", entry->midi || strcmp(entry->name, builtin_beat_patterns[preset].token)
+    ? entry->name : builtin_beat_patterns[preset].display_name);
   beat_pattern_base_length_msec = pattern.length_ms;
   beat_tempo_bpm_x2 = pattern.bpm_x2;
   beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
@@ -28898,7 +33348,11 @@ static bool load_builtin_beat_pattern(uint8_t preset)
                    * std::max<uint8_t>(1, audio_beat.loop_repeats);
   loop_length_fixed = true;
   loop_record_enabled = true;
-  loop_layer_seq = 1;
+  reset_part_pattern_inputs();
+  bass_free = pattern.bass_notes.empty();
+  melody_free = pattern.melody_notes.empty();
+  chord_free = pattern.chord_notes.empty();
+  loop_layer_seq = next_layer;
   {
     loop_events_guard_t guard;
     loop_events.clear();
@@ -28912,12 +33366,14 @@ static bool load_builtin_beat_pattern(uint8_t preset)
                                  loop_event_type_t::note_on, pos, 0, 0,
                                  event.velocity);
       }
+      append_synth_pattern_notes(pattern, offset);
     }
   }
   auto_configure_loop_grid(loop_length_msec);
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
+  store_active_loop_section_pattern_metadata();
   return true;
 }
 
@@ -28938,47 +33394,132 @@ static bool start_new_pattern_beat(void)
   beat_tempo_reference_bpm_x2 = 0;
   beat_tempo_reference_base_length_msec = 0;
   audio_beat.loop_repeats = 1;
-  // No duration is imposed. The first live Beat hit starts capture and Fn1
-  // fixes the loop end, exactly like recording without an Audio Beat.
+  // First hit starts capture. END or the 20-second limit fixes one cycle.
   loop_length_fixed = false;
   loop_length_msec = loop_default_length_ms;
   loop_record_enabled = true;
   return true;
 }
 
-static bool clear_beat_pattern(void)
+// Layer zero holds the imported/preset drums. Played drums, root gestures
+// and their linked fills are user recordings even on a pattern-enabled part.
+static bool is_backing_pattern(const loop_event_t& event)
 {
-  // Clear the performed Pattern, not its Pad kit. If the current Beat is
-  // Audio (or empty), switch to the built-in Pattern kit without discarding
-  // the other parts' recorded events.
-  if (beat_format != beat_format_t::pattern) {
-    clear_audio_beat();
-    if (!load_builtin_beat_sounds()) {
-      beat_pool_t::clear();
-      beat_format = beat_format_t::none;
-      beat_name[0] = 0;
-      return false;
-    }
-    beat_format = beat_format_t::pattern;
-    beat_pattern_base_length_msec = 0;
-    beat_tempo_bpm_x2 = 0;
-    beat_tempo_reference_bpm_x2 = 0;
-    beat_tempo_reference_base_length_msec = 0;
-    snprintf(beat_name, sizeof(beat_name), "NEW PATTERN");
-  }
-  loop_clear_page_events(performance_page_t::drum);
-  beat_pattern_base_length_msec = 0;
-  beat_tempo_bpm_x2 = 0;
-  beat_tempo_reference_bpm_x2 = 0;
-  beat_tempo_reference_base_length_msec = 0;
-  audio_beat.loop_repeats = 1;
-  loop_reset_recording_state_if_empty();
-  advance_loop_events_revision();
-  invalidate_loop_timeline_cache();
-  return true;
+  return (event.page == performance_page_t::drum && event.layer == 0)
+      || is_part_pattern_event(event);
 }
 
-static void set_beat_repeat(uint8_t repeats)
+static void clear_rec_data(void)
+{
+#if !defined(M5UNIFIED_PC_BUILD)
+  while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) { vTaskDelay(1); }
+#endif
+  // A first take may already contain hand-played drums but have no END yet.
+  if (loop_playing && !loop_length_fixed) { loop_finish_length_capture(M5.millis()); }
+  stop_all_audio();
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
+  loop_section_delete_confirm = bass_confirm_section = -1;
+  {
+    loop_events_guard_t guard;
+    // Keep the complete Beat, including overdubs outside the first Repeat.
+    // Synth patterns are backing data, separate from recorded root gestures.
+    loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
+      [](const loop_event_t& event) {
+        return event.page != performance_page_t::drum && !is_part_pattern_event(event);
+      }), loop_events.end());
+  }
+  for (auto& history : loop_undo_history) { history.clear(); }
+  loop_reset_recording_state_if_empty();
+  update_loop_layer_sequence();
+  store_active_loop_section_pattern_metadata();
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+#if !defined(M5UNIFIED_PC_BUILD)
+  __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+  save_resume_kit();
+}
+
+static void clear_section_content(bool whole)
+{
+  stop_all_audio();
+  if (whole) {
+    if (audio_beat.isValid()) {
+      if (loop_section_count == 1) { clear_audio_beat(); }
+      else { loop_sections[current_loop_section].audio_beat_removed = true; }
+    }
+    loop_reset_recording_state();
+    reset_empty_pattern_metadata();
+  } else {
+    {
+      loop_events_guard_t guard;
+      loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
+                                       is_backing_pattern), loop_events.end());
+    }
+    // A retained performance is a single complete cycle. Keep its real BPM
+    // even if the former backing was repeated two or four times.
+    if (loop_events.empty()) {
+      loop_reset_recording_state_if_empty();
+    } else {
+      snprintf(beat_name, sizeof(beat_name), "NEW PATTERN");
+      audio_beat.loop_repeats = 1;
+      beat_pattern_base_length_msec = loop_length_msec;
+      beat_tempo_reference_base_length_msec = loop_length_msec;
+      beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
+    }
+  }
+  for (auto part : pattern_parts) {
+    part_pattern[(int)part] = {};
+    // FREE is stored project-wide. Empty parts already force FREE ON via
+    // part_in_free_play(), so preserve the preference of other sections.
+    if (loop_section_count == 1) { free_play_for(part) = true; }
+  }
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
+  loop_section_delete_confirm = bass_confirm_section = -1;
+  update_loop_layer_sequence();
+  store_active_loop_section_pattern_metadata();
+  advance_loop_events_revision();
+  invalidate_loop_timeline_cache();
+  request_all_fn_draw();
+  request_wave_draw();
+}
+
+static void answer_loop_clear(bool confirm)
+{
+  const auto prompt = loop_clear_prompt;
+  if (!prompt.active) { return; }
+  loop_clear_prompt = {};
+  ui_surface_exclusive = false;
+  bool applied = false;
+  if (confirm) {
+#if !defined(M5UNIFIED_PC_BUILD)
+    // Keep a queued section switch from changing the target during commit.
+    while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) { vTaskDelay(1); }
+#endif
+    if (prompt.section == current_loop_section && prompt.count == loop_section_count
+     && prompt.revision == loop_events_revision && prompt.audio == audio_beat.isValid()
+     && (prompt.whole || beat_format == beat_format_t::pattern)) {
+      clear_section_content(prompt.whole);
+      applied = true;
+    }
+#if !defined(M5UNIFIED_PC_BUILD)
+    __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+  }
+  if (applied) { save_resume_kit(); }
+  draw_menu_header(true);
+  draw_menu(true);
+  if (!confirm) { return; }
+  const bool ja = sampler_menu_is_japanese();
+  const char* message = !applied ? (ja ? "変更あり・再確認" : "Changed - try again")
+    : prompt.whole ? (ja ? "ループを消去しました" : "Loop cleared")
+                   : (ja ? "パターンを消去しました" : "Patterns cleared");
+  show_status_message(message, 1600, true);
+}
+
+static void set_beat_repeat(uint8_t repeats, bool keep_grid)
 {
   repeats = repeats <= 1 ? 1 : repeats <= 2 ? 2 : 4;
   const uint8_t previous_repeats = audio_beat.loop_repeats <= 1 ? 1
@@ -29016,27 +33557,59 @@ static void set_beat_repeat(uint8_t repeats)
   }
   if (!base_length) { return; }
 
-  // A Pattern repeat is event duplication, not time-stretching. Treat the
-  // first cycle as the editable source and rebuild only Beat-page events;
-  // every other part remains at its recorded absolute position.
-  std::vector<loop_event_t> pattern_cycle;
+  // A Pattern repeat is event duplication, not time-stretching. Rebuild only
+  // the selected Section from its first cycle. Other Sections retain their
+  // own Repeat and transport length.
   {
     loop_events_guard_t guard;
+    // Only the Beat's imported rhythm gates follow Repeat. User-created
+    // Melody/Chord phrases and recorded control notes keep their own length.
+    const auto is_beat_phrase = [](const loop_event_t& e) {
+      return is_bass_pattern_event(e)
+          || (is_part_pattern_event(e) && (e.chord_flags & arp_rhythm_flags) == arp_rhythm_flags);
+    };
+    std::vector<loop_event_t> pattern_cycle;
     pattern_cycle.reserve(loop_events.size());
+    size_t recorded_count = 0;
     for (const auto& event : loop_events) {
-      if (event.page == performance_page_t::drum && event.pos_ms < base_length) {
-        pattern_cycle.push_back(event);
+      if (is_beat_phrase(event)) {
+        if (event.type != loop_event_type_t::note_on || event.pos_ms >= base_length) { continue; }
+        const auto off = std::find_if(loop_events.begin(), loop_events.end(), [&](const auto& candidate) {
+          return candidate.page == event.page && is_beat_phrase(candidate)
+              && candidate.type == loop_event_type_t::note_off
+              && candidate.layer == event.layer && candidate.pad == event.pad;
+        });
+        if (off != loop_events.end()) {
+          pattern_cycle.push_back(event);
+          pattern_cycle.push_back(*off);
+          if (pattern_cycle.back().pos_ms == 0) { pattern_cycle.back().pos_ms = base_length; }
+        }
+      } else if (event.page == performance_page_t::drum) {
+        if (event.pos_ms < base_length) { pattern_cycle.push_back(event); }
+      } else {
+        ++recorded_count;
       }
     }
+    if (std::any_of(pattern_cycle.begin(), pattern_cycle.end(), is_beat_phrase)
+     && recorded_count + pattern_cycle.size() * repeats > loop_event_max) {
+      audio_beat.loop_repeats = previous_repeats;
+      show_status_message("Pattern event limit", 1800, false);
+      return;
+    }
     loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
-      [](const loop_event_t& event) { return event.page == performance_page_t::drum; }),
-      loop_events.end());
+      [&](const loop_event_t& event) {
+        return event.page == performance_page_t::drum || is_beat_phrase(event);
+      }), loop_events.end());
     for (uint8_t repeat = 0; repeat < repeats; ++repeat) {
       const uint32_t offset = (uint32_t)repeat * base_length;
       for (const auto& source : pattern_cycle) {
         if (loop_events.size() >= loop_event_max) { break; }
         loop_event_t event = source;
-        event.pos_ms += offset;
+        event.pos_ms = (event.pos_ms + offset) % (base_length * repeats);
+        if (is_beat_phrase(event)) {
+          if (event.type == loop_event_type_t::note_on) { event.layer = loop_layer_seq++; }
+          else { event.layer = loop_events.back().layer; }
+        }
         loop_events.push_back(event);
       }
     }
@@ -29050,8 +33623,9 @@ static void set_beat_repeat(uint8_t repeats)
   loop_length_msec = new_length;
   loop_start_msec = now - position;
   loop_prev_pos_ms = position;
-  auto_configure_loop_grid(loop_length_msec);
-  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
+  store_active_loop_section_pattern_metadata();
+  if (keep_grid) { refresh_loop_grid_timing(loop_length_msec); }
+  else { auto_configure_loop_grid(loop_length_msec); }
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
   request_wave_draw();
@@ -29127,14 +33701,13 @@ static bool apply_pattern_tempo_bpm_x2(uint16_t requested_bpm_x2)
   loop_length_msec = new_length;
   loop_prev_pos_ms = std::min(new_position, new_length - 1u);
   if (loop_playing) {
-    const uint32_t ratio_q8 = std::max<uint32_t>(1, loop_speed_ratio_q8());
-    const uint32_t elapsed = (uint32_t)(((uint64_t)loop_prev_pos_ms << 8) / ratio_q8);
-    loop_start_msec = now - elapsed;
+    loop_start_msec = now - loop_prev_pos_ms;
   }
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
   refresh_sample_grid_loop_intervals();
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
+  store_active_loop_section_pattern_metadata();
   request_wave_draw();
   return true;
 }
@@ -29146,7 +33719,10 @@ static bool prepare_audio_tap_tempo(void)
   const uint8_t repeats = std::max<uint8_t>(1, audio_beat.loop_repeats);
   const uint32_t cycle_length = std::max<uint32_t>(loop_min_length_ms,
     loop_length_msec / repeats);
-  beat_tempo_bpm_x2 = infer_pattern_bpm_x2(cycle_length);
+  beat_tempo_bpm_x2 = audio_beat.source_bpm_x100
+    ? (uint16_t)(((uint64_t)audio_beat.source_bpm_x100 * audio_beat_tempo_q16()
+                  + (25u << 16)) / (50u << 16))
+    : infer_pattern_bpm_x2(cycle_length);
   if (!beat_tempo_reference_bpm_x2) {
     beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
     beat_tempo_reference_base_length_msec = cycle_length;
@@ -29182,6 +33758,7 @@ static bool apply_audio_tempo_bpm_x2(uint16_t requested_bpm_x2)
     }
     normalize_synth_note_off_positions_unlocked(new_length);
   }
+  scale_inactive_loop_sections(old_length, new_length);
   for (auto& history : loop_undo_history) { history.clear(); }
 
   const uint16_t previous_tempo_q8 = audio_beat.tempo_q8;
@@ -29192,7 +33769,7 @@ static bool apply_audio_tempo_bpm_x2(uint16_t requested_bpm_x2)
   loop_length_msec = new_length;
   loop_prev_pos_ms = std::min<uint32_t>(new_length - 1u,
     (uint32_t)(((uint64_t)old_position * new_length) / old_length));
-  follow_key_to_chop_tempo(previous_tempo_q8, audio_beat.tempo_q8);
+  follow_key_to_audio_tempo(previous_tempo_q8, audio_beat.tempo_q8);
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(new_length));
   refresh_sample_grid_loop_intervals();
   advance_loop_events_revision();
@@ -29207,6 +33784,116 @@ static bool apply_tap_tempo_bpm_x2(uint16_t requested_bpm_x2)
     return apply_audio_tempo_bpm_x2(requested_bpm_x2);
   }
   return apply_pattern_tempo_bpm_x2(requested_bpm_x2);
+}
+
+static bool begin_pending_tempo_scope(uint16_t original_bpm_x2,
+                                      uint32_t original_length_msec)
+{
+  if (beat_format != beat_format_t::pattern || loop_section_count <= 1
+   || !original_bpm_x2 || !original_length_msec
+   || original_bpm_x2 == beat_tempo_bpm_x2
+   || original_length_msec == loop_length_msec) {
+    return false;
+  }
+  tempo_scope_pending = true;
+  tempo_scope_original_bpm_x2 = original_bpm_x2;
+  tempo_scope_original_length_msec = original_length_msec;
+  tempo_scope_target_length_msec = loop_length_msec;
+  menu_page = menu_page_t::beat_tempo_apply;
+  menu_cursor = 0;
+  menu_depth = menu_page_depth(menu_page);
+  menu_keypad_state = 0xFF;
+  clear_status_message(false);
+  draw_menu_header(true);
+  draw_menu(true);
+  return true;
+}
+
+static bool apply_pending_tempo_change_to_all_sections(void)
+{
+  if (!tempo_scope_pending || !tempo_scope_original_length_msec
+   || !tempo_scope_target_length_msec) {
+    return false;
+  }
+  for (uint8_t section_index = 0; section_index < loop_section_count; ++section_index) {
+    if (section_index == current_loop_section) { continue; }
+    const auto& section = loop_sections[section_index];
+    if (!section.pattern_tempo_bpm_x2) { continue; }
+    const uint64_t target_bpm_x2 =
+      ((uint64_t)section.pattern_tempo_bpm_x2 * tempo_scope_original_length_msec
+       + tempo_scope_target_length_msec / 2u) / tempo_scope_target_length_msec;
+    if (target_bpm_x2 == 0 || target_bpm_x2 > 960u) { return false; }
+    if (section.pattern_tempo_reference_bpm_x2 != 0) {
+      const uint32_t minimum = std::max<uint32_t>(
+        1u, section.pattern_tempo_reference_bpm_x2 / 2u);
+      const uint32_t maximum = std::min<uint32_t>(
+        960u, (uint32_t)section.pattern_tempo_reference_bpm_x2 * 2u);
+      if (target_bpm_x2 < minimum || target_bpm_x2 > maximum) { return false; }
+    }
+    if (section.pattern_base_length_msec != 0
+     && ((uint64_t)section.pattern_base_length_msec
+         * tempo_scope_target_length_msec)
+          / tempo_scope_original_length_msec < loop_min_length_ms) {
+      return false;
+    }
+  }
+  // The selected Section already has the target timing. Scale every inactive
+  // Section by that exact duration ratio; Beat Repeat and relative lengths do
+  // not change.
+  scale_inactive_loop_sections_by_ratio(tempo_scope_original_length_msec,
+                                        tempo_scope_target_length_msec);
+  return true;
+}
+
+static void finish_pending_tempo_scope(bool all_sections)
+{
+  if (!tempo_scope_pending) { return; }
+  if (all_sections && !apply_pending_tempo_change_to_all_sections()) {
+    show_status_message("TEMPO LIMIT IN OTHER SECTION", 2000, false);
+    draw_menu(true);
+    return;
+  }
+  update_chop_speeds(transport_bpm_x100());
+  store_active_loop_section_pattern_metadata();
+  tempo_scope_pending = false;
+  tempo_scope_original_bpm_x2 = 0;
+  tempo_scope_original_length_msec = 0;
+  tempo_scope_target_length_msec = 0;
+  if (loop_playing) { session_state_save_pending = true; }
+  else { save_resume_kit(); }
+  begin_tempo_pitch_lock();
+}
+
+static void cancel_pending_tempo_scope(void)
+{
+  if (!tempo_scope_pending) { return; }
+  const uint16_t original_bpm_x2 = tempo_scope_original_bpm_x2;
+  tempo_scope_pending = false;
+  tempo_scope_original_bpm_x2 = 0;
+  tempo_scope_original_length_msec = 0;
+  tempo_scope_target_length_msec = 0;
+  if (original_bpm_x2) {
+    const bool was_playing = loop_playing;
+    if (was_playing) {
+      loop_prev_pos_ms = loop_pos_ms(M5.millis());
+      loop_playing = false;
+      clear_synth_runtime();
+      reset_page_pitch_bend(performance_page_t::melody, true);
+      reset_page_pitch_bend(performance_page_t::bass, true);
+      sampler_audio_t::stopAll();
+      clear_sample_grid_loops();
+    }
+    apply_pattern_tempo_bpm_x2(original_bpm_x2);
+    if (was_playing) {
+      loop_start_msec = M5.millis() - loop_prev_pos_ms;
+      loop_playing = true;
+      play_audio_beat_at(loop_prev_pos_ms);
+      apply_synth_tones(true);
+      refresh_loop_playback_events();
+    }
+    if (loop_playing) { session_state_save_pending = true; }
+    else { save_resume_kit(); }
+  }
 }
 
 static bool apply_pattern_tempo_multiplier(bool double_speed)
@@ -29228,6 +33915,10 @@ static bool apply_pattern_tempo_multiplier(bool double_speed)
     return false;
   }
 
+  if (tempo_needs_source_save(requested * 50u)) {
+    ask_source_save(double_speed ? source_save_t::twice : source_save_t::half);
+    return false;
+  }
   const bool was_playing = loop_playing;
   const uint32_t old_position = was_playing
     ? loop_pos_ms(M5.millis()) : loop_prev_pos_ms;
@@ -29256,7 +33947,10 @@ static bool apply_pattern_tempo_multiplier(bool double_speed)
     return false;
   }
 
-  fit_chop_groups_to_loop(loop_length_msec, true);
+  // Multi-section changes apply the Slice ratio once the scope is confirmed.
+  if (loop_section_count == 1) {
+    update_chop_speeds(transport_bpm_x100());
+  }
   if (was_playing) {
     const uint32_t position = std::min(loop_prev_pos_ms, loop_length_msec - 1u);
     loop_prev_pos_ms = position;
@@ -29266,8 +33960,10 @@ static bool apply_pattern_tempo_multiplier(bool double_speed)
     apply_synth_tones(true);
     refresh_loop_playback_events();
   }
-  if (loop_playing) { session_state_save_pending = true; }
-  else { save_resume_kit(); }
+  if (loop_section_count == 1) {
+    if (loop_playing) { session_state_save_pending = true; }
+    else { save_resume_kit(); }
+  }
   request_wave_draw();
   request_fn_draw(0);
   return true;
@@ -29286,6 +33982,11 @@ static bool apply_audio_beat_speed_multiplier(bool double_speed)
   const uint32_t new_length = double_speed ? old_length / 2u : old_length * 2u;
   if (requested_tempo < 32u || requested_tempo > 2048u
    || new_length < loop_min_length_ms || new_length == old_length) {
+    return false;
+  }
+  const uint32_t bpm = transport_bpm_x100();
+  if (tempo_needs_source_save(double_speed ? bpm * 2 : (bpm + 1) / 2)) {
+    ask_source_save(double_speed ? source_save_t::twice : source_save_t::half);
     return false;
   }
 
@@ -29311,6 +34012,7 @@ static bool apply_audio_beat_speed_multiplier(bool double_speed)
     }
     normalize_synth_note_off_positions_unlocked(new_length);
   }
+  scale_inactive_loop_sections(old_length, new_length);
   for (auto& history : loop_undo_history) { history.clear(); }
 
   audio_beat.tempo_q8 = (uint16_t)requested_tempo;
@@ -29324,7 +34026,7 @@ static bool apply_audio_beat_speed_multiplier(bool double_speed)
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
 
-  fit_chop_groups_to_loop(new_length, true);
+  update_chop_speeds(transport_bpm_x100());
   if (was_playing) {
     loop_start_msec = M5.millis() - loop_prev_pos_ms;
     loop_playing = true;
@@ -29639,21 +34341,31 @@ static void finish_tap_tempo(bool commit)
   if (!tap_tempo_active) { return; }
   if (tap_tempo_preview_owned) { tap_tempo_stop_playback(); }
   menu_beat_preview_sampler_muted = false;
+  if (commit && beat_tempo_bpm_x2 != tap_tempo_original_bpm_x2
+   && tempo_needs_source_save(transport_bpm_x100())) {
+    ask_source_save(source_save_t::tempo);
+    return;
+  }
   if (!commit) { apply_tap_tempo_bpm_x2(tap_tempo_original_bpm_x2); }
   tap_tempo_active = false;
   tap_tempo_draw_pending = false;
   tap_tempo_preview_owned = false;
+  if (commit && begin_pending_tempo_scope(tap_tempo_original_bpm_x2,
+                                          tap_tempo_original_loop_length_msec)) {
+    return;
+  }
   menu_page = menu_page_t::beat_tempo_change;
   menu_cursor = 0;
   menu_depth = menu_page_depth(menu_page);
   menu_keypad_state = 0xFF;
   if (commit) {
-    if (loop_length_msec != tap_tempo_original_loop_length_msec) {
-      fit_chop_groups_to_loop(loop_length_msec, true);
-      processing_screen_visible = false;
+    if (beat_tempo_bpm_x2 != tap_tempo_original_bpm_x2) {
+      update_chop_speeds(transport_bpm_x100());
     }
     if (loop_playing) { session_state_save_pending = true; }
     else { save_resume_kit(); }
+    begin_tempo_pitch_lock();
+    return;
   }
   draw_menu_header(true);
   draw_menu(true);
@@ -29691,43 +34403,50 @@ static uint8_t beat_order_for_midi_note(uint8_t note)
   return (uint8_t)(note % def::pad::pad_count);
 }
 
-static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern)
+static bool parse_midi_beat_data(const uint8_t* data, size_t file_size, parsed_beat_pattern_t* pattern,
+                                uint8_t start_note, bool* used_notes, bool* has_channel_10,
+                                int bass_channel, const midi_beat_selection_t& selection)
 {
+  if (!data || !pattern || file_size < 14 || memcmp(data, "MThd", 4) != 0) { return false; }
+  const bool need_off = bass_channel != -2 || selection.has_arp();
   struct midi_hit_t {
     uint32_t tick;
     uint8_t note;
     uint8_t channel;
     uint8_t velocity;
+    size_t track;
   };
-  if (!path || !pattern || !kp::storage_sd.beginStorage()) { return false; }
-  const int file_size = kp::storage_sd.getFileSize(path);
-  if (file_size < 14 || file_size > 512 * 1024) { return false; }
-  uint8_t* data = temp_alloc((size_t)file_size);
-  if (!data) { return false; }
-  const int loaded = kp::storage_sd.loadFromFileToMemory(path, data, (size_t)file_size);
-  if (loaded != file_size || memcmp(data, "MThd", 4) != 0) {
-    free(data);
-    return false;
-  }
+  struct track_t {
+    bool named_bass = false;
+    uint16_t bass_programs = 0;
+  };
   auto be16 = [](const uint8_t* p) -> uint16_t { return ((uint16_t)p[0] << 8) | p[1]; };
   auto be32 = [](const uint8_t* p) -> uint32_t {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
   };
   const uint32_t header_size = be32(data + 4);
-  if (header_size < 6 || 8u + header_size > (uint32_t)file_size) { free(data); return false; }
+  if (header_size < 6 || header_size > (uint32_t)file_size - 8u) { return false; }
   const uint16_t division = be16(data + 12);
-  if (division == 0 || (division & 0x8000u)) { free(data); return false; }
+  if (division == 0 || (division & 0x8000u) || (selection.bars && be16(data + 8) > 1)) {
+    return false;
+  }
   uint32_t tempo_us = 500000;
   bool tempo_found = false;
   uint32_t max_tick = 0;
   std::vector<midi_hit_t> hits;
+  std::vector<track_t> tracks;
+  struct timing_t { uint32_t tick, value; };
+  std::vector<timing_t> tempos, meters;
   size_t cursor = 8u + header_size;
   while (cursor + 8 <= (size_t)file_size) {
     const uint32_t chunk_size = be32(data + cursor + 4);
     const size_t chunk_start = cursor + 8;
+    if (chunk_size > (size_t)file_size - chunk_start) { break; }
     const size_t chunk_end = chunk_start + chunk_size;
-    if (chunk_end > (size_t)file_size) { break; }
     if (memcmp(data + cursor, "MTrk", 4) != 0) { cursor = chunk_end; continue; }
+    const size_t track_index = tracks.size();
+    tracks.emplace_back();
+    auto& track = tracks.back();
     size_t pos = chunk_start;
     uint32_t tick = 0;
     uint8_t running = 0;
@@ -29743,6 +34462,7 @@ static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* patter
     while (pos < chunk_end) {
       uint32_t delta = 0;
       if (!read_vlq(&delta)) { break; }
+      if (delta > UINT32_MAX - tick) { return false; }
       tick += delta;
       max_tick = std::max(max_tick, tick);
       if (pos >= chunk_end) { break; }
@@ -29754,10 +34474,32 @@ static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* patter
         if (pos >= chunk_end) { break; }
         const uint8_t type = data[pos++];
         uint32_t length = 0;
-        if (!read_vlq(&length) || pos + length > chunk_end) { break; }
+        if (!read_vlq(&length) || length > chunk_end - pos) { break; }
         if (type == 0x51u && length == 3 && !tempo_found) {
           tempo_us = ((uint32_t)data[pos] << 16) | ((uint32_t)data[pos + 1] << 8) | data[pos + 2];
+          if (tempo_us == 0) { tempo_us = 500000; }
           tempo_found = true;
+        }
+        if (selection.bars && type == 0x51u && length == 3) {
+          const uint32_t tempo = (uint32_t)data[pos] << 16 | (uint32_t)data[pos + 1] << 8 | data[pos + 2];
+          if (tempo) { tempos.push_back({tick, tempo}); }
+        }
+        if (selection.bars && type == 0x58u && length == 4 && data[pos] && data[pos + 1] <= 7) {
+          const uint32_t ticks = (uint32_t)division * 4u * data[pos] / (1u << data[pos + 1]);
+          if (ticks) { meters.push_back({tick, ticks}); }
+        }
+        if (bass_channel == -1 && type == 0x03u) {
+          // Match the word "bass", including labels such as "Synth Bass 1".
+          auto letter = [&](size_t i) { return std::tolower((unsigned char)data[pos + i]); };
+          for (size_t i = 0; i + 4 <= length; ++i) {
+            if ((i == 0 || !std::isalpha(letter(i - 1)))
+             && letter(i) == 'b' && letter(i + 1) == 'a'
+             && letter(i + 2) == 's' && letter(i + 3) == 's'
+             && (i + 4 == length || !std::isalpha(letter(i + 4)))) {
+              track.named_bass = true;
+              break;
+            }
+          }
         }
         pos += length;
         running = 0;
@@ -29765,7 +34507,7 @@ static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* patter
       }
       if (status == 0xF0u || status == 0xF7u) {
         uint32_t length = 0;
-        if (!read_vlq(&length) || pos + length > chunk_end) { break; }
+        if (!read_vlq(&length) || length > chunk_end - pos) { break; }
         pos += length;
         running = 0;
         continue;
@@ -29776,48 +34518,238 @@ static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* patter
       if (pos + bytes > chunk_end) { break; }
       const uint8_t first = data[pos++];
       const uint8_t second = bytes == 2 ? data[pos++] : 0;
-      if (command == 0x90u && second != 0) {
-        hits.push_back({ tick, first, channel, second });
+      if (bass_channel == -1 && command == 0xC0u && first >= 32 && first <= 39) {
+        track.bass_programs |= 1u << channel;
+      }
+      if (first < 128 && second < 128 && (command == 0x90u
+       || (need_off && command == 0x80u))) {
+        if (second || need_off) {
+          hits.push_back({tick, first, channel, command == 0x80u ? uint8_t{0} : second, track_index});
+        }
       }
     }
     cursor = chunk_end;
   }
-  free(data);
   if (hits.empty()) { return false; }
 
+  auto is_arp = [&](const midi_hit_t& hit) {
+    return (hit.track == (size_t)selection.melody_track && hit.channel == selection.melody_channel)
+        || (hit.track == (size_t)selection.chord_track && hit.channel == selection.chord_channel);
+  };
+  auto matches_drums = [&](const midi_hit_t& hit) {
+    return (selection.drum_track < 0 || hit.track == (size_t)selection.drum_track)
+        && (selection.drum_channel < 0 || hit.channel == selection.drum_channel);
+  };
+  const bool explicit_drums = selection.drum_track >= 0 || selection.drum_channel >= 0;
+  auto is_bass = [&](const midi_hit_t& hit) {
+    if (bass_channel == -2) { return false; }
+    if (selection.bass_track >= 0) {
+      return hit.track == (size_t)selection.bass_track && hit.channel == bass_channel;
+    }
+    if (hit.channel == 9) { return false; }
+    if (bass_channel >= 0) { return hit.channel == bass_channel; }
+    if (is_arp(hit) || (explicit_drums && matches_drums(hit))) { return false; }
+    const auto& track = tracks[hit.track];
+    return track.named_bass || (track.bass_programs & (1u << hit.channel));
+  };
   const bool has_drum_channel = std::any_of(hits.begin(), hits.end(),
-    [](const midi_hit_t& hit) { return hit.channel == 9; });
-  const uint32_t measure_ticks = (uint32_t)division * 4u;
-  const uint32_t loop_ticks = std::max<uint32_t>(measure_ticks,
-    ((max_tick + measure_ticks - 1u) / measure_ticks) * measure_ticks);
-  pattern->length_ms = std::clamp<uint32_t>(
-    (uint32_t)(((uint64_t)loop_ticks * tempo_us) / ((uint64_t)division * 1000u)),
-    loop_min_length_ms, audio_beat_max_sec * 1000u);
+    [&](const midi_hit_t& hit) { return hit.channel == 9 && hit.velocity != 0 && !is_arp(hit); });
+  if (has_channel_10) { *has_channel_10 = has_drum_channel; }
+  uint32_t measure_ticks = (uint32_t)division * 4u;
+  uint64_t window_start = 0;
+  uint64_t window_end = std::max<uint64_t>(measure_ticks,
+    (((uint64_t)max_tick + measure_ticks - 1u) / measure_ticks) * measure_ticks);
+  if (selection.bars) {
+    auto by_tick = [](const timing_t& a, const timing_t& b) { return a.tick < b.tick; };
+    std::stable_sort(meters.begin(), meters.end(), by_tick);
+    std::stable_sort(tempos.begin(), tempos.end(), by_tick);
+    uint64_t boundary = 0;
+    size_t meter = 0;
+    for (uint32_t bar = 1; bar < selection.start_bar + selection.bars; ++bar) {
+      while (meter < meters.size() && meters[meter].tick <= boundary) {
+        measure_ticks = meters[meter++].value;
+      }
+      if (bar == selection.start_bar) { window_start = boundary; }
+      boundary += measure_ticks;
+      if (meter < meters.size()) { boundary = std::min<uint64_t>(boundary, meters[meter].tick); }
+    }
+    window_end = boundary;
+    tempo_us = 500000;
+    for (const auto& tempo : tempos) {
+      if (tempo.tick <= window_start) { tempo_us = tempo.value; }
+      else if (tempo.tick < window_end && tempo.value != tempo_us) { return false; }
+    }
+    if (window_start > max_tick || window_end > UINT32_MAX) { return false; }
+  }
+  const uint64_t loop_ticks = window_end - window_start;
+  // Reject an overlong selection instead of compressing every event into
+  // the limit. Compare before rounding so even fractional excess is caught.
+  const uint64_t duration = loop_ticks * tempo_us;
+  const uint64_t units_per_ms = (uint64_t)division * 1000u;
+  pattern->too_long = duration > pattern_beat_max_ms * units_per_ms;
+  if (pattern->too_long) { return false; }
+  pattern->length_ms = std::max<uint32_t>(duration / units_per_ms, loop_min_length_ms);
   pattern->bpm_x2 = (uint16_t)std::clamp<uint32_t>(
     (120000000u + tempo_us / 2u) / std::max<uint32_t>(1, tempo_us), 40u, 480u);
   pattern->events.clear();
+  pattern->bass_notes.clear();
+  pattern->melody_notes.clear();
+  pattern->chord_notes.clear();
+  pattern->bass_overflow = false;
+  pattern->drum_overflow = false;
   pattern->events.reserve(std::min<size_t>(hits.size(), loop_event_max));
+  pattern->skipped_notes = false;
+  if (used_notes) { std::fill_n(used_notes, 128, false); }
+  auto time_ms = [&](uint64_t tick) {
+    return (uint32_t)((std::clamp(tick, window_start, window_end) - window_start)
+                      * pattern->length_ms / loop_ticks);
+  };
   for (const auto& hit : hits) {
-    if (has_drum_channel && hit.channel != 9) { continue; }
+    if (!hit.velocity || hit.tick < window_start || (selection.bars && hit.tick >= window_end)) { continue; }
+    if (explicit_drums) {
+      if (!matches_drums(hit)) { continue; }
+    } else if (has_drum_channel && hit.channel != 9) { continue; }
+    if (is_arp(hit) || is_bass(hit)) { continue; }
+    if (used_notes) { used_notes[hit.note] = true; }
+    if (start_note && (hit.note < start_note
+                    || hit.note >= start_note + def::pad::pad_count)) {
+      pattern->skipped_notes = true;
+      continue;
+    }
+    if (pattern->events.size() >= loop_event_max) {
+      pattern->skipped_notes = pattern->drum_overflow = true;
+      if (used_notes) { continue; }
+      break;
+    }
     pattern->events.push_back({
-      (uint32_t)(((uint64_t)(hit.tick % loop_ticks) * pattern->length_ms) / loop_ticks),
-      beat_order_for_midi_note(hit.note),
+      time_ms(selection.bars ? hit.tick : hit.tick % loop_ticks),
+      start_note ? (uint8_t)(hit.note - start_note) : beat_order_for_midi_note(hit.note),
       sanitize_beat_velocity(hit.velocity)
     });
-    if (pattern->events.size() >= loop_event_max) { break; }
+  }
+  if (bass_channel != -2 || selection.has_arp()) {
+    std::stable_sort(hits.begin(), hits.end(), [](const midi_hit_t& a, const midi_hit_t& b) {
+      return a.tick < b.tick;
+    });
+  }
+  if (bass_channel != -2) {
+    const midi_hit_t* active = nullptr;
+    auto finish_note = [&](uint64_t end_tick) {
+      const uint32_t start = time_ms(active->tick);
+      if (end_tick <= window_start) { active = nullptr; return; }
+      if (start < pattern->length_ms && pattern->bass_notes.size() < loop_event_max / 2) {
+        const uint32_t end = std::clamp(time_ms(end_tick), start + 1, pattern->length_ms);
+        pattern->bass_notes.push_back({start, end, active->note, active->velocity});
+      } else if (start < pattern->length_ms) { pattern->bass_overflow = true; }
+      active = nullptr;
+    };
+    for (const auto& hit : hits) {
+      if (selection.bars && hit.tick >= window_end) { break; }
+      if (!is_bass(hit)) { continue; }
+      if (hit.velocity) {
+        if (active) { finish_note(hit.tick); }
+        active = &hit;
+      } else if (active && hit.note == active->note && hit.channel == active->channel
+              && hit.track == active->track) {
+        finish_note(hit.tick);
+      }
+    }
+    if (active) { finish_note(window_end); }
   }
   normalize_beat_pattern_events(pattern->events);
-  return !pattern->events.empty();
+  // A simultaneous chord contributes a single attack. Track its keys only
+  // until their last release or the next attack, never persist the pitches.
+  auto extract_rhythm = [&](int track, int channel, auto& notes) {
+    if (track < 0) { return true; }
+    bool held[128] = {};
+    unsigned count = 0;
+    uint32_t onset = 0;
+    uint8_t velocity = 0;
+    auto finish = [&](uint64_t tick) {
+      if (!count || tick <= window_start) { return true; }
+      const uint32_t start = time_ms(onset);
+      if (start >= pattern->length_ms) { return true; }
+      if (pattern->event_count() + 2 > loop_event_max) { return false; }
+      const uint32_t end = std::max(start + 1, time_ms(tick));
+      notes.push_back({start, end, 0xFF, velocity});
+      return true;
+    };
+    for (const auto& hit : hits) {
+      if (hit.tick >= window_end) { break; }
+      if (hit.track != (size_t)track || hit.channel != channel) { continue; }
+      if (hit.velocity) {
+        if (!count || hit.tick != onset) {
+          if (!finish(hit.tick)) { return false; }
+          std::fill_n(held, 128, false);
+          count = 0;
+          onset = hit.tick;
+          velocity = 0;
+        }
+        velocity = std::max(velocity, hit.velocity);
+        if (!held[hit.note]) { held[hit.note] = true; ++count; }
+      } else if (held[hit.note]) {
+        if (count == 1 && !finish(hit.tick)) { return false; }
+        held[hit.note] = false;
+        --count;
+      }
+    }
+    return finish(window_end) && !notes.empty();
+  };
+  if (!extract_rhythm(selection.melody_track, selection.melody_channel, pattern->melody_notes)
+   || !extract_rhythm(selection.chord_track, selection.chord_channel, pattern->chord_notes)) { return false; }
+  return !pattern->events.empty() || pattern->synth_count() != 0;
 }
 
-static bool load_midi_beat_file(const char* path, const char* display_name)
+static bool parse_builtin_midi(const uint8_t* data, size_t size, parsed_beat_pattern_t* pattern)
+{
+  midi_beat_selection_t selection;
+  selection.drum_channel = 9;
+  return parse_midi_beat_data(data, size, pattern, 0, nullptr, nullptr, 0, selection)
+      && !pattern->events.empty() && !pattern->bass_notes.empty()
+      && !pattern->skipped_notes && !pattern->bass_overflow && !pattern->drum_overflow
+      && (pattern->events.size() + 2 * pattern->bass_notes.size()) * 4 <= loop_event_max;
+}
+
+static bool parse_midi_beat_file(const char* path, parsed_beat_pattern_t* pattern,
+                                uint8_t start_note, bool* used_notes, bool* has_channel_10,
+                                int bass_channel, const midi_beat_selection_t& selection,
+                                midi_file_settings_t* saved)
+{
+  if (!path || !pattern || !kp::storage_sd.beginStorage()) { return false; }
+  const int file_size = kp::storage_sd.getFileSize(path);
+  if (file_size < 14 || file_size > 512 * 1024) { return false; }
+  uint8_t* data = temp_alloc((size_t)file_size);
+  if (!data) { return false; }
+  const int loaded = kp::storage_sd.loadFromFileToMemory(path, data, (size_t)file_size);
+  const bool valid = loaded == file_size && (!saved || read_midi_settings(data, file_size, *saved));
+  const bool configured = valid && saved && saved->selection.bars;
+  const bool ok = valid && parse_midi_beat_data(data, file_size, pattern,
+    configured ? saved->start_note : start_note, used_notes, has_channel_10,
+    configured ? saved->bass_channel : bass_channel, configured ? saved->selection : selection);
+  free(data);
+  return ok;
+}
+
+static bool load_midi_beat_file(const char* path, const char* display_name,
+                                uint8_t start_note, bool* skipped_notes, int bass_channel,
+                                size_t retained_events, const midi_beat_selection_t& selection)
 {
   parsed_beat_pattern_t pattern;
-  if (!parse_midi_beat_file(path, &pattern)) { return false; }
+  if (!parse_midi_beat_file(path, &pattern, start_note, nullptr, nullptr, bass_channel, selection)) { return false; }
+  const uint8_t section_repeats = selection.bars ? 1 : beat_format == beat_format_t::pattern
+    ? (audio_beat.loop_repeats <= 1 ? 1 : audio_beat.loop_repeats <= 2 ? 2 : 4)
+    : 2;
+  const size_t event_count = pattern.event_count() * section_repeats;
+  const size_t max_pattern_events = loop_event_max - std::min(retained_events, loop_event_max);
+  if (skipped_notes) { *skipped_notes = pattern.skipped_notes || event_count > max_pattern_events; }
+  if (pattern.bass_overflow || max_pattern_events == 0 || (selection.bars && pattern.drum_overflow)
+   || ((selection.bars || !pattern.bass_notes.empty()) && event_count > max_pattern_events)) { return false; }
 
+  const uint16_t next_layer = loop_layer_seq;
   clear_audio_beat();
+  audio_beat.loop_repeats = section_repeats;
   loop_reset_recording_state();
-  if (!load_builtin_beat_sounds()) { return false; }
+  stop_beat_voices();
   beat_format = beat_format_t::pattern;
   snprintf(beat_name, sizeof(beat_name), "%s", display_name && display_name[0] ? display_name : "MIDI PATTERN");
   beat_pattern_base_length_msec = pattern.length_ms;
@@ -29827,7 +34759,11 @@ static bool load_midi_beat_file(const char* path, const char* display_name)
   loop_length_msec = beat_pattern_base_length_msec
                    * std::max<uint8_t>(1, audio_beat.loop_repeats);
   loop_length_fixed = true;
-  loop_layer_seq = 1;
+  reset_part_pattern_inputs();
+  if (!pattern.bass_notes.empty()) { bass_free = false; }
+  if (!pattern.melody_notes.empty()) { melody_free = false; }
+  if (!pattern.chord_notes.empty()) { chord_free = false; }
+  loop_layer_seq = next_layer;
   {
     loop_events_guard_t guard;
     loop_events.clear();
@@ -29839,55 +34775,76 @@ static bool load_midi_beat_file(const char* path, const char* display_name)
         loop_events.emplace_back(performance_page_t::drum, pad,
                                  loop_event_type_t::note_on, pos, 0, 0,
                                  event.velocity);
-        if (loop_events.size() >= loop_event_max) { break; }
+        if (loop_events.size() >= max_pattern_events) { break; }
       }
-      if (loop_events.size() >= loop_event_max) { break; }
+      append_synth_pattern_notes(pattern, offset);
+      if (loop_events.size() >= max_pattern_events) { break; }
     }
   }
   auto_configure_loop_grid(loop_length_msec);
   advance_loop_events_revision();
   invalidate_loop_timeline_cache();
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
+  store_active_loop_section_pattern_metadata();
   return !loop_events.empty();
 }
 
-static bool play_menu_pattern_preview(const char* source)
+static bool play_menu_pattern_preview(const char* source, uint8_t start_note,
+                                      int bass_channel, bool web, const midi_beat_selection_t& selection)
 {
-  static constexpr uint32_t preview_rate = 32000;
-  static constexpr uint32_t preview_max_ms = 8000;
+  static constexpr uint32_t high_rate_preview_ms = 8000;
   if (!source || !source[0]) { return false; }
 
   parsed_beat_pattern_t pattern;
-  const bool parsed = strncmp(source, "pattern:", 8) == 0
+  const bool builtin_pattern = strncmp(source, "pattern:", 8) == 0;
+  midi_file_settings_t saved;
+  const bool parsed = builtin_pattern
     ? parse_builtin_beat_pattern(builtin_beat_pattern_index(source + 8), &pattern)
-    : parse_midi_beat_file(source, &pattern);
-  if (!parsed || pattern.events.empty() || pattern.length_ms == 0) { return false; }
+    : parse_midi_beat_file(source, &pattern, start_note, nullptr, nullptr, bass_channel, selection,
+                           web ? nullptr : &saved);
+  if (!parsed || pattern.length_ms == 0 || (web && loop_playing)) { return false; }
   std::stable_sort(pattern.events.begin(), pattern.events.end(),
     [](const beat_pattern_event_t& a, const beat_pattern_event_t& b) {
       return a.pos_ms < b.pos_ms;
     });
 
   clear_menu_preview();
-  stop_all_audio(false);
-  const uint32_t duration_ms = std::min<uint32_t>(pattern.length_ms, preview_max_ms);
+  if (!web) { stop_all_audio(); }
+  if ((selection.bars || saved.selection.bars) && (pattern.drum_overflow || pattern.bass_overflow ||
+      pattern.event_count() > loop_event_max)) { return false; }
+  const uint32_t duration_ms = pattern.length_ms;
+  // Preview the full cycle at a lower rate for long patterns.
+  const uint32_t preview_rate = duration_ms <= high_rate_preview_ms ? 32000 : 16000;
   const uint32_t output_frames = std::max<uint32_t>(16,
     (uint32_t)(((uint64_t)duration_ms * preview_rate) / 1000u));
   int16_t* output = (int16_t*)audio_pcm_alloc((size_t)output_frames * sizeof(int16_t));
   if (!output) { return false; }
   memset(output, 0, (size_t)output_frames * sizeof(int16_t));
 
+  builtin_wav_view_t preview_sources[def::pad::pad_count];
   const beat_sound_t* fallback_sounds = selected_beat_sounds();
   bool rendered = false;
   for (size_t event_index = 0; event_index < pattern.events.size(); ++event_index) {
     const auto& event = pattern.events[event_index];
     if (event.order >= def::pad::pad_count || event.pos_ms >= duration_ms) { continue; }
+    const uint8_t pad = display_order_to_pad(event.order);
+    const auto& active = beat_pool_t::slot[pad];
+    const bool has_sample = active.isValid() && active.playFrames() != 0;
+    if (!builtin_pattern && !has_sample) { continue; }
+    const bool use_active = has_sample && (!builtin_pattern || beat_format == beat_format_t::pattern);
     const uint32_t output_start = (uint32_t)(((uint64_t)event.pos_ms * preview_rate) / 1000u);
     uint32_t output_limit = output_frames;
-    // Closed/Open hats share the Beat choke group. Limit the earlier sample at
-    // the next hat event instead of retaining another live voice or sequencer.
-    if (event.order == 7 || event.order == 11) {
+    const bool choked = use_active ? !beat_pad_overlap[pad]
+      : beat_drum_kit != beat_drum_kit_t::dance && (event.order == 7 || event.order == 11);
+    if (choked) {
       for (size_t next = event_index + 1; next < pattern.events.size(); ++next) {
-        if (pattern.events[next].order == 7 || pattern.events[next].order == 11) {
+        const auto order = pattern.events[next].order;
+        if (order >= def::pad::pad_count) { continue; }
+        const uint8_t next_pad = display_order_to_pad(order);
+        const auto& next_slot = beat_pool_t::slot[next_pad];
+        const bool next_chokes = next_slot.isValid() ? !beat_pad_overlap[next_pad]
+          : builtin_pattern && beat_drum_kit != beat_drum_kit_t::dance && (order == 7 || order == 11);
+        if (next_chokes) {
           output_limit = std::min<uint32_t>(output_limit,
             (uint32_t)(((uint64_t)pattern.events[next].pos_ms * preview_rate) / 1000u));
           break;
@@ -29896,9 +34853,6 @@ static bool play_menu_pattern_preview(const char* source)
     }
     if (output_limit <= output_start) { continue; }
 
-    const uint8_t pad = display_order_to_pad(event.order);
-    const auto& active = beat_pool_t::slot[pad];
-    const bool use_active = beat_format == beat_format_t::pattern && active.isValid();
     wav_info_t wav = {};
     const sample_source_t* builtin = nullptr;
     const int16_t* builtin_pcm = nullptr;
@@ -29918,7 +34872,8 @@ static bool play_menu_pattern_preview(const char* source)
                                            &source_frames, &source_rate)) { continue; }
       } else {
         builtin = find_builtin_sample_source(fallback.source);
-        if (!builtin || !parse_wav(builtin->data, builtin->size(), &wav)) { continue; }
+        auto& view = preview_sources[event.order];
+        if (!builtin || !view.open(*builtin) || !parse_wav(view.data, view.size, &wav)) { continue; }
         source_rate = wav.sample_rate;
         source_frames = wav.frames;
       }
@@ -29940,8 +34895,9 @@ static bool play_menu_pattern_preview(const char* source)
       int32_t a = 0;
       int32_t b = 0;
       if (use_active) {
-        a = active.pcm[active.playStart() + frame];
-        b = active.pcm[active.playStart() + next_frame];
+        const auto* pcm = active.pcm + active.playStart();
+        a = pcm[active.reverse ? source_frames - 1 - frame : frame];
+        b = pcm[active.reverse ? source_frames - 1 - next_frame : next_frame];
       } else if (builtin_pcm) {
         a = builtin_pcm[frame];
         b = builtin_pcm[next_frame];
@@ -29960,7 +34916,10 @@ static bool play_menu_pattern_preview(const char* source)
       rendered = true;
     }
   }
-  if (!rendered) { free(output); return false; }
+  if (!rendered && pattern.bass_notes.empty() && (builtin_pattern || web)) {
+    free(output);
+    return false;
+  }
 
   menu_preview_pcm = output;
   menu_preview_frames = output_frames;
@@ -29971,7 +34930,14 @@ static bool play_menu_pattern_preview(const char* source)
     return false;
   }
   synth_menu_preview_sample_active = true;
-  synth_menu_preview_stop_msec = M5.millis() + duration_ms;
+  const uint32_t now = M5.millis();
+  synth_menu_preview_stop_msec = now + duration_ms;
+  // Melody and Chord gates are for pad performance only, never Beat audition.
+  if (!pattern.bass_notes.empty()) {
+    midi_bass_preview.notes = std::move(pattern.bass_notes);
+    midi_preview_start = now;
+    service_synth_menu_preview(now);
+  }
   return true;
 }
 
@@ -29981,8 +34947,14 @@ static void clear_active_beat(void)
   stop_beat_voices();
   M5.delay(8);
   beat_pool_t::clear();
+  current_beat_kit_path[0] = 0;
   clear_audio_beat();
   if (previous == beat_format_t::pattern) {
+    {
+      loop_events_guard_t guard;
+      loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(),
+                                      is_bass_pattern_event), loop_events.end());
+    }
     loop_clear_page_events(performance_page_t::drum);
     loop_reset_recording_state_if_empty();
   }
@@ -29997,11 +34969,19 @@ static void clear_active_beat(void)
 static void apply_builtin_sample_preset_to_slot(sample_slot_t& slot,
                                                  const sample_source_t& source)
 {
-  if (!source.hasSynthPreset() || !slot.isValid() || slot.sample_rate == 0) { return; }
+  if (!slot.isValid() || slot.sample_rate == 0) { return; }
 
-  const auto frame_at_ms = [&slot](uint16_t ms) {
+  const auto frame_at_ms = [&slot](uint32_t ms) {
     return (uint32_t)(((uint64_t)slot.sample_rate * ms) / 1000u);
   };
+  slot.setSourceTempo(source.bpm_x100);
+  if (source.beat_anchor_ms >= 0) {
+    const uint32_t anchor = frame_at_ms((uint16_t)source.beat_anchor_ms);
+    slot.beat_anchor_enabled = anchor < slot.frames;
+    slot.beat_anchor_frame = slot.beat_anchor_enabled ? anchor : 0;
+  }
+
+  if (!source.hasSynthPreset()) { return; }
   const uint32_t loop_start = frame_at_ms(source.synth_loop_start_ms);
   const uint32_t loop_end = frame_at_ms(source.synth_loop_end_ms);
   if (loop_end <= loop_start + 31 || loop_end > slot.frames) { return; }
@@ -30043,8 +35023,7 @@ static void load_builtin_samples(void)
                "builtin:%s", builtin_samples[i].name);
     }
   }
-  // Factory state starts with DISCO. Resume and saved
-  // Projects still restore their own Beat without being overwritten here.
+  // The legacy default-kit action also loads the DISCO rhythm.
   load_builtin_beat_pattern(beat_preset_disco);
 }
 
@@ -30053,189 +35032,57 @@ static bool load_builtin_sample_to_pad(uint8_t pad, const char* builtin_id,
 {
   if (pad >= def::pad::pad_count || !builtin_id) { return false; }
   const char* name = builtin_sample_name(builtin_id);
-  for (const auto& src : builtin_samples) {
-    if (strcmp(name, src.name) == 0) {
-      if (beat_target) { clear_sound_pad_sample(performance_page_t::drum, pad, false); }
-      else { prepare_pad_for_new_sample(pad); }
-      sampler_pool_t::setProgressCallback(draw_busy_status_dots_tick);
-      const bool loaded = beat_target
-        ? beat_pool_t::loadWav(pad, src.name, src.data, src.size())
-        : sampler_pool_t::loadWav(pad, src.name, src.data, src.size());
-      sampler_pool_t::setProgressCallback(nullptr);
-      if (!loaded) { return false; }
-      if (!beat_target) { apply_builtin_sample_preset(pad, src); }
-      auto& slot = beat_target ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
-      snprintf(slot.file_path, sizeof(slot.file_path),
-               "builtin:%s", src.name);
-      return true;
-    }
-  }
-  return false;
+  const auto* source = find_builtin_sample_source(name);
+  if (!source) { return false; }
+  const auto& src = *source;
+  if (beat_target) { stop_beat_voices(); }
+  else { prepare_pad_for_new_sample(pad); }
+  sampler_pool_t::setProgressCallback(draw_busy_status_dots_tick);
+  builtin_wav_view_t view;
+  const bool loaded = view.open(src) && (beat_target
+    ? beat_pool_t::loadWav(pad, builtin_drum_display_name(src).c_str(), view.data, view.size)
+    : sampler_pool_t::loadWav(pad, src.name, view.data, view.size));
+  sampler_pool_t::setProgressCallback(nullptr);
+  if (!loaded) { return false; }
+  if (beat_target) { beat_pad_overlap[pad] = true; }
+  else { apply_builtin_sample_preset(pad, src); }
+  auto& slot = beat_target ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
+  slot.beat_library_sample = beat_target;
+  snprintf(slot.file_path, sizeof(slot.file_path),
+           "builtin:%s", src.name);
+  return true;
 }
 
-static void load_factory_start_project(void)
+static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
+                               const char* path, bool allow_sd_assets);
+
+static bool load_factory_document(bool samples_only)
 {
-  // Build the first-boot Project entirely from immutable built-in sources.
-  // This mirrors the saved Start_Project.json without depending on its
-  // companion SD asset directory or storing a second copy of any PCM in flash.
-  clear_kit(false);
+  JsonDocument doc;
+  const size_t size = (size_t)sizeof_factory_project_json;
+  if (samples_only) {
+    JsonDocument filter;
+    filter["samples"] = true;
+    if (deserializeJson(doc, factory_project_json, size, DeserializationOption::Filter(filter))) { return false; }
+    doc["kind"] = "sample-kit";
+    doc["version"] = sample_kit_format_version;
+    doc["sampler"]["volume"] = sampler_volume;
+  } else if (deserializeJson(doc, factory_project_json, size)) {
+    return false;
+  }
+  return apply_kit_document(doc, kp::storage_littlefs, "", false);
+}
+
+static bool load_factory_start_project(void)
+{
+  reset_part_pattern_inputs();
   reset_sampler_preferences();
-
-  struct factory_sample_t {
-    uint8_t pad;
-    const char* name;
-    uint16_t volume_q8;
-    uint8_t base_note;
-    sample_sustain_mode_t sustain_mode;
-  };
-  static constexpr factory_sample_t factory_samples[] = {
-    { 0,  "AIR HORN", 178, 60, sample_sustain_mode_t::off       },
-    { 1,  "JUMP",     126, 60, sample_sustain_mode_t::automatic },
-    { 4,  "TOM",      256, 56, sample_sustain_mode_t::automatic },
-    { 5,  "WOOD",     256, 67, sample_sustain_mode_t::automatic },
-    { 6,  "CHIN",     256, 57, sample_sustain_mode_t::automatic },
-    { 7,  "PIKO",     256, 78, sample_sustain_mode_t::automatic },
-    { 8,  "VOICE 1",  256, 60, sample_sustain_mode_t::automatic },
-    { 9,  "VOICE 2",  282, 47, sample_sustain_mode_t::automatic },
-    { 10, "VOICE 3",  256, 44, sample_sustain_mode_t::automatic },
-    { 11, "GO",       256, 60, sample_sustain_mode_t::automatic },
-  };
-  for (const auto& item : factory_samples) {
-    draw_startup_loading_frame("LOADING START PROJECT");
-    char builtin_id[40];
-    snprintf(builtin_id, sizeof(builtin_id), "builtin:%s", item.name);
-    if (!load_builtin_sample_to_pad(item.pad, builtin_id)) { continue; }
-    auto& slot = sampler_pool_t::slot[item.pad];
-    slot.start_frame = 0;
-    slot.end_frame = slot.frames;
-    slot.volume_q8 = item.volume_q8;
-    slot.pitch_q8 = 256;
-    slot.base_note = item.base_note;
-    slot.base_note_auto = true;
-    slot.synth_loop_start = 0;
-    slot.synth_loop_end = 0;
-    slot.synth_loop_crossfade = 0;
-    slot.synth_sustain_mode = item.sustain_mode;
-    slot.synth_attack_ms = 0;
-    slot.synth_release_ms = 120;
-    slot.synth_delay_100us = 0;
-    slot.synth_hold_ms = 0;
-    slot.synth_decay_ms = 0;
-    slot.synth_sustain_level_q15 = 32768;
-    set_sample_synth_tune(slot, 0);
-    slot.reverse = false;
-    slot.hold_enabled = false;
-    slot.choke_enabled = false;
-    slot.loop_enabled = false;
-    slot.loop_whole_sample = false;
-    slot.loop_grid_half_steps = 8;
-    slot.beat_anchor_enabled = false;
-    slot.beat_anchor_frame = 0;
-  }
-
-  beat_drum_kit = beat_drum_kit_t::dance;
-  audio_beat.loop_repeats = 2;
-  load_builtin_beat_pattern(beat_preset_disco); // 116 BPM, two 2-bar repeats.
-  beat_volume = 100;
-  sampler_volume = 100;
-  loop_quantize_enabled = true;
-  loop_quantize_option_index = 3;
-  loop_note_off_quantize_option_index = 4;
-  loop_swing_amount = 0;
-
-  fx_param[fx_tempo_index] = 0;
-  fx_param[fx_filter_index] = -35;
-  fx_param[fx_gater_index] = 50;
-  fx_param[fx_crusher_index] = 20;
-  fx_param[fx_repeat_index] = 3;
-  fx_param[fx_delay_index] = 1;
-  fx_target_mask = sampler_audio_t::fx_target_live;
-  fx_target_pending_mask = 0;
-  sampler_audio_t::setFxTargetMask(fx_target_mask);
-  for (uint8_t i = 0; i < 4; ++i) {
-    sampler_audio_t::setFx(i, false, fx_param[i]);
-  }
-  sampler_audio_t::setMasterDelay(false);
-  sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
-
-  melody_settings = { synth_tone_source_t::general_midi, 81, 8,
-    0, 0, 0, 80, pitch_bend_range_t::semitone };
-  chord_settings = {
-    synth_tone_source_t::general_midi, 90, 8,
-    0, 0, 1, 80,
-    pitch_bend_range_t::semitone
-  };
-  bass_settings = { synth_tone_source_t::general_midi, 38, 8,
-    0, 0, 0, 80, pitch_bend_range_t::semitone };
-
-  auto load_factory_ktsynth = [](performance_page_t page, const char* name) {
-    const uint8_t index = synth_source_slot_index(page);
-    const auto* source = find_builtin_ktsynth_source(name);
-    if (index >= sampler_pool_t::synth_source_count || source == nullptr
-     || !load_builtin_ktsynth(index, *source)) {
-      return false;
-    }
-    auto& slot = sampler_pool_t::synth_source[index];
-    snprintf(slot.file_path, sizeof(slot.file_path), "builtin:%s", source->name);
-    page_settings(page).source = synth_tone_source_t::kantan_synth;
-    return true;
-  };
-  if (load_factory_ktsynth(performance_page_t::melody, "Steel Guitar")) {
-    auto& slot = sampler_pool_t::synth_source[
-      synth_source_slot_index(performance_page_t::melody)];
-    slot.start_frame = 0;
-    slot.end_frame = std::min<uint32_t>(31369, slot.frames);
-    slot.volume_q8 = 184;
-    slot.pitch_q8 = 256;
-    slot.base_note = 59;
-    slot.base_note_auto = false;
-    slot.synth_loop_start = 20106;
-    slot.synth_loop_end = std::min<uint32_t>(31369, slot.frames);
-    slot.synth_loop_crossfade = 0;
-    slot.synth_sustain_mode = sample_sustain_mode_t::manual;
-    slot.synth_attack_ms = 0;
-    slot.synth_release_ms = 600;
-    slot.synth_delay_100us = 10;
-    slot.synth_hold_ms = 100;
-    slot.synth_decay_ms = 2000;
-    slot.synth_sustain_level_q15 = 0;
-    set_sample_synth_tune(slot, 3);
-  }
-  if (load_factory_ktsynth(performance_page_t::bass, "Pick Bass")) {
-    auto& slot = sampler_pool_t::synth_source[
-      synth_source_slot_index(performance_page_t::bass)];
-    slot.start_frame = 0;
-    slot.end_frame = std::min<uint32_t>(13420, slot.frames);
-    slot.volume_q8 = 181;
-    slot.pitch_q8 = 256;
-    slot.base_note = 52;
-    slot.base_note_auto = false;
-    slot.synth_loop_start = 13222;
-    slot.synth_loop_end = std::min<uint32_t>(13420, slot.frames);
-    slot.synth_loop_crossfade = 0;
-    slot.synth_sustain_mode = sample_sustain_mode_t::manual;
-    slot.synth_attack_ms = 1;
-    slot.synth_release_ms = 486;
-    slot.synth_delay_100us = 0;
-    slot.synth_hold_ms = 0;
-    slot.synth_decay_ms = 0;
-    slot.synth_sustain_level_q15 = 32768;
-    set_sample_synth_tune(slot, 38);
-  }
-  melody_follow_harmony_key = true;
-  harmony_scale = 0;
-  set_harmony_key(0, false);
-  reset_harmony_tuning(false);
-
   current_project_path[0] = 0;
-  current_kit_path[0] = 0;
   current_page = performance_page_t::sample;
   current_mode = sampler_mode_t::mode_play;
-  sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
-  refresh_sample_grid_loop_intervals();
+  const bool loaded = load_factory_document(false);
   invalidate_loop_timeline_cache();
-  repair_pitched_pad_sources();
-  apply_all_mixer_parts();
+  return loaded;
 }
 
 static bool load_builtin_audio_beat(const char* builtin_id)
@@ -30247,7 +35094,7 @@ static bool load_builtin_audio_beat(const char* builtin_id)
                                      source->source.size(),
                                      source->source.name,
                                      (std::string("builtin:") + source->file).c_str(),
-                                     2, false);
+                                     1, false);
 }
 
 static int load_sd_samples(void) {
@@ -30307,11 +35154,14 @@ static void clear_kit(bool redraw)
   invalidate_all_sample_pad_grid_cache();
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   clear_audio_beat();
   stop_beat_voices();
   M5.delay(8);
   beat_pool_t::clear();
+  current_beat_kit_path[0] = 0;
+  current_kit_path[0] = 0;
   beat_format = beat_format_t::none;
   beat_name[0] = 0;
   for (int i = 0; i < (int)def::pad::pad_count; ++i) {
@@ -30323,16 +35173,15 @@ static void clear_kit(bool redraw)
     sampler_pool_t::eraseSynth(i);
   }
   recording_pad = -1;
+  recording_via_fn1 = false;
   set_rec_wave_pad(-1);
   edit_pad = -1;
   music_track_volume = music_track_default_volume;
-  std::fill(mixer_part_volume, mixer_part_volume + mixer_part_count, 100);
-  std::fill(mixer_part_muted, mixer_part_muted + mixer_part_count, false);
-  for (auto& snapshot : mixer_snapshot) { snapshot = mixer_snapshot_t{}; }
-  mixer_pending_snapshot = -1;
-  mixer_applied_snapshot = -1;
+  for (auto& section : loop_sections) { section.mix = {}; }
+  for (auto& snapshot : mixer_snapshot) { snapshot = {}; }
   mixer_active = false;
   mixer_held_part = -1;
+  reset_loop_sections_to_one();
   loop_reset_recording_state();
   if (redraw && !startup_loading_active) {
     draw_all();
@@ -30355,6 +35204,7 @@ static void clear_sample_kit(void)
     pads[pad].playing_shown = false;
   }
   recording_pad = -1;
+  recording_via_fn1 = false;
   set_rec_wave_pad(-1);
   edit_pad = -1;
 }
@@ -30379,28 +35229,16 @@ static void reset_builtin_sample_kit(void)
   update_all_leds();
 }
 
-// A saved Default Kit is a user-owned startup point. It is intentionally not
-// assigned to current_kit_path, so Reset Kit can never make later Save update
-// Default_Kit.ktkit by accident. A bad/missing default always falls back to the
-// immutable embedded factory kit.
-static bool reset_default_or_builtin_kit(void)
+// Reset always returns to the immutable sample layout shipped in KANTAN_01.
+// A user-saved Default Kit remains a normal loadable Kit, but it must never
+// make the result of Reset depend on SD-card contents.
+static bool reset_factory_sample_kit(void)
 {
-  bool loaded_default = false;
-  if (ensure_sampler_sd_dirs()) {
-    if (kp::storage_sd.getFileSize(sampler_default_kit_path) > 0) {
-      loaded_default = load_kit_file(sampler_default_kit_path);
-    } else if (kp::storage_sd.getFileSize(sampler_legacy_default_kit_path) > 0) {
-      // Read-only compatibility. The next Save as Default writes the new
-      // self-contained file and leaves the legacy source recoverable.
-      loaded_default = load_kit_file(sampler_legacy_default_kit_path);
-    }
-  }
-  if (loaded_default) {
-    current_kit_path[0] = 0;
-    return true;
-  }
-  reset_builtin_sample_kit();
-  return false;
+  const bool loaded = load_factory_document(true);
+  if (loaded) { current_kit_path[0] = 0; }
+  draw_all();
+  update_all_leds();
+  return loaded;
 }
 
 static bool save_current_kit(const char* path)
@@ -30419,6 +35257,80 @@ static bool save_current_project(const char* path)
 {
   if (!path || !ensure_sampler_sd_dirs()) { return false; }
   return save_kit_to_storage(kp::storage_sd, path);
+}
+
+static bool save_source_project()
+{
+  if (!ensure_sampler_sd_dirs()) { return false; }
+  // A single SAVE must never silently overwrite the open project.
+  char stem[40];
+  time_t now = time(nullptr);
+  tm* local = localtime(&now);
+  if (local && local->tm_year >= 124) {
+    strftime(stem, sizeof(stem), "%Y%m%d_%H%M", local);
+  } else {
+    snprintf(stem, sizeof(stem), "PROJECT_%lu", (unsigned long)M5.millis());
+  }
+  char path[sizeof(current_project_path)];
+  make_unique_kit_path(sampler_projects_dir, stem, "", ".json", path, sizeof(path));
+  if (kp::storage_sd.getFileSize(path) >= 0 || !save_current_project(path)) { return false; }
+  snprintf(current_project_path, sizeof(current_project_path), "%s", path);
+  return true;
+}
+
+static void answer_source_save(bool save)
+{
+  const auto action = source_save;
+  if (action == source_save_t::none) { return; }
+  if (save) {
+    processing_screen_visible = true;
+    recording_processing_static_drawn = false;
+    recording_processing_frame = 0;
+    draw_recording_processing_frame("SAVING PROJECT");
+    const bool saved = save_source_project();
+    processing_screen_visible = false;
+    recording_processing_static_drawn = false;
+    if (!saved) { draw_source_save(true); return; }
+  }
+  source_save = source_save_t::none;
+  ui_surface_exclusive = false;
+  if (action == source_save_t::tempo) {
+    finish_tap_tempo(save);
+    return;
+  }
+  if (action == source_save_t::half || action == source_save_t::twice) {
+    if (save) {
+      draw_menu_header(true);
+      menu_execute_action(action == source_save_t::half ? menu_action_t::beat_half_speed
+                                                       : menu_action_t::beat_double_speed);
+    } else {
+      draw_menu_header(true);
+      draw_menu(true);
+    }
+    return;
+  }
+  if (edit_pad < 0) { return; }
+  auto& slot = edit_sample_slot();
+  if (!save) {
+    slot.pitch_q8 = edit_original_pitch;
+    pitch_preview = pitch_preview_t::idle;
+  } else if (action == source_save_t::commit) {
+    commit_edit();
+    return;
+  } else if (action == source_save_t::leave) {
+    exit_edit(true);
+  } else {
+    // The original Fn1 press has ended. Never latch a Hold/Sustain voice.
+    pitch_preview = pitch_preview_t::idle;
+    uint32_t start, end;
+    uint16_t fade;
+    if (!slot.hold_enabled && !(edit_synth_page && synth_sustain_parameters(
+          slot, slot.playStart(), &start, &end, &fade)) && !queue_pitch_preview()) {
+      preview_edit_transport(true);
+    }
+  }
+  draw_all();
+  update_all_leds();
 }
 
 static void write_u16_le(uint8_t* out, uint16_t value)
@@ -30493,8 +35405,19 @@ static bool make_beat_from_sample_pad(uint8_t pad)
   if (end <= start + source.sample_rate / 20u) { return false; }
   const uint32_t frames = end - start;
   const size_t bytes = (size_t)frames * sizeof(int16_t);
+  if (frames > source.sample_rate * audio_beat_max_sec) {
+    set_audio_beat_error("Audio Beat too long");
+    return false;
+  }
+  if (bytes > audio_beat_pcm_budget_bytes()) {
+    set_audio_beat_error("Audio Beat + Samples > 5MiB");
+    return false;
+  }
   int16_t* pcm = audio_pcm_alloc(bytes);
-  if (!pcm) { return false; }
+  if (!pcm) {
+    set_audio_beat_error("No Audio Beat memory");
+    return false;
+  }
   if (source.reverse) {
     for (uint32_t i = 0; i < frames; ++i) { pcm[i] = source.pcm[end - 1u - i]; }
   } else {
@@ -30512,7 +35435,7 @@ static bool make_beat_from_sample_pad(uint8_t pad)
 
   char name[24] = {};
   snprintf(name, sizeof(name), "P%u %.17s", (unsigned)pad_display_number(pad), source.name);
-  stop_all_audio(false);
+  stop_all_audio();
   install_audio_beat_pcm(pcm, frames, source.sample_rate, name, session_path, 1, true);
   return true;
 }
@@ -30755,6 +35678,262 @@ static bool next_loop_bgm_path(char* path, size_t path_len)
   return false;
 }
 
+static bool confirm_part_pattern(performance_page_t part, menu_action_t action, uint8_t section, uint32_t revision)
+{
+  static menu_action_t pending = menu_action_t::none;
+  static auto pending_part = performance_page_t::bass;
+  if (pending_part == part && pending == action && bass_confirm_section == section && bass_confirm_revision == revision
+   && (int32_t)(M5.millis() - bass_confirm_until) < 0) { return true; }
+
+  pending_part = part;
+  pending = action;
+  bass_confirm_section = section;
+  bass_confirm_revision = revision;
+  bass_confirm_until = M5.millis() + 3200;
+  const bool deleting = action == menu_action_t::part_delete_pattern;
+  const char* prompt = sampler_menu_is_japanese()
+    ? (deleting ? "S%u %s 削除? 再度OK" : "S%u %s 置換? 再度OK")
+    : (deleting ? "S%u DELETE %s? OK AGAIN" : "S%u REPLACE %s? OK AGAIN");
+  char text[80];
+  snprintf(text, sizeof(text), prompt, section + 1u, performance_page_names[(int)part]);
+  show_status_message(text, 3200, true);
+  return false;
+}
+
+static void delete_part_pattern(performance_page_t part)
+{
+  uint8_t section;
+  uint32_t revision;
+  bool has_pattern;
+  const auto belongs = [part](const loop_event_t& event) {
+    return event.page == part && is_part_pattern_event(event);
+  };
+  {
+    loop_events_guard_t guard;
+    section = current_loop_section;
+    revision = loop_events_revision;
+    has_pattern = std::any_of(loop_events.begin(), loop_events.end(), belongs);
+  }
+  if (!has_pattern) {
+    bass_confirm_section = -1;
+    show_status_message(sampler_menu_is_japanese() ? "パターンなし" : "No pattern", 2000, true);
+    return;
+  }
+  if (!confirm_part_pattern(part, menu_action_t::part_delete_pattern, section, revision)) { return; }
+
+#if !defined(M5UNIFIED_PC_BUILD)
+  bool expected = false;
+  if (!__atomic_compare_exchange_n(&loop_service_busy, &expected, true, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    show_status_message(sampler_menu_is_japanese() ? "もう一度OK" : "Try again", 1600, true);
+    return;
+  }
+#endif
+  bool deleted = false;
+  {
+    loop_events_guard_t guard;
+    if (section == current_loop_section && revision == loop_events_revision) {
+      loop_events.erase(std::remove_if(loop_events.begin(), loop_events.end(), belongs),
+                        loop_events.end());
+      invalidate_loop_timeline_cache();
+      deleted = true;
+    }
+  }
+  if (deleted) {
+    auto& pattern = part_pattern[(int)part];
+    if (pattern.phrase_voice >= 0 && synth_sounding_layer[(uint8_t)part][pattern.phrase_voice] == pattern.phrase_layer) {
+      release_synth_trigger(part, (uint8_t)pattern.phrase_voice, 4);
+    }
+    if (pattern.short_voice >= 0) { release_synth_trigger(part, (uint8_t)pattern.short_voice, 4); }
+    pattern = {};
+    // FREE is stored project-wide. Empty parts already force FREE ON via
+    // part_in_free_play(), so preserve the preference of other sections.
+    if (loop_section_count == 1) { free_play_for(part) = true; }
+    loop_reset_recording_state_if_empty();
+    request_fn_draw(2);
+  }
+#if !defined(M5UNIFIED_PC_BUILD)
+  __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+  bass_confirm_section = -1;
+  if (!deleted) {
+    show_status_message(sampler_menu_is_japanese() ? "セクションが変更されました" : "Section changed", 2000, true);
+    return;
+  }
+  request_wave_draw();
+  request_grid_draw();
+  if (loop_playing) { session_state_save_pending = true; }
+  else { save_resume_kit(); }
+  show_status_message(sampler_menu_is_japanese() ? "パターンを削除しました" : "Pattern deleted", 2000, true);
+}
+
+static void set_part_pattern(performance_page_t part)
+{
+  const auto message = [](const char* en, const char* ja) {
+    show_status_message(sampler_menu_is_japanese() ? ja : en, 2000, true);
+  };
+  const uint32_t length = loop_length_msec;
+  if (!loop_length_fixed || length < 2) {
+    message("Loop length not set", "ループ長が未確定です");
+    return;
+  }
+
+  std::vector<loop_event_t> source;
+  source.reserve(loop_event_max);
+  const uint32_t revision = loop_events_revision;
+  const uint8_t section = current_loop_section;
+  const bool free_play = part_in_free_play(part);
+  {
+    loop_events_guard_t guard;
+    source.assign(loop_events.begin(), loop_events.end());
+  }
+  std::vector<loop_event_t> replacement;
+  replacement.reserve(loop_event_max);
+  std::vector<loop_event_t> phrase;
+  const loop_event_t* first_pattern = nullptr;
+  const loop_event_t* first_recorded = nullptr;
+  bool has_controls = false;
+  for (const auto& event : source) {
+    if (event.page != part || loop_event_is_pitch_bend(event.type)) {
+      replacement.push_back(event);
+      continue;
+    }
+    if (event.type != loop_event_type_t::note_on) { continue; }
+    if ((event.chord_flags & bass_fill_flag) || (!free_play && (event.chord_flags & bass_root_flag))) {
+      has_controls = true;
+    } else {
+      auto& first = is_part_pattern_event(event) ? first_pattern : first_recorded;
+      if (!first || event.pos_ms < first->pos_ms) { first = &event; }
+    }
+  }
+  if (free_play ? !first_recorded : (!has_controls && (!first_recorded || first_pattern))) {
+    message("No new recording", "新しい演奏記録なし");
+    return;
+  }
+  if (first_pattern && !confirm_part_pattern(part, menu_action_t::part_set_pattern, section, revision)) {
+    return;
+  }
+  for (const auto& event : source) {
+    if (event.page != part || event.type != loop_event_type_t::note_on) { continue; }
+    if ((event.chord_flags & bass_fill_flag) || (!free_play && (event.chord_flags & bass_root_flag))) {
+      if (!free_play) { phrase.push_back(event); }
+    } else if (is_part_pattern_event(event) == (!free_play && first_pattern != nullptr)) {
+      phrase.push_back(event);
+    }
+  }
+
+  std::stable_sort(phrase.begin(), phrase.end(), [](const auto& a, const auto& b) {
+    if (a.pos_ms != b.pos_ms) { return a.pos_ms < b.pos_ms; }
+    return (a.chord_flags & bass_root_flag) > (b.chord_flags & bass_root_flag);
+  });
+
+  struct note_t { uint32_t at, gate; uint8_t pad, pitch, velocity, chord_flags; };
+  std::vector<note_t> notes;
+  int root = -1;
+  uint8_t root_flags = 0;
+  // A recorded root remains latched across the end of a repeating Section.
+  for (const auto& event : phrase) {
+    if (!free_play && (event.chord_flags & bass_root_flag)) { root = event.pad; root_flags = event.chord_flags & 0x0f; }
+  }
+  for (const auto& event : phrase) {
+    if (!free_play && (event.chord_flags & bass_root_flag)) { root = event.pad; root_flags = event.chord_flags & 0x0f; continue; }
+    const bool fill = event.chord_flags & bass_fill_flag;
+    uint8_t flags = event.chord_flags & 0x0f;
+    if (root >= 0 && !free_play && part == performance_page_t::chord) { flags = root_flags; }
+    uint8_t pad = event.pad;
+    uint8_t pitch = event.midi_note;
+    const bool tap = free_play && (event.chord_flags & bass_root_flag)
+                  && !(uses_pattern_gate(part) && (event.chord_flags & paired_root_flag));
+    uint32_t gate = tap ? 90u : length;
+    if (fill) {
+      if (root >= 0) { pad = root; }
+      gate = 90u;
+    } else {
+      if (!free_play && root >= 0) {
+        if (part == performance_page_t::chord) {
+          pad = root;
+        } else if (first_pattern && part == performance_page_t::bass) {
+          uint8_t root_note = 0;
+          performance_notes(part, root, &root_note, 1, -1);
+          pitch = std::clamp<int>(pitch + root_note - first_pattern->midi_note, 0, 127);
+        } else if (first_pattern || first_recorded) {
+          const int order = pad_display_number(pad) + pad_display_number(root)
+                          - pad_display_number((first_pattern ? first_pattern : first_recorded)->pad) - 1;
+          pad = display_order_to_pad((uint8_t)std::clamp(order, 0, 11));
+        }
+      }
+      for (const auto& off : source) {
+        if (off.page == part && off.type == loop_event_type_t::note_off
+         && off.layer == event.layer && off.pad == event.pad
+         && is_part_pattern_event(off) == is_part_pattern_event(event)) {
+          const uint32_t delta = (off.pos_ms + length - event.pos_ms) % length;
+          if (delta) { gate = std::min(gate, delta); }
+        }
+      }
+    }
+    // Pad-triggered Bass plays at full velocity; MIDI patterns carry dynamics.
+    const uint8_t velocity = pitch < 128 ? event.velocity : 127;
+    if (part == performance_page_t::bass && pitch >= 128 && !performance_notes(part, pad, &pitch, 1, -1)) { continue; }
+    if (!notes.empty() && notes.back().at == event.pos_ms) { notes.pop_back(); }
+    notes.push_back({event.pos_ms, gate, pad, pitch, velocity, flags});
+  }
+  if (notes.empty()) { message("No notes", "ノートなし"); return; }
+  if (replacement.size() + notes.size() * 2 > loop_event_max) {
+    message("Section is full", "セクションの容量不足");
+    return;
+  }
+  uint16_t next_layer = loop_layer_seq;
+  for (size_t i = 0; i < notes.size(); ++i) {
+    const auto& n = notes[i];
+    const uint32_t next = i + 1 < notes.size() ? notes[i + 1].at : notes.front().at + length;
+    const uint32_t gate = std::min(n.gate, next - n.at);
+    if (!next_layer) { ++next_layer; }
+    replacement.emplace_back(part, n.pad, loop_event_type_t::note_on, n.at,
+                             next_layer, bass_pattern_flag | n.chord_flags, n.velocity);
+    replacement.back().midi_note = n.pitch;
+    replacement.emplace_back(part, n.pad, loop_event_type_t::note_off,
+                             (n.at + std::min(gate, length - 1)) % length,
+                             next_layer++, bass_pattern_flag);
+  }
+
+  // The clock may have switched Sections or recorded a fill during rendering.
+  // Exclude one scheduler tick while swapping the prepared events and voice state.
+#if !defined(M5UNIFIED_PC_BUILD)
+  bool expected = false;
+  if (!__atomic_compare_exchange_n(&loop_service_busy, &expected, true, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    message("Try again", "もう一度OK");
+    return;
+  }
+#endif
+  const bool valid = section == current_loop_section && revision == loop_events_revision
+                  && length == loop_length_msec && free_play == part_in_free_play(part);
+  if (valid) {
+    bass_confirm_section = -1;
+    release_other_mono_notes(part, UINT8_MAX);
+    part_pattern[(int)part] = {};
+    {
+      loop_events_guard_t guard;
+      loop_events.swap(replacement);
+      loop_layer_seq = next_layer;
+      free_play_for(part) = false;
+      advance_loop_events_revision();
+    }
+    loop_undo_history[(uint8_t)part].clear();
+    invalidate_loop_timeline_cache();
+  }
+#if !defined(M5UNIFIED_PC_BUILD)
+  __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+  if (!valid) { message("Section changed", "セクションが変更されました"); return; }
+  request_fn_draw(2);
+  request_wave_draw();
+  request_grid_draw();
+  if (loop_playing) { session_state_save_pending = true; }
+  else { save_resume_kit(); }
+  message("Pattern set", "パターンを設定");
+}
+
 static void save_loop_as_bgm(void)
 {
   if (loop_bgm_save_active) { return; }
@@ -30787,7 +35966,7 @@ static void save_loop_as_bgm(void)
   loop_bgm_save_active = true;
   loop_bgm_save_pcm = pcm;
   loop_bgm_save_frames = frames;
-  stop_all_audio(false);
+  stop_all_audio();
   loop_record_enabled = false;
   loop_length_fixed = true;
   loop_start_msec = M5.millis();
@@ -30833,15 +36012,48 @@ static void save_loop_as_bgm(void)
   show_status_message(ok ? "Audio Beat saved" : "Beat save failed", 2000, false);
 }
 
+static bool has_shared_chop_source(const sample_slot_t& slot)
+{
+  if (!slot.asset || !slot.asset->isValid()) { return false; }
+  if (slot.asset->chop_session_id) { return true; }
+  for (const auto& other : sampler_pool_t::slot) {
+    if (&other != &slot && other.isValid() && other.asset == slot.asset
+     && (other.isChopSlice() || slot.isChopSlice())) { return true; }
+  }
+  return false;
+}
+
+static bool save_session_chop_source(sample_slot_t& slot, char* path, size_t path_size)
+{
+  auto& asset = *slot.asset;
+  uint16_t id = asset.chop_session_id;
+  if (!id) {
+    for (id = 1; id <= def::pad::pad_count; ++id) {
+      const bool in_use = std::any_of(std::begin(sampler_pool_t::slot), std::end(sampler_pool_t::slot),
+        [id](const auto& pad) { return pad.asset && pad.asset->chop_session_id == id; });
+      if (!in_use) { break; }
+    }
+  }
+  snprintf(path, path_size, "%s/chop%02u.wav", sampler_session_dir, (unsigned)id);
+  if (!asset.chop_session_id) {
+    if (!ensure_sampler_sd_dirs()
+     || !save_pcm_as_wav(kp::storage_sd, path, asset.pcm, asset.frames, slot.sample_rate)) { return false; }
+    asset.chop_session_id = id;
+  }
+  return true;
+}
+
 static bool save_session_pad(uint8_t pad)
 {
   if (pad >= def::pad::pad_count) { return false; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || !ensure_sampler_sd_dirs()) { return false; }
   char path[80];
-  snprintf(path, sizeof(path), "%s/pad%02u.wav", sampler_session_dir, (unsigned)(pad + 1));
-  if (!save_pcm_as_wav(kp::storage_sd, path, slot.pcm, slot.frames, slot.sample_rate)) {
-    return false;
+  if (has_shared_chop_source(slot)) {
+    if (!save_session_chop_source(slot, path, sizeof(path))) { return false; }
+  } else {
+    snprintf(path, sizeof(path), "%s/pad%02u.wav", sampler_session_dir, (unsigned)(pad + 1));
+    if (!save_pcm_as_wav(kp::storage_sd, path, slot.pcm, slot.frames, slot.sample_rate)) { return false; }
   }
   snprintf(slot.file_path, sizeof(slot.file_path), "%s", path);
   return true;
@@ -30859,6 +36071,7 @@ static bool save_session_sound_pad(performance_page_t page, uint8_t pad)
   if (!save_pcm_as_wav(kp::storage_sd, path, slot.pcm, slot.frames, slot.sample_rate)) {
     return false;
   }
+  slot.builtin_beat_name = beat_name_is_builtin(slot);
   snprintf(slot.file_path, sizeof(slot.file_path), "%s", path);
   return true;
 }
@@ -30877,34 +36090,67 @@ static bool make_kit_asset_directory(kp::storage_base_t& storage, const char* ki
 
 static void save_chop_metadata(JsonObject object, const sample_slot_t& slot)
 {
+  if (slot.speed_percent != 100) { object["speedPercent"] = slot.speed_percent; }
+  if (slot.source_bpm_x100) { object["sourceBpmX100"] = slot.source_bpm_x100; }
+  if (slot.source_bpm_x100 || slot.awaitsSyncTempo()) {
+    object["beatSyncEnabled"] = slot.beat_sync_enabled;
+  }
   if (!slot.isChopSlice()) { return; }
   object["chopGroup"] = slot.chop_group_id;
   object["chopIndex"] = slot.chop_slice_index;
   object["chopCount"] = slot.chop_slice_count;
   object["chopNativeLoopMs"] = slot.chop_native_loop_msec;
   object["chopTempoQ8"] = slot.chop_tempo_q8;
+  if (slot.chop_fit_q16 != 65536u) { object["chopFitQ16"] = slot.chop_fit_q16; }
+  if (slot.chop_boundary_frame < slot.frames) { object["chopBoundaryFrame"] = slot.chop_boundary_frame; }
 }
 
 static void load_chop_metadata(JsonObjectConst object, sample_slot_t& slot)
 {
+  const int speed = object["speedPercent"] | 100;
+  slot.speed_percent = speed == 50 || speed == 200 ? speed : 100;
+  const uint16_t bpm = object["sourceBpmX100"] | slot.source_bpm_x100;
+  slot.source_bpm_x100 = bpm >= 2000 && bpm <= 48000 ? bpm : 0;
+  slot.beat_sync_enabled = object["beatSyncEnabled"] | (slot.source_bpm_x100 != 0);
   slot.chop_group_id = object["chopGroup"] | 0u;
   slot.chop_slice_index = object["chopIndex"] | 0u;
   slot.chop_slice_count = object["chopCount"] | 0u;
   slot.chop_native_loop_msec = object["chopNativeLoopMs"] | 0u;
+  slot.chop_fit_q16 = object["chopFitQ16"] | 65536u;
+  if (!slot.chop_fit_q16) { slot.chop_fit_q16 = 65536u; }
   slot.chop_tempo_q8 = std::clamp<uint16_t>(object["chopTempoQ8"] | 256u,
                                              128u, 512u);
+  const uint32_t cut = object["chopBoundaryFrame"] | UINT32_MAX;
+  slot.chop_boundary_frame = cut < slot.frames ? cut : UINT32_MAX;
   if (!slot.isChopSlice() || slot.chop_slice_index >= slot.chop_slice_count) {
     slot.chop_group_id = 0;
     slot.chop_slice_index = 0;
     slot.chop_slice_count = 0;
     slot.chop_native_loop_msec = 0;
+    slot.chop_fit_q16 = 65536;
     slot.chop_tempo_q8 = 256;
   } else {
     // Slice overlap and live retriggering depend on one active member per
     // Chop group. Older projects may have persisted this as false.
     slot.choke_enabled = true;
   }
+  if (slot.awaitsSyncTempo()) { pending_sample_sync = true; }
 }
+
+// Keep ArduinoJson pools and strings out of internal RAM. Documents own
+// their allocations and release them on every return, including parse errors.
+struct sampler_json_allocator_t final : ArduinoJson::Allocator {
+  void* allocate(size_t size) override { return temp_alloc(size); }
+  void deallocate(void* ptr) override { free(ptr); }
+  void* reallocate(void* ptr, size_t size) override {
+#if defined(M5UNIFIED_PC_BUILD)
+    return realloc(ptr, size);
+#else
+    return heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+  }
+};
+static sampler_json_allocator_t sampler_json_allocator;
 
 static bool save_json_document(kp::storage_base_t& storage, const char* path,
                                const JsonDocument& doc)
@@ -30918,7 +36164,7 @@ static bool save_json_document(kp::storage_base_t& storage, const char* path,
   if (output == nullptr) { return false; }
   const size_t length = serializeJson(doc, reinterpret_cast<char*>(output), capacity);
   const bool ok = length > 0
-               && storage.saveFromMemoryToFile(path, output, length) >= 0;
+               && storage.saveFromMemoryToFile(path, output, length) == (int)length;
   free(output);
   return ok;
 }
@@ -30928,7 +36174,7 @@ static bool save_sample_kit_to_storage(kp::storage_base_t& storage, const char* 
   if (!path || !storage.beginStorage()) { return false; }
   // Legacy JSON remains load-only. Every new Kit is a self-contained KTKIT.
   if (!has_lower_suffix(path, ".ktkit") || &storage != &kp::storage_sd) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["formatVersion"] = ktkit_format_version;
   doc["kind"] = "sample-kit";
   JsonObject sampler = doc["sampler"].to<JsonObject>();
@@ -30941,9 +36187,10 @@ static bool save_sample_kit_to_storage(kp::storage_base_t& storage, const char* 
     *offset_frames = (uint32_t)(slot.pcm - data);
     const uint32_t bytes = frames * sizeof(int16_t);
     for (const auto& asset : assets) {
+      // Only shared sources should share a render after reloading the kit.
+      // Identical independent copies may have different Pitch and Beat Sync.
       if (asset.size == bytes && asset.sample_rate == slot.sample_rate
-       && (asset.data == reinterpret_cast<const uint8_t*>(data)
-        || memcmp(asset.data, data, bytes) == 0)) { return asset.id; }
+       && asset.data == reinterpret_cast<const uint8_t*>(data)) { return asset.id; }
     }
     const uint32_t id = (uint32_t)assets.size() + 1u;
     assets.push_back({id, reinterpret_cast<const uint8_t*>(data), bytes,
@@ -30991,6 +36238,7 @@ static bool save_sample_kit_to_storage(kp::storage_base_t& storage, const char* 
     s["beatAnchorFrame"] = slot.beat_anchor_frame;
     save_chop_metadata(s, slot);
   }
+  if (doc.overflowed()) { return false; }
   const size_t manifest_capacity = measureJson(doc) + 1u;
   uint8_t* manifest = temp_alloc(manifest_capacity);
   if (!manifest) { return false; }
@@ -31005,7 +36253,7 @@ static bool save_beat_kit_to_storage(const char* path)
 {
   if (!path || !has_lower_suffix(path, ".ktkit") || !kp::storage_sd.beginStorage()
    || beat_format != beat_format_t::pattern) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["formatVersion"] = ktkit_format_version;
   doc["kind"] = "beat-kit";
   doc["drumKit"] = beat_drum_kit_token(beat_drum_kit);
@@ -31030,8 +36278,10 @@ static bool save_beat_kit_to_storage(const char* path)
     item["name"] = slot.name;
     if (!strncmp(slot.file_path, "builtin:", 8)) {
       item["builtinId"] = slot.file_path + 8;
+      if (slot.beat_library_sample) { item["librarySample"] = true; }
     } else {
       item["assetId"] = asset_id_for(slot);
+      if (slot.builtin_beat_name) { item["builtinName"] = true; }
     }
     item["volume"] = slot.volume_q8;
     item["pitch"] = slot.pitch_q8;
@@ -31045,6 +36295,7 @@ static bool save_beat_kit_to_storage(const char* path)
     item["loopWholeSample"] = slot.loop_whole_sample;
     item["loopGridHalfSteps"] = slot.loop_grid_half_steps;
   }
+  if (doc.overflowed()) { return false; }
   const size_t manifest_capacity = measureJson(doc) + 1u;
   uint8_t* manifest = temp_alloc(manifest_capacity);
   if (!manifest) { return false; }
@@ -31055,23 +36306,83 @@ static bool save_beat_kit_to_storage(const char* path)
   return saved;
 }
 
+static void write_mix(JsonObject object, const section_mix_t& mix)
+{
+  JsonArray volume = object["volume"].to<JsonArray>();
+  JsonArray mute = object["mute"].to<JsonArray>();
+  for (uint8_t i = 0; i < mixer_part_count; ++i) {
+    volume.add(mix.volume[i]);
+    mute.add(mix.muted[i]);
+  }
+  if (mix.scene >= 0) { object["scene"] = mix.scene; }
+}
+
+static section_mix_t read_mix(JsonObjectConst object, section_mix_t mix = {})
+{
+  const auto volume = object["volume"].as<JsonArrayConst>();
+  const auto mute = object["mute"].as<JsonArrayConst>();
+  for (uint8_t i = 0; i < mixer_part_count; ++i) {
+    mix.volume[i] = std::clamp<int>(volume[i] | (int)mix.volume[i], 0, 100);
+    mix.muted[i] = mute[i] | mix.muted[i];
+  }
+  const int scene = object["scene"] | -1;
+  mix.scene = scene >= 0 && scene < 4 ? scene : -1;
+  return mix;
+}
+
+static void load_project_mixes(JsonObjectConst mixer)
+{
+  const auto scenes = mixer["scenes"].as<JsonArrayConst>();
+  for (uint8_t i = 0; i < 4; ++i) {
+    const auto scene = scenes[i].as<JsonObjectConst>();
+    mixer_snapshot[i] = { scene["valid"] | false, read_mix(scene) };
+  }
+  for (auto& section : loop_sections) {
+    auto& mix = section.mix;
+    if (mix.scene < 0) { continue; }
+    const auto& saved = mixer_snapshot[mix.scene];
+    if (!saved.valid || !std::equal(std::begin(mix.volume), std::end(mix.volume), saved.mix.volume)
+        || !std::equal(std::begin(mix.muted), std::end(mix.muted), saved.mix.muted)) {
+      mix.scene = -1;
+    }
+  }
+}
+
 static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
 {
   if (!path || !storage.beginStorage()) { return false; }
   const bool is_resume = strcmp(path, sampler_resume_path) == 0;
   std::string asset_dir;
   if (!is_resume && !make_kit_asset_directory(storage, path, asset_dir)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
+  store_active_loop_section_pattern_metadata();
   doc["version"] = project_format_version;
   doc["kind"] = "project";
   doc["resume"] = is_resume;
+  if (is_resume) { doc["padNamesExact"] = true; }
   if (!is_resume) { doc["assets"] = asset_dir; }
   JsonArray samples = doc["samples"].to<JsonArray>();
+  const sample_asset_t* written_chop_assets[def::pad::pad_count] = {};
   for (int i = 0; i < (int)def::pad::pad_count; ++i) {
     auto& slot = sampler_pool_t::slot[i];
     if (!slot.isValid()) { continue; }
     std::string file = slot.file_path;
-    if (!is_resume) {
+    const bool shared_chop = has_shared_chop_source(slot);
+    if (shared_chop && is_resume) {
+      char asset_path[80];
+      if (!save_session_chop_source(slot, asset_path, sizeof(asset_path))) { return false; }
+      file = asset_path;
+    } else if (shared_chop) {
+      int owner = 0;
+      while (owner < i && written_chop_assets[owner] != slot.asset) { ++owner; }
+      char asset_path[128];
+      snprintf(asset_path, sizeof(asset_path), "%s/chop%02d.wav", asset_dir.c_str(), owner + 1);
+      if (owner == i) {
+        if (!save_pcm_as_wav(storage, asset_path, slot.asset->pcm, slot.asset->frames, slot.sample_rate)) { return false; }
+        written_chop_assets[i] = slot.asset;
+      }
+      file = asset_path;
+    } else if (!is_resume) {
       char asset_path[128];
       snprintf(asset_path, sizeof(asset_path), "%s/pad%02d.wav", asset_dir.c_str(), i + 1);
       if (!save_pcm_as_wav(storage, asset_path, slot.pcm, slot.frames, slot.sample_rate)) { return false; }
@@ -31081,6 +36392,11 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
     s["internalPad"] = i;
     s["name"] = slot.name;
     s["file"] = file;
+    if (shared_chop) {
+      s["assetOffsetFrames"] = chop_asset_offset(slot);
+      s["sliceFrames"] = slot.frames;
+      if (is_resume) { s["chopSessionId"] = slot.asset->chop_session_id; }
+    }
     s["start"] = slot.start_frame;
     s["end"] = slot.end_frame;
     s["volume"] = slot.volume_q8;
@@ -31139,6 +36455,8 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
       JsonObject item = beat_pads.add<JsonObject>();
       item["internalPad"] = pad;
       item["name"] = slot.name;
+      if (beat_name_is_builtin(slot)) { item["builtinName"] = true; }
+      if (slot.beat_library_sample) { item["librarySample"] = true; }
       item["file"] = file;
       item["volume"] = slot.volume_q8;
       item["pitch"] = slot.pitch_q8;
@@ -31161,6 +36479,10 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
   loop["swingAmount"] = loop_swing_amount;
   loop["swingPercent"] = legacy_swing_percent_from_amount(loop_swing_amount);
   loop["noteOffGridIndex"] = loop_note_off_quantize_option_index;
+  loop["activeSection"] = current_loop_section;
+  loop["bassFree"] = bass_free;
+  loop["melodyFree"] = melody_free;
+  loop["chordFree"] = chord_free;
   JsonObject audio_beat_data = loop["background"].to<JsonObject>();
   audio_beat_data["name"] = audio_beat.name;
   std::string audio_beat_file = audio_beat.file_path;
@@ -31172,23 +36494,47 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
     audio_beat_file = asset_path;
   }
   audio_beat_data["file"] = audio_beat_file;
+  // Project assets already contain the corrected PCM. Only a resume that
+  // references the original SD file should run the detector again.
+  if (is_resume && audio_beat.auto_trim) audio_beat_data["autoTrimLoop"] = true;
   audio_beat_data["volume"] = audio_beat.volume_q8;
   audio_beat_data["repeats"] = audio_beat.loop_repeats;
   audio_beat_data["tempoQ8"] = audio_beat.tempo_q8;
+  if (audio_beat.source_bpm_x100) { audio_beat_data["sourceBpmX100"] = audio_beat.source_bpm_x100; }
+  if (audio_beat_runtime_tempo_q16) { audio_beat_data["tempoQ16"] = audio_beat_runtime_tempo_q16; }
   audio_beat_data["fittedLengthMs"] = audio_beat.fitted_length_msec;
-  JsonArray events = loop["events"].to<JsonArray>();
-  for (const auto& e : loop_events) {
-    JsonObject item = events.add<JsonObject>();
-    item["page"] = (uint8_t)e.page;
-    item["pad"] = e.pad;
-    item["type"] = loop_event_type_name(e.type);
-    item["pos"] = e.pos_ms;
-    item["layer"] = e.layer;
-    item["chordFlags"] = e.chord_flags;
-    item["velocity"] = e.velocity;
+  JsonArray sections = loop["sections"].to<JsonArray>();
+  for (uint8_t section_index = 0; section_index < loop_section_count; ++section_index) {
+    const auto& section_data = loop_sections[section_index];
+    JsonObject section = sections.add<JsonObject>();
+    write_mix(section["mixer"].to<JsonObject>(), section_data.mix);
+    if (audio_beat.isValid() && section_data.audio_beat_removed) { section["audioBeatRemoved"] = true; }
+    JsonObject timing = section["timing"].to<JsonObject>();
+    timing["lengthMs"] = section_data.length_msec;
+    timing["lengthFixed"] = section_data.length_fixed;
+    timing["beatRepeat"] = section_data.beat_repeats;
+    timing["swingAmount"] = section_data.swing_amount;
+    JsonObject pattern = section["pattern"].to<JsonObject>();
+    pattern["name"] = section_data.pattern_name;
+    pattern["baseLengthMs"] = section_data.pattern_base_length_msec;
+    pattern["tempoBpmX2"] = section_data.pattern_tempo_bpm_x2;
+    pattern["tempoReferenceBpmX2"] = section_data.pattern_tempo_reference_bpm_x2;
+    pattern["tempoReferenceBaseLengthMs"] =
+      section_data.pattern_tempo_reference_base_length_msec;
+    JsonArray events = section["events"].to<JsonArray>();
+    for (const auto& e : section_data.events) {
+      JsonObject item = events.add<JsonObject>();
+      item["part"] = (uint8_t)e.page;
+      item["pad"] = e.pad;
+      item["type"] = loop_event_type_name(e.type);
+      item["pos"] = e.pos_ms;
+      item["layer"] = e.layer;
+      item["chordFlags"] = e.chord_flags;
+      item["velocity"] = e.velocity;
+      if (e.page == performance_page_t::bass && e.midi_note < 128) { item["midiNote"] = e.midi_note; }
+    }
   }
   JsonObject fx = doc["fx"].to<JsonObject>();
-  fx["pitch"] = fx_param[fx_tempo_index];
   fx["filter"] = fx_param[fx_filter_index];
   fx["gater"] = fx_param[fx_gater_index];
   fx["crusher"] = fx_param[fx_crusher_index];
@@ -31196,22 +36542,13 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
   fx["delay"] = fx_param[fx_delay_index];
   fx["target"] = fx_target_mask;
   JsonObject mixer = doc["mixer"].to<JsonObject>();
-  JsonArray mixer_volume = mixer["volume"].to<JsonArray>();
-  JsonArray mixer_mute = mixer["mute"].to<JsonArray>();
-  for (uint8_t part = 0; part < mixer_part_count; ++part) {
-    mixer_volume.add(mixer_part_volume[part]);
-    mixer_mute.add(mixer_part_muted[part]);
-  }
+  // Keep the active levels at the root for older readers.
+  write_mix(mixer, active_mix());
   JsonArray mixer_scenes = mixer["scenes"].to<JsonArray>();
   for (const auto& snapshot : mixer_snapshot) {
     JsonObject scene = mixer_scenes.add<JsonObject>();
     scene["valid"] = snapshot.valid;
-    JsonArray volume = scene["volume"].to<JsonArray>();
-    JsonArray mute = scene["mute"].to<JsonArray>();
-    for (uint8_t part = 0; part < mixer_part_count; ++part) {
-      volume.add(snapshot.volume[part]);
-      mute.add(snapshot.muted[part]);
-    }
+    write_mix(scene, snapshot.mix);
   }
   JsonObject music = doc["music"].to<JsonObject>();
   music["file"] = sampler_music_player_t::hasTrack()
@@ -31384,7 +36721,19 @@ static bool save_kit_to_storage(kp::storage_base_t& storage, const char* path)
     }
   }
 
-  return save_json_document(storage, path, doc);
+  if (doc.overflowed() || !save_json_document(storage, path, doc)) { return false; }
+  // Only publish new source paths once the WAVs AND manifest are complete.
+  if (!is_resume) {
+    for (JsonObjectConst item : samples) {
+      auto& slot = sampler_pool_t::slot[item["internalPad"].as<uint8_t>()];
+      const char* file = item["file"] | "";
+      if (!has_shared_chop_source(slot) && !source_is_backed(slot)
+       && file[0] && strlen(file) < sizeof(slot.file_path)) {
+        snprintf(slot.file_path, sizeof(slot.file_path), "%s", file);
+      }
+    }
+  }
+  return true;
 }
 
 static void restore_ktkit_slot_settings(JsonObjectConst s, sample_slot_t& slot)
@@ -31470,7 +36819,7 @@ static bool load_sample_ktkit(const char* path, bool create_rollback)
   ktkit_package_t package;
   if (!ktkit_open_validate(path, ktkit_kind_t::sampler,
                            sampler_pool_t::pool_budget_bytes, package)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (!validate_ktkit_manifest(package, doc)) { return false; }
 
   static constexpr const char* rollback_path = "/sampler/session/.kit_rollback.ktkit";
@@ -31521,6 +36870,12 @@ static bool load_sample_ktkit(const char* path, bool create_rollback)
       }
     }
     if (!ok) { break; }
+    if (builtin_id[0]) {
+      auto& slot = sampler_pool_t::slot[pad];
+      if (const char* name = s["name"].as<const char*>()) {
+        snprintf(slot.name, sizeof(slot.name), "%s", name);
+      }
+    }
     restore_ktkit_slot_settings(s, sampler_pool_t::slot[pad]);
   }
   if (ok) {
@@ -31543,7 +36898,7 @@ static bool load_beat_ktkit(const char* path, bool create_rollback)
   ktkit_package_t package;
   if (!ktkit_open_validate(path, ktkit_kind_t::beat,
                            beat_pool_t::pool_budget_bytes, package)) { return false; }
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (!validate_ktkit_manifest(package, doc)) { return false; }
   uint64_t runtime_bytes = 0;
   for (JsonObjectConst item : doc["pads"].as<JsonArrayConst>()) {
@@ -31565,13 +36920,7 @@ static bool load_beat_ktkit(const char* path, bool create_rollback)
     const uint8_t pad = item["internalPad"].as<uint8_t>();
     const char* builtin_id = item["builtinId"] | "";
     if (builtin_id[0]) {
-      const uint8_t order = pad_display_number(pad) - 1u;
-      if (const auto* source = find_builtin_beat_sound(builtin_id, order)) {
-        ok = load_builtin_beat_sound(pad, item["name"] | builtin_id, *source);
-      } else if (const auto* source = find_builtin_sample_source(builtin_id)) {
-        ok = beat_pool_t::loadWav(pad, item["name"] | builtin_id,
-                                  source->data, source->size());
-      } else { ok = false; }
+      ok = restore_builtin_beat_pad(pad, builtin_id, item["librarySample"] | false);
     } else {
       const auto* asset = ktkit_find_asset(package, item["assetId"].as<uint32_t>());
       uint8_t* pcm = reinterpret_cast<uint8_t*>(audio_pcm_alloc(asset->size));
@@ -31583,6 +36932,15 @@ static bool load_beat_ktkit(const char* path, bool create_rollback)
     }
     if (!ok) { break; }
     auto& slot = beat_pool_t::slot[pad];
+    if (builtin_id[0] && !slot.file_path[0]) {
+      snprintf(slot.file_path, sizeof(slot.file_path), "builtin:%s", builtin_id);
+    }
+    if (builtin_id[0]) {
+      if (const char* name = item["name"].as<const char*>()) {
+        snprintf(slot.name, sizeof(slot.name), "%s", name);
+      }
+    }
+    slot.builtin_beat_name = item["builtinName"] | false;
     slot.volume_q8 = item["volume"] | 256u;
     slot.pitch_q8 = item["pitch"] | 256u;
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
@@ -31633,14 +36991,45 @@ static bool load_beat_kit_file(const char* path)
 
 static bool load_project_file(const char* path)
 {
-  return load_kit_from_storage(kp::storage_sd, path);
+  const bool loaded = load_kit_from_storage(kp::storage_sd, path);
+  if (loaded) { save_sampler_groove_resume(); }
+  return loaded;
+}
+
+static bool load_project_chop_source(uint8_t pad, const char* name, const char* file,
+                                     uint32_t offset, uint32_t frames)
+{
+  kp::storage_read_stream_t stream;
+  if (!kp::storage_sd.openReadStream(file, &stream)) { return false; }
+  audio_beat_wav_stream_t info;
+  bool ok = parse_audio_beat_wav_stream(&stream, &info)
+    && info.audio_format == 1 && info.bits_per_sample == 16 && info.channels == 1
+    && info.frames <= info.sample_rate * sampler_pool_t::max_sample_sec
+    && offset < info.frames && frames >= 16 && frames <= info.frames - offset
+    && info.frames * sizeof(int16_t) <= sampler_pool_t::freeBytes();
+  int16_t* pcm = ok ? audio_pcm_alloc(info.frames * sizeof(int16_t)) : nullptr;
+  ok = pcm && kp::storage_sd.seekStream(&stream, info.data_offset);
+  for (uint32_t first = 0; ok && first < info.frames;) {
+    const uint32_t count = std::min<uint32_t>(4096, info.frames - first);
+    ok = read_audio_beat_stream_bytes(&stream, reinterpret_cast<uint8_t*>(pcm + first),
+                                      count * sizeof(int16_t));
+    first += count;
+    draw_busy_status_dots_tick();
+  }
+  kp::storage_sd.closeReadStream(&stream);
+  if (!ok || !sampler_pool_t::loadPcmOwnedPreserved(pad, name, pcm, info.frames, info.sample_rate)) {
+    free(pcm);
+    return false;
+  }
+  auto& slot = sampler_pool_t::slot[pad];
+  return sampler_pool_t::loadSharedSlice(pad, name, slot.asset, offset, frames, info.sample_rate);
 }
 
 static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path, bool allow_sd_assets)
 {
   if (!path || !storage.beginStorage()) { return false; }
   int size = storage.getFileSize(path);
-  if (size <= 0 || size > 128 * 1024) { return false; }
+  if (size <= 0 || size > 512 * 1024) { return false; }
   uint8_t* data = temp_alloc((size_t)size + 1);
   if (!data) { return false; }
   int len = storage.loadFromFileToMemory(path, data, (size_t)size);
@@ -31650,11 +37039,17 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   }
   data[len] = 0;
 
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   DeserializationError err = deserializeJson(doc, data, len);
   free(data);
   if (err) { return false; }
 
+  return apply_kit_document(doc, storage, path, allow_sd_assets);
+}
+
+static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
+                               const char* path, bool allow_sd_assets)
+{
   const bool is_resume = strcmp(path, sampler_resume_path) == 0;
   const char* document_kind = doc["kind"] | "";
   const bool sample_kit = !strcmp(document_kind, "sample-kit");
@@ -31662,7 +37057,8 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   const int document_version = doc["version"] | -1;
   if ((!sample_kit && !project)
    || (sample_kit && document_version != sample_kit_format_version)
-   || (project && document_version != project_format_version)) {
+   || (project && document_version != project_format_version
+               && document_version != legacy_project_format_version)) {
     return false;
   }
   if (sample_kit) { clear_sample_kit(); }
@@ -31711,6 +37107,8 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
     }
   };
   JsonArray samples = doc["samples"].as<JsonArray>();
+  struct loaded_chop_source_t { const char* file; sample_asset_t* asset; uint32_t rate; };
+  std::vector<loaded_chop_source_t> loaded_chop_sources;
   for (JsonObject s : samples) {
     draw_startup_loading_frame(is_resume ? "RESTORING SOUNDS" : "LOADING SOUNDS");
     int pad = s["internalPad"] | -1;
@@ -31721,6 +37119,11 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
         const auto* builtin_source = find_builtin_sample_source(
           builtin_sample_name(file));
         auto& slot = sampler_pool_t::slot[pad];
+        if (path[0]) {
+          if (const char* name = s["name"].as<const char*>()) {
+            snprintf(slot.name, sizeof(slot.name), "%s", name);
+          }
+        }
         slot.start_frame = std::min<uint32_t>((uint32_t)(s["start"] | 0), slot.frames);
         slot.end_frame = std::min<uint32_t>((uint32_t)(s["end"] | slot.frames), slot.frames);
         slot.volume_q8 = s["volume"] | 256;
@@ -31742,7 +37145,7 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
                                                      slot.frames ? slot.frames - 1 : 0);
         load_chop_metadata(s, slot);
         restore_synth_settings((uint8_t)pad, slot, s, builtin_source);
-      }
+      } else if (!path[0]) { return false; }
       continue;
     }
     // 起動時のresume復元ではSDを一切開かない。外部キットはメニューから
@@ -31752,14 +37155,45 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
       continue;
     }
     if (!kp::storage_sd.beginStorage()) { continue; }
-    int audio_size = kp::storage_sd.getFileSize(file);
-    if (audio_size <= 4 || audio_size > 3200 * 1024) { continue; }
-    uint8_t* audio_data = temp_alloc((size_t)audio_size);
-    if (!audio_data) { continue; }
-    int audio_len = kp::storage_sd.loadFromFileToMemory(file, audio_data, (size_t)audio_size);
-    if (audio_len > 4 && load_audio_memory_to_pad((uint8_t)pad, file, s["name"] | "", audio_data, audio_len)) {
+    const char* name = s["name"] | "";
+    bool loaded = false;
+    if (!s["sliceFrames"].isNull()) {
+      const uint32_t offset = s["assetOffsetFrames"] | UINT32_MAX;
+      const uint32_t frames = s["sliceFrames"] | 0u;
+      const auto prior = std::find_if(loaded_chop_sources.begin(), loaded_chop_sources.end(),
+        [file](const auto& asset) { return asset.asset->isValid() && strcmp(asset.file, file) == 0; });
+      if (prior != loaded_chop_sources.end()) {
+        if (offset < prior->asset->frames && frames <= prior->asset->frames - offset) {
+          loaded = sampler_pool_t::loadSharedSlice((uint8_t)pad, name, prior->asset, offset, frames, prior->rate);
+        }
+      } else if (load_project_chop_source((uint8_t)pad, name, file, offset, frames)) {
+        auto& slot = sampler_pool_t::slot[pad];
+        loaded_chop_sources.push_back({file, slot.asset, slot.sample_rate});
+        if (is_resume) {
+          const uint16_t id = s["chopSessionId"] | 0u;
+          char expected[80];
+          snprintf(expected, sizeof(expected), "%s/chop%02u.wav", sampler_session_dir, (unsigned)id);
+          if (id && strcmp(expected, file) == 0) { slot.asset->chop_session_id = id; }
+        }
+        loaded = true;
+      }
+      if (!loaded) { skipped_sd_assets = true; }
+    } else {
+      const int audio_size = kp::storage_sd.getFileSize(file);
+      if (audio_size <= 4 || audio_size > 3200 * 1024) { continue; }
+      uint8_t* audio_data = temp_alloc((size_t)audio_size);
+      if (!audio_data) { continue; }
+      const int audio_len = kp::storage_sd.loadFromFileToMemory(file, audio_data, (size_t)audio_size);
+      loaded = audio_len > 4
+        && load_audio_memory_to_pad((uint8_t)pad, file, name, audio_data, audio_len);
+      free(audio_data);
+    }
+    if (loaded) {
       auto& slot = sampler_pool_t::slot[pad];
       snprintf(slot.file_path, sizeof(slot.file_path), "%s", file);
+      if (const char* stored_name = s["name"].as<const char*>()) {
+        snprintf(slot.name, sizeof(slot.name), "%s", stored_name);
+      }
       slot.start_frame = std::min<uint32_t>((uint32_t)(s["start"] | 0), slot.frames);
       slot.end_frame = std::min<uint32_t>((uint32_t)(s["end"] | slot.frames), slot.frames);
       slot.volume_q8 = s["volume"] | 256;
@@ -31782,7 +37216,6 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
       load_chop_metadata(s, slot);
       restore_synth_settings((uint8_t)pad, slot, s, nullptr);
     }
-    free(audio_data);
   }
 
   JsonObject sampler = doc["sampler"].as<JsonObject>();
@@ -31827,15 +37260,8 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
       if (pad < 0 || pad >= (int)def::pad::pad_count || !file[0]) { continue; }
       bool loaded = false;
       if (!strncmp(file, "builtin:", 8)) {
-        const char* name = builtin_sample_name(file);
-        if (const auto* beat_source = find_builtin_beat_sound(
-              name, pad_display_number((uint8_t)pad) - 1u)) {
-          loaded = load_builtin_beat_sound((uint8_t)pad, item["name"] | name,
-                                           *beat_source);
-        } else if (const auto* source = find_builtin_sample_source(name)) {
-          loaded = beat_pool_t::loadWav((uint8_t)pad, item["name"] | name,
-                                        source->data, source->size());
-        }
+        loaded = restore_builtin_beat_pad((uint8_t)pad, builtin_sample_name(file),
+                                          item["librarySample"] | false);
       } else if (allow_sd_assets && kp::storage_sd.beginStorage()) {
         const int audio_size = kp::storage_sd.getFileSize(file);
         if (audio_size > 4 && audio_size <= 3200 * 1024) {
@@ -31852,9 +37278,25 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
       } else {
         skipped_sd_assets = true;
       }
+      if (!loaded && !path[0]) { return false; }
       if (loaded) {
         auto& slot = beat_pool_t::slot[pad];
-        snprintf(slot.file_path, sizeof(slot.file_path), "%s", file);
+        if (!slot.file_path[0]) { snprintf(slot.file_path, sizeof(slot.file_path), "%s", file); }
+        if (path[0] && !strncmp(file, "builtin:", 8)) {
+          if (const char* name = item["name"].as<const char*>()) {
+            snprintf(slot.name, sizeof(slot.name), "%s", name);
+          }
+        }
+        slot.builtin_beat_name = item["builtinName"] | false;
+        // Older Resume files saved imported names in a 24-byte field.
+        // Recover the original basename where the saved source still has it.
+        if (is_resume && !(doc["padNamesExact"] | false) && !beat_name_is_builtin(slot)) {
+          const char* basename = strrchr(file, '/');
+          basename = basename ? basename + 1 : file;
+          if (slot.name[0] && strncmp(basename, slot.name, strlen(slot.name)) == 0) {
+            snprintf(slot.name, sizeof(slot.name), "%s", basename);
+          }
+        }
         slot.volume_q8 = item["volume"] | 256;
         slot.pitch_q8 = item["pitch"] | 256;
         slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
@@ -31873,6 +37315,10 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   }
 
   JsonObject loop = doc["loop"].as<JsonObject>();
+  reset_part_pattern_inputs();
+  bass_free = loop["bassFree"] | true;
+  melody_free = loop["melodyFree"] | true;
+  chord_free = loop["chordFree"] | true;
   JsonObject audio_beat_data = loop["background"].as<JsonObject>();
   const char* audio_beat_file = audio_beat_data["file"] | "";
   const bool explicit_audio_beat = !strcmp(beat_format_name, "audio");
@@ -31880,7 +37326,8 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
     if (find_builtin_audio_beat(audio_beat_file)) {
       load_builtin_audio_beat(audio_beat_file);
     } else if (allow_sd_assets) {
-      load_audio_beat_file(audio_beat_file, audio_beat_data["name"] | "Audio Beat");
+      load_audio_beat_file(audio_beat_file, audio_beat_data["name"] | "Audio Beat",
+                           audio_beat_data["autoTrimLoop"] | false);
     } else {
       skipped_sd_assets = true;
     }
@@ -31890,7 +37337,10 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
     audio_beat.loop_repeats = repeats <= 1 ? 1 : (repeats <= 2 ? 2 : 4);
     audio_beat.tempo_q8 = std::clamp<uint16_t>(audio_beat_data["tempoQ8"] | 256u,
                                                      32u, 2048u);
-    audio_beat_runtime_tempo_q16 = 0;
+    const uint16_t bpm = audio_beat_data["sourceBpmX100"] | audio_beat.source_bpm_x100;
+    audio_beat.source_bpm_x100 = bpm >= 2000 && bpm <= 48000 ? bpm : 0;
+    const uint32_t tempo_q16 = audio_beat_data["tempoQ16"] | 0u;
+    audio_beat_runtime_tempo_q16 = tempo_q16 >= 8192u && tempo_q16 <= 524288u ? tempo_q16 : 0u;
     audio_beat.fitted_length_msec = audio_beat_data["fittedLengthMs"] | 0u;
     beat_format = beat_format_t::audio;
     snprintf(beat_name, sizeof(beat_name), "%s", beat["name"] | (audio_beat_data["name"] | "AUDIO BEAT"));
@@ -31917,31 +37367,116 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   uint16_t max_layer = 0;
   {
     loop_events_guard_t guard;
-    loop_events.clear();
-    for (JsonObject item : loop["events"].as<JsonArray>()) {
-      loop_event_t e;
-      uint8_t page = item["page"] | (uint8_t)performance_page_t::sample;
-      if (page >= (uint8_t)performance_page_t::max) { page = (uint8_t)performance_page_t::sample; }
-      e.page = (performance_page_t)page;
-      e.pad = item["pad"] | 0;
-      e.type = parse_loop_event_type(item["type"] | "on");
-      e.pos_ms = (item["pos"] | 0) % std::max<uint32_t>(1, loop_length_msec);
-      e.layer = item["layer"] | 0;
-      e.chord_flags = item["chordFlags"] | 0;
-      e.velocity = sanitize_beat_velocity((uint8_t)std::clamp<int>(
-        item["velocity"] | (int)beat_velocity_default, 1, beat_velocity_max));
-      if (e.pad < def::pad::pad_count
-       && !(beat_format == beat_format_t::audio && e.page == performance_page_t::drum)) {
-        loop_events.push_back(e);
-        if (max_layer < e.layer) { max_layer = e.layer; }
+    for (auto& section : loop_sections) { section = loop_section_data_t{}; }
+    loop_section_count = 1;
+    current_loop_section = 0;
+    auto load_events = [&](JsonArray source, std::vector<loop_event_t>& destination,
+                           bool legacy_part_name, uint32_t section_length_msec) {
+      destination.clear();
+      destination.reserve(loop_event_max);
+      section_length_msec = std::max<uint32_t>(1, section_length_msec);
+      for (JsonObject item : source) {
+        if (destination.size() >= loop_event_max) { break; }
+        loop_event_t e;
+        uint8_t part = legacy_part_name
+          ? (item["page"] | (uint8_t)performance_page_t::sample)
+          : (item["part"] | (item["page"] | (uint8_t)performance_page_t::sample));
+        if (part >= (uint8_t)performance_page_t::max) {
+          part = (uint8_t)performance_page_t::sample;
+        }
+        e.page = (performance_page_t)part;
+        e.pad = item["pad"] | 0;
+        e.type = parse_loop_event_type(item["type"] | "on");
+        e.pos_ms = (item["pos"] | 0) % section_length_msec;
+        e.layer = item["layer"] | 0;
+        e.chord_flags = item["chordFlags"] | 0;
+        const int midi_note = item["midiNote"] | -1;
+        if (e.page == performance_page_t::bass && midi_note >= 0 && midi_note < 128) {
+          e.midi_note = (uint8_t)midi_note;
+        }
+        e.velocity = sanitize_beat_velocity((uint8_t)std::clamp<int>(
+          item["velocity"] | (int)beat_velocity_default, 1, beat_velocity_max));
+        if (e.pad < def::pad::pad_count
+         && !(beat_format == beat_format_t::audio && e.page == performance_page_t::drum)) {
+          destination.push_back(e);
+          max_layer = std::max<uint16_t>(max_layer, e.layer);
+        }
       }
+      migrate_imported_bass_events(destination);
+    };
+
+    const auto legacy_mix = read_mix(doc["mixer"].as<JsonObjectConst>());
+    JsonArray stored_sections = loop["sections"].as<JsonArray>();
+    if (document_version >= project_format_version && !stored_sections.isNull()
+     && stored_sections.size() != 0) {
+      loop_section_count = std::min<uint8_t>(loop_section_max, stored_sections.size());
+      for (uint8_t section_index = 0;
+           section_index < loop_section_count;
+           ++section_index) {
+        JsonObject stored_section = stored_sections[section_index].as<JsonObject>();
+        JsonObject timing = stored_section["timing"].as<JsonObject>();
+        JsonObject pattern = stored_section["pattern"].as<JsonObject>();
+        auto& section_data = loop_sections[section_index];
+        section_data.audio_beat_removed = audio_beat.isValid() && (stored_section["audioBeatRemoved"] | false);
+        section_data.mix = read_mix(stored_section["mixer"].as<JsonObjectConst>(), legacy_mix);
+        section_data.length_msec = timing["lengthMs"] | loop_length_msec;
+        section_data.length_fixed = timing["lengthFixed"] | loop_length_fixed;
+        const uint8_t section_repeats = timing["beatRepeat"] | audio_beat.loop_repeats;
+        section_data.beat_repeats = section_repeats <= 1 ? 1
+                                  : section_repeats <= 2 ? 2 : 4;
+        section_data.swing_amount = quantized_swing_amount(
+          timing["swingAmount"] | loop_swing_amount);
+        snprintf(section_data.pattern_name, sizeof(section_data.pattern_name), "%s",
+                 pattern["name"] | "");
+        section_data.pattern_base_length_msec = pattern["baseLengthMs"] | 0u;
+        section_data.pattern_tempo_bpm_x2 = pattern["tempoBpmX2"] | 0u;
+        section_data.pattern_tempo_reference_bpm_x2 =
+          pattern["tempoReferenceBpmX2"] | 0u;
+        section_data.pattern_tempo_reference_base_length_msec =
+          pattern["tempoReferenceBaseLengthMs"] | 0u;
+        load_events(stored_section["events"].as<JsonArray>(),
+                    section_data.events, false, section_data.length_msec);
+      }
+      const uint8_t restored_section = loop["activeSection"] | 0u;
+      current_loop_section = restored_section < loop_section_count
+        ? restored_section : 0;
+    } else {
+      // v10 Project/Resume: the former single event list and root Beat
+      // metadata become S1 without changing event semantics. The legacy
+      // event key "page" identifies a Performance Part, not a Loop Section.
+      auto& section_data = loop_sections[0];
+      section_data.mix = legacy_mix;
+      snprintf(section_data.pattern_name, sizeof(section_data.pattern_name), "%s", beat_name);
+      section_data.pattern_base_length_msec = beat_pattern_base_length_msec;
+      section_data.pattern_tempo_bpm_x2 = beat_tempo_bpm_x2;
+      section_data.pattern_tempo_reference_bpm_x2 = beat_tempo_reference_bpm_x2;
+      section_data.pattern_tempo_reference_base_length_msec =
+        beat_tempo_reference_base_length_msec;
+      section_data.length_msec = loop_length_msec;
+      section_data.length_fixed = loop_length_fixed;
+      section_data.beat_repeats = audio_beat.loop_repeats;
+      section_data.swing_amount = loop_swing_amount;
+      load_events(loop["events"].as<JsonArray>(), section_data.events, true,
+                  section_data.length_msec);
     }
-    normalize_synth_note_off_positions_unlocked(loop_length_msec);
+    for (uint8_t section_index = 0;
+         section_index < loop_section_count;
+         ++section_index) {
+      current_loop_section = section_index;
+      normalize_synth_note_off_positions_unlocked(
+        std::max<uint32_t>(1, loop_sections[section_index].length_msec));
+    }
+    const uint8_t restored_section = document_version >= project_format_version
+      ? (uint8_t)(loop["activeSection"] | 0u) : 0u;
+    current_loop_section = restored_section < loop_section_count
+      ? restored_section : 0;
   }
-  loop_layer_seq = max_layer + 1;
+  restore_active_loop_section_pattern_metadata();
+  loop_layer_seq = max_layer == UINT16_MAX ? 1 : max_layer + 1;
+  pending_loop_section = -1;
+  pending_loop_section_delete = -1;
   loop_playing = false;
   loop_prev_pos_ms = 0;
-  fx_param[fx_tempo_index] = doc["fx"]["pitch"] | fx_param[fx_tempo_index];
   fx_param[fx_filter_index] = doc["fx"]["filter"] | fx_param[fx_filter_index];
   fx_param[fx_gater_index] = (int8_t)std::clamp<int>(
     doc["fx"]["gater"] | (int)fx_param[fx_gater_index], 0, 100);
@@ -31956,37 +37491,7 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
   if (fx_target_mask == 0) { fx_target_mask = sampler_audio_t::fx_target_live; }
   fx_target_pending_mask = 0;
   sampler_audio_t::setFxTargetMask(fx_target_mask);
-  std::fill(mixer_part_volume, mixer_part_volume + mixer_part_count, 100);
-  std::fill(mixer_part_muted, mixer_part_muted + mixer_part_count, false);
-  for (auto& snapshot : mixer_snapshot) { snapshot = mixer_snapshot_t{}; }
-  JsonObject mixer = doc["mixer"].as<JsonObject>();
-  if (!mixer.isNull()) {
-    JsonArray volume = mixer["volume"].as<JsonArray>();
-    JsonArray mute = mixer["mute"].as<JsonArray>();
-    for (uint8_t part = 0; part < mixer_part_count; ++part) {
-      if (part < volume.size()) {
-        mixer_part_volume[part] = std::min<int>(100, volume[part] | 100);
-      }
-      if (part < mute.size()) { mixer_part_muted[part] = mute[part] | false; }
-    }
-    JsonArray scenes = mixer["scenes"].as<JsonArray>();
-    for (uint8_t index = 0; index < 4 && index < scenes.size(); ++index) {
-      JsonObject scene = scenes[index].as<JsonObject>();
-      mixer_snapshot[index].valid = scene["valid"] | false;
-      JsonArray scene_volume = scene["volume"].as<JsonArray>();
-      JsonArray scene_mute = scene["mute"].as<JsonArray>();
-      for (uint8_t part = 0; part < mixer_part_count; ++part) {
-        if (part < scene_volume.size()) {
-          mixer_snapshot[index].volume[part] = std::min<int>(100, scene_volume[part] | 100);
-        }
-        if (part < scene_mute.size()) {
-          mixer_snapshot[index].muted[part] = scene_mute[part] | false;
-        }
-      }
-    }
-  }
-  mixer_pending_snapshot = -1;
-  mixer_applied_snapshot = -1;
+  load_project_mixes(doc["mixer"].as<JsonObjectConst>());
   mixer_active = false;
   mixer_held_part = -1;
   JsonObject music = doc["music"].as<JsonObject>();
@@ -32124,6 +37629,7 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
       }
     }
     if (!loaded) {
+      if (!path[0]) { skipped_sd_assets = true; }
       settings.source = synth_tone_source_t::general_midi;
       return;
     }
@@ -32193,45 +37699,35 @@ static bool load_kit_from_storage(kp::storage_base_t& storage, const char* path,
     for (JsonObject assign : doc["midiAssign"].as<JsonArray>()) {
       int note = assign["note"] | -1;
       int target = assign["target"] | (int)midi_assign_target_t::none;
-      if (note >= 0 && note < 128
-       && target >= (int)midi_assign_target_t::pad_base
-       && target < (int)midi_assign_target_t::fn_base + 3) {
+      if (note >= 0 && note < 128 && midi_assign_target_valid(target)) {
         midi_note_assign[note] = target;
       }
     }
     for (JsonObject assign : doc["midiCcAssign"].as<JsonArray>()) {
       int controller = assign["cc"] | -1;
       int target = assign["target"] | (int)midi_assign_target_t::none;
-      if (controller >= 0 && controller < 128
-       && target >= (int)midi_assign_target_t::pad_base
-       && target < (int)midi_assign_target_t::fn_base + 3) {
+      if (controller >= 0 && controller < 128 && midi_assign_target_valid(target)) {
         midi_cc_assign[controller] = target;
       }
     }
     for (JsonObject assign : doc["externalAssign"].as<JsonArray>()) {
       int button = assign["button"] | -1;
       int target = assign["target"] | (int)midi_assign_target_t::none;
-      if (button >= 0 && button < 32
-       && target >= (int)midi_assign_target_t::pad_base
-       && target < (int)midi_assign_target_t::fn_base + 3) {
+      if (button >= 0 && button < 32 && midi_assign_target_valid(target)) {
         external_button_assign[button] = target;
       }
     }
     for (JsonObject assign : doc["usbKeyboardAssign"].as<JsonArray>()) {
       int key = assign["key"] | -1;
       int target = assign["target"] | (int)midi_assign_target_t::none;
-      if (key >= 0 && key < 256
-       && target >= (int)midi_assign_target_t::pad_base
-       && target < (int)midi_assign_target_t::fn_base + 3) {
+      if (key >= 0 && key < 256 && midi_assign_target_valid(target)) {
         usb_keyboard_assign[key] = target;
       }
     }
     for (JsonObject assign : doc["usbGamepadAssign"].as<JsonArray>()) {
       int code = assign["code"] | -1;
       int target = assign["target"] | (int)midi_assign_target_t::none;
-      if (code >= 0 && code < 256
-       && target >= (int)midi_assign_target_t::pad_base
-       && target < (int)midi_assign_target_t::fn_base + 3) {
+      if (code >= 0 && code < 256 && midi_assign_target_valid(target)) {
         usb_gamepad_assign[code] = target;
       }
     }
@@ -32310,10 +37806,11 @@ static bool load_resume_kit(void)
   return load_kit_from_storage(kp::storage_littlefs, sampler_resume_path, true);
 }
 
-static void save_resume_kit(void)
+static bool save_resume_kit(void)
 {
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   clear_menu_preview();
 #if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
@@ -32327,12 +37824,14 @@ static void save_resume_kit(void)
     M5.delay(3);
   }
 #endif
-  save_kit_to_storage(kp::storage_littlefs, sampler_resume_path);
+  const bool saved = save_kit_to_storage(kp::storage_littlefs, sampler_resume_path);
+  save_sampler_groove_resume();
 #if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
   if (!amy_was_paused) {
     sampler_amy_engine::setRadioConnectionPaused(false);
   }
 #endif
+  return saved;
 }
 
 //-------------------------------------------------------------------------
@@ -32356,6 +37855,9 @@ static bool sampler_web_audio_path_is_in(const char* path, const char* directory
        || (strcmp(directory, sampler_sd_folders[0]) == 0
         && has_lower_suffix(path, ".ktsynth")));
 }
+
+#include "sampler_web_beat_preview.inl"
+static void stop_web_beat_preview() { web_beat::stop(); }
 
 static bool sampler_web_kit_path_is_in(const char* path)
 {
@@ -32404,6 +37906,7 @@ static void service_sampler_web_storage_stop(void)
 {
   if (!sampler_web_storage_stop_requested) { return; }
   sampler_web_storage_stop_requested = false;
+  stop_web_beat_preview();
   stop_all_audio();
   bool ok = true;
   if (sampler_web_storage_remount_requested) {
@@ -32426,11 +37929,28 @@ static void service_sampler_web_storage_stop(void)
   sampler_web_storage_stop_done = true;
 }
 
-bool sampler_web_export_state(std::string& out)
+uint32_t sampler_web_beat_request() { return completed_beat_request.load(); }
+uint32_t sampler_web_kit_status() { return sampler_web_kit_revision.load(); }
+bool sampler_web_kit_in_progress() { return sampler_web_kit_busy.load(); }
+
+bool sampler_web_export_state(sampler_web_json_t& out)
 {
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   doc["version"] = 1;
+  doc["midiFileSettings"] = true;
+  doc["midiBeatMapping"] = true;
+  doc["midiBeatPreview"] = true;
+  doc["audioBeatPreview"] = true;
+  doc["autoTrimLoop"] = true;
+  doc["midiBassPattern"] = true;
+  doc["midiArpPattern"] = true;
+  doc["midiBeatRange"] = true;
+  doc["renamePad"] = true;
+  doc["libraryImport"] = 1;
+  doc["projectFormat"] = project_format_version;
+  doc["beatLoadError"] = sampler_web_beat_load_error;
   doc["commandRevision"] = sampler_web_command_revision;
+  doc["tapPreview"] = true;
   doc["sampleRate"] = sampler_audio_t::sample_rate;
   doc["synthBackend"] = firmware_synth_backend_label;
   JsonObject folders = doc["folders"].to<JsonObject>();
@@ -32441,12 +37961,22 @@ bool sampler_web_export_state(std::string& out)
   folders["music"] = sampler_music_dir;
   JsonObject project = doc["project"].to<JsonObject>();
   project["file"] = current_project_path;
+  JsonObject kit = doc["kit"].to<JsonObject>();
+  kit["sampleFile"] = current_kit_path;
+  kit["beatFile"] = current_beat_kit_path;
+  kit["revision"] = sampler_web_kit_status();
+  kit["compactStatus"] = true;
+  kit["error"] = sampler_web_kit_error;
   JsonArray builtin_samples_json = doc["builtinSamples"].to<JsonArray>();
   for (const auto& source : builtin_samples) {
     JsonObject item = builtin_samples_json.add<JsonObject>();
     item["name"] = source.name;
     item["file"] = std::string("builtin:") + source.name;
+    if (source.drum_filename) { item["beatName"] = builtin_drum_display_name(source); }
     item["category"] = sample_category_name(source.category);
+    if (source.beat_anchor_ms >= 0) {
+      item["beatAnchorMs"] = source.beat_anchor_ms;
+    }
     if (source.hasSynthPreset()) {
       item["baseNote"] = source.base_note;
       item["loopStartMs"] = source.synth_loop_start_ms;
@@ -32465,10 +37995,12 @@ bool sampler_web_export_state(std::string& out)
     builtin_bgm["file"] = std::string("builtin:") + source.file;
   }
   JsonArray builtin_patterns_json = doc["builtinBeatPatterns"].to<JsonArray>();
-  for (const auto& pattern : builtin_beat_patterns) {
+  for (const auto& pattern : beat_catalog) {
+    if (!pattern.available()) { continue; }
     JsonObject item = builtin_patterns_json.add<JsonObject>();
-    item["name"] = pattern.token;
-    item["file"] = std::string("pattern:") + pattern.token;
+    item["name"] = pattern.name;
+    item["file"] = std::string("pattern:") + (pattern.midi
+      ? pattern.name : builtin_beat_patterns[pattern.legacy].token);
   }
   JsonArray pads_json = doc["pads"].to<JsonArray>();
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
@@ -32521,6 +38053,11 @@ bool sampler_web_export_state(std::string& out)
   loop["swingPercent"] = legacy_swing_percent_from_amount(loop_swing_amount);
   loop["noteOffGridIndex"] = loop_note_off_quantize_option_index;
   loop["playing"] = loop_playing;
+  loop["sectionCount"] = loop_section_count;
+  loop["activeSection"] = current_loop_section;
+  if (pending_loop_section >= 0) {
+    loop["pendingSection"] = pending_loop_section;
+  }
   JsonObject beat = doc["beat"].to<JsonObject>();
   beat["format"] = beat_format == beat_format_t::audio ? "audio"
                  : beat_format == beat_format_t::pattern ? "pattern" : "none";
@@ -32528,17 +38065,31 @@ bool sampler_web_export_state(std::string& out)
   beat["name"] = beat_name;
   beat["volume"] = beat_volume;
   beat["tempoBpmX2"] = beat_tempo_bpm_x2;
+  beat["padRevision"] = sampler_web_beat_pad_revision;
+  beat["padError"] = sampler_web_beat_pad_error;
+  JsonArray beat_pads = beat["pads"].to<JsonArray>();
+  for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+    const auto& slot = beat_pool_t::slot[pad];
+    JsonObject item = beat_pads.add<JsonObject>();
+    item["pad"] = pad;
+    item["label"] = pad_display_number(pad);
+    item["name"] = slot.name;
+    item["frames"] = slot.frames;
+  }
   JsonObject audio_beat_data = loop["background"].to<JsonObject>();
   audio_beat_data["name"] = audio_beat.name;
   audio_beat_data["file"] = audio_beat.file_path;
   audio_beat_data["volume"] = audio_beat.volume_q8;
   audio_beat_data["frames"] = audio_beat.frames;
   audio_beat_data["sampleRate"] = audio_beat.sample_rate;
+  if (audio_beat.source_bpm_x100) { audio_beat_data["sourceBpmX100"] = audio_beat.source_bpm_x100; }
   audio_beat_data["tempoQ8"] = audio_beat.tempo_q8;
   audio_beat_data["fittedLengthMs"] = audio_beat.fitted_length_msec;
   JsonArray events = loop["events"].to<JsonArray>();
   for (const auto& e : loop_events) {
     JsonObject item = events.add<JsonObject>();
+    // `page` remains for the existing browser editor; it means Performance
+    // Part. Project v11 uses the unambiguous `part` key inside loop.sections[].
     item["page"] = (uint8_t)e.page;
     item["pad"] = e.pad;
     item["type"] = loop_event_type_name(e.type);
@@ -32546,8 +38097,49 @@ bool sampler_web_export_state(std::string& out)
     item["layer"] = e.layer;
     item["chordFlags"] = e.chord_flags;
     item["velocity"] = e.velocity;
+    if (e.page == performance_page_t::bass && e.midi_note < 128) { item["midiNote"] = e.midi_note; }
   }
+  if (doc.overflowed()) { return false; }
+  const size_t size = measureJson(doc);
+  out.reset(reinterpret_cast<char*>(temp_alloc(size + 1)));
+  return out && serializeJson(doc, out.get(), size + 1) == size;
+}
+
+bool sampler_web_export_preview_state(std::string& out)
+{
+  const uint32_t result = web_preview_result.load();
+  JsonDocument doc(&sampler_json_allocator);
+  doc["id"] = result >> 2;
+  doc["started"] = (result & 2u) != 0;
+  doc["playing"] = (result & 1u) != 0 && sampler_audio_t::isPlaying(menu_preview_voice);
   serializeJson(doc, out);
+  return true;
+}
+
+static bool start_web_pad_preview(const sample_slot_t& slot, bool beat)
+{
+  if (!slot.isValid() || !slot.sample_rate) { return false; }
+  const auto view = sample_playback_view(slot);
+  const uint32_t frames = std::min(view.frames, slot.sample_rate * 2u);
+  if (!frames) { return false; }
+  // Keep the preview independent of a Pad assignment changing during playback.
+  auto* pcm = (int16_t*)audio_pcm_alloc((size_t)frames * sizeof(int16_t));
+  if (!pcm) { return false; }
+  const uint32_t start = slot.reverse ? view.frames - frames : 0;
+  memcpy(pcm, view.pcm + start, (size_t)frames * sizeof(int16_t));
+  menu_preview_pcm = pcm;
+  if (!sampler_audio_t::play(menu_preview_voice, pcm, frames, slot.sample_rate,
+                            false, slot.reverse, slot.volume_q8,
+                            beat ? slot.pitch_q8 : view.pitch,
+                            slot.reverse ? frames - 1 : 0)) {
+    clear_menu_preview();
+    return false;
+  }
+  if (!beat) {
+    sampler_audio_t::setVoicePitchScaleQ12(menu_preview_voice, sample_synth_pitch_scale_q12(slot));
+  }
+  synth_menu_preview_sample_active = true;
+  synth_menu_preview_stop_msec = M5.millis() + 2000;
   return true;
 }
 
@@ -32584,17 +38176,86 @@ static void service_sampler_web_command(void)
   // Publish one completion revision on every exit path so the browser can
   // wait for long Project saves without guessing a fixed delay.
   struct command_revision_guard_t {
+    uint32_t beat_request = 0;
     ~command_revision_guard_t() {
       sampler_web_command_revision = sampler_web_command_revision + 1;
+      if (beat_request) completed_beat_request.store(beat_request);
     }
   } command_revision_guard;
 
-  JsonDocument doc;
+  JsonDocument doc(&sampler_json_allocator);
   if (deserializeJson(doc, command)) { return; }
   const char* action = doc["action"] | "";
+  const bool beat_target = strcmp(doc["target"] | "", "beat") == 0;
+  const uint32_t preview_id = (doc["previewId"] | 0u) & 0x3fffffffu;
+  if (strcmp(action,"stopBeatPreview") == 0) {
+    if (preview_id && web_beat::id.load() == preview_id) stop_web_beat_preview();
+    return;
+  }
+  if (strcmp(action,"inspectAudioBeat") == 0 || strcmp(action,"previewAudioBeat") == 0) {
+    if (web_beat::phase.load() != web_beat::phase_t::ready) clear_menu_preview();
+    if (preview_id) web_beat::open(doc["file"] | "", preview_id, strcmp(action,"previewAudioBeat") == 0,
+                                    doc["autoTrimLoop"] | true);
+    return;
+  }
+  if (web_beat::phase.load() != web_beat::phase_t::idle) stop_web_beat_preview();
+  auto read_midi_selection = [&](midi_beat_selection_t& options) {
+    const int bars = doc["bars"] | 0;
+    const int start = doc["startBar"] | 1;
+    options.drum_track = doc["drumTrack"] | -1;
+    options.drum_channel = doc["drumChannel"] | -1;
+    options.bass_track = doc["bassTrack"] | -1;
+    options.melody_track = doc["melodyTrack"] | -1;
+    options.melody_channel = doc["melodyChannel"] | -1;
+    options.chord_track = doc["chordTrack"] | -1;
+    options.chord_channel = doc["chordChannel"] | -1;
+    auto valid_arp = [&](int track, int channel) {
+      if (track == -1 && channel == -1) { return true; }
+      return bars && track >= 0 && track < 65535 && channel >= 0 && channel < 16
+          && !(track == options.drum_track && channel == options.drum_channel);
+    };
+    if (!valid_arp(options.melody_track, options.melody_channel)
+     || !valid_arp(options.chord_track, options.chord_channel)) { return false; }
+    if ((bars != 0 && bars != 1 && bars != 2 && bars != 4)
+     || start < 1 || start > 65535 || options.drum_track < -1 || options.bass_track < -1
+     || options.drum_channel < -1 || options.drum_channel > 15) { return false; }
+    options.bars = (uint8_t)bars;
+    options.start_bar = (uint32_t)start;
+    return true;
+  };
+  if (strcmp(action, "previewMidiBeat") == 0) {
+    const char* path = doc["file"] | "";
+    const int start_note = doc["startNote"] | 0;
+    const int bass_channel = doc["bassChannel"] | -1;
+    midi_beat_selection_t selection;
+    const bool valid = read_midi_selection(selection) && sampler_web_path_is_in(path, "/sampler/loops", "")
+      && (has_lower_suffix(path, ".mid") || has_lower_suffix(path, ".midi"))
+      && std::find(std::begin(midi_beat_start_notes), std::end(midi_beat_start_notes),
+                   start_note) != std::end(midi_beat_start_notes)
+      && bass_channel >= -2 && bass_channel < 16 && (bass_channel != 9 || selection.bass_track >= 0);
+    clear_menu_preview();
+    const bool started = valid && play_menu_pattern_preview(path, (uint8_t)start_note, bass_channel, true, selection);
+    web_preview_result.store((preview_id << 2) | (started ? 3u : 0u));
+    return;
+  }
+  if (strcmp(action, "previewPad") == 0 || strcmp(action, "stopFilePreview") == 0) {
+    clear_menu_preview();
+    bool started = false;
+    if (strcmp(action, "previewPad") == 0) {
+      const int pad = doc["pad"] | -1;
+      if (pad >= 0 && pad < def::pad::pad_count && (!beat_target || beat_format == beat_format_t::pattern)) {
+        started = start_web_pad_preview(beat_target ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad], beat_target);
+      }
+    }
+    web_preview_result.store((preview_id << 2) | (started ? 3u : 0u));
+    return;
+  }
   if (strcmp(action, "playPad") == 0) {
     int pad = doc["pad"] | -1;
-    if (pad >= 0 && pad < def::pad::pad_count) { trigger_pad(pad); }
+    if (pad >= 0 && pad < def::pad::pad_count) {
+      if (beat_target) { trigger_beat_pad((uint8_t)pad, false); }
+      else { trigger_pad(pad); }
+    }
     return;
   }
   if (strcmp(action, "stopAudio") == 0) {
@@ -32610,14 +38271,16 @@ static void service_sampler_web_command(void)
     return;
   }
   if (strcmp(action, "previewWav") == 0) {
+    if (preview_id) { clear_menu_preview(); }
     const char* path = doc["file"] | "";
+    bool started = false;
     if (strncmp(path, "builtin:", 8) == 0) {
       if (const auto* audio_beat_data = find_builtin_audio_beat(path)) {
         clear_menu_preview();
-        decode_menu_wav_preview(audio_beat_data->source.data, audio_beat_data->source.size(),
+        started = decode_menu_wav_preview(audio_beat_data->source.data, audio_beat_data->source.size(),
                                 std::clamp<uint32_t>(doc["maxMs"] | 2000, 250, 2000));
       } else {
-        play_menu_builtin_preview(path, std::clamp<uint32_t>(doc["maxMs"] | 2000, 250, 2000));
+        started = play_menu_builtin_preview(path, std::clamp<uint32_t>(doc["maxMs"] | 2000, 250, 2000));
       }
     } else if (sampler_web_audio_path_is_in(path, "/sampler/samples")
      || sampler_web_audio_path_is_in(path, "/sampler/loops")) {
@@ -32634,9 +38297,10 @@ static void service_sampler_web_command(void)
           synth_menu_preview_stop_msec = 0;
         }
       } else {
-        play_menu_audio_preview(path, max_ms);
+        started = play_menu_audio_preview(path, max_ms);
       }
     }
+    if (preview_id) { web_preview_result.store((preview_id << 2) | (started ? 3u : 0u)); }
     return;
   }
   if (strcmp(action, "previewBeat") == 0 || strcmp(action, "playBgm") == 0) {
@@ -32673,19 +38337,57 @@ static void service_sampler_web_command(void)
     }
     return;
   }
-  if (strcmp(action, "loadKit") == 0) {
+  if (strcmp(action, "loadKit") == 0 || strcmp(action, "saveKit") == 0) {
+    struct kit_operation_t {
+      kit_operation_t() { sampler_web_kit_busy.store(true); }
+      ~kit_operation_t() {
+        sampler_web_kit_busy.store(false);
+        ++sampler_web_kit_revision;
+      }
+    } operation;
+    const bool load = strcmp(action, "loadKit") == 0;
     const char* path = doc["file"] | "";
-    if (sampler_web_kit_path_is_in(path)) { load_kit_file(path); }
-    return;
-  }
-  if (strcmp(action, "saveKit") == 0) {
-    const char* path = doc["file"] | "";
-    if (sampler_web_path_is_in(path, "/sampler/kits", ".ktkit") && kp::storage_sd.beginStorage()) {
-      ensure_sampler_sd_dirs();
-      if (save_sample_kit_to_storage(kp::storage_sd, path)) {
-        snprintf(current_kit_path, sizeof(current_kit_path), "%s", path);
+    auto& current_path = beat_target ? current_beat_kit_path : current_kit_path;
+    const bool legacy = doc["target"].isNull();
+    const bool overwrite = doc["overwrite"] | false;
+    const char* error = "";
+    const bool package = sampler_web_path_is_in(path, "/sampler/kits", "")
+                      && has_lower_suffix(path, ".ktkit");
+    if (strlen(path) >= sizeof(current_path) || strpbrk(path, "\\:\"*?<>|")
+     || (!package && !(legacy && load && sampler_web_kit_path_is_in(path)))) {
+      error = "Invalid kit filename.";
+    } else if (beat_target && beat_format != beat_format_t::pattern) {
+      error = "Switch to Pattern Beat mode first.";
+    } else if (!ensure_sampler_sd_dirs()) {
+      error = "SD card unavailable.";
+    } else if (load) {
+      clear_menu_preview();
+      const bool loaded = beat_target ? load_beat_kit_file(path) : load_kit_file(path);
+      if (!loaded) { error = "Could not open this kit."; }
+      else {
+        if (beat_target) { reset_grid_cache((uint8_t)performance_page_t::drum); }
+        else { invalidate_all_sample_pad_grid_cache(); }
+        request_wave_draw();
+        request_all_fn_draw();
+      }
+    } else if (!legacy && kp::storage_sd.getFileSize(path) >= 0) {
+      ktkit_kind_t kind;
+      if (!overwrite || strcmp(path, current_path) != 0
+       || !ktkit_read_kind(path, kind)
+       || kind != (beat_target ? ktkit_kind_t::beat : ktkit_kind_t::sampler)) {
+        error = "This filename already exists. Choose a new name.";
       }
     }
+    if (!load && !error[0]) {
+      const bool saved = beat_target ? save_current_beat_kit(path) : save_current_kit(path);
+      if (saved) { snprintf(current_path, sizeof(current_path), "%s", path); }
+      else { error = "Could not save the kit."; }
+    }
+    if (!error[0] && !save_resume_kit()) {
+      error = load ? "Kit opened, but could not save startup settings."
+                   : "Kit saved, but could not save startup settings.";
+    }
+    sampler_web_kit_error = error;
     return;
   }
   if (strcmp(action, "loadProject") == 0) {
@@ -32749,6 +38451,68 @@ static void service_sampler_web_command(void)
   }
   if (strcmp(action, "newProject") == 0) {
     start_new_project();
+    return;
+  }
+  if (strcmp(action, "renamePad") == 0) {
+    const int pad = doc["pad"] | -1;
+    if (pad < 0 || pad >= def::pad::pad_count
+     || (beat_target && beat_format != beat_format_t::pattern)) { return; }
+    auto& slot = beat_target ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
+    const JsonString name = doc["name"].as<JsonString>();
+    if (!slot.isValid() || name.isNull() || name.size() >= sizeof(slot.name)) { return; }
+    for (size_t i = 0; i < name.size(); ++i) {
+      const uint8_t ch = (uint8_t)name.c_str()[i];
+      if (ch < 0x20 || ch == 0x7f) { return; }
+    }
+    if (name.size() == 0) {
+      snprintf(slot.name, sizeof(slot.name), "Pad%02u", (unsigned)pad_display_number(pad));
+    } else {
+      snprintf(slot.name, sizeof(slot.name), "%s", name.c_str());
+    }
+    if (beat_target) { reset_grid_cache((uint8_t)performance_page_t::drum); }
+    else { invalidate_sample_pad_grid_cache((uint8_t)pad); }
+    request_pad_draw(pad);
+    request_wave_draw();
+    save_resume_kit();
+    return;
+  }
+  if (beat_target && (strcmp(action, "assignSample") == 0 || strcmp(action, "clearPad") == 0)) {
+    const int pad = doc["pad"] | -1;
+    const char* path = doc["file"] | "";
+    char error[sizeof(sampler_web_beat_pad_error)] = {};
+    bool ok = false;
+    if (pad < 0 || pad >= def::pad::pad_count || beat_format != beat_format_t::pattern) {
+      snprintf(error, sizeof(error), "Select a Pattern Beat and a valid Pad");
+    } else if (strcmp(action, "clearPad") == 0) {
+      clear_sound_pad_sample(performance_page_t::drum, (uint8_t)pad, false);
+      ok = true;
+    } else {
+      const bool overlap = beat_pad_overlap[pad];
+      clear_menu_preview();
+      if (!strncmp(path, "builtin:", 8)) {
+        ok = load_builtin_sample_to_pad((uint8_t)pad, path, true);
+      } else if (strlen(path) >= sizeof(sample_slot_t::file_path)) {
+        snprintf(error, sizeof(error), "Sample path is too long");
+      } else if (is_audio_file_name(path)
+              && (sampler_web_path_is_in(path, "/sampler/samples", "")
+               || sampler_web_path_is_in(path, "/sampler/loops", ""))) {
+        ok = load_audio_to_pad((uint8_t)pad, path, nullptr, error, sizeof(error), true, true);
+      }
+      if (ok) {
+        beat_pad_overlap[pad] = overlap;
+        beat_pool_t::slot[pad].choke_enabled = !overlap;
+      }
+    }
+    if (ok) {
+      reset_grid_cache((uint8_t)performance_page_t::drum);
+      request_wave_draw();
+      request_pad_draw(pad);
+      save_resume_kit();
+    } else if (!error[0]) {
+      snprintf(error, sizeof(error), "Could not assign Beat Pad");
+    }
+    snprintf(sampler_web_beat_pad_error, sizeof(sampler_web_beat_pad_error), "%s", error);
+    sampler_web_beat_pad_revision = sampler_web_beat_pad_revision + 1;
     return;
   }
   if (strcmp(action, "assignSample") == 0) {
@@ -32817,6 +38581,14 @@ static void service_sampler_web_command(void)
         arm_sample_grid_loop_next(pad, M5.millis());
       }
     }
+    if (!doc["beatAnchorEnabled"].isNull()) {
+      slot.beat_anchor_enabled = doc["beatAnchorEnabled"].as<bool>();
+    }
+    if (!doc["beatAnchorFrame"].isNull()) {
+      slot.beat_anchor_frame = std::min<uint32_t>(
+        doc["beatAnchorFrame"].as<uint32_t>(), slot.frames - 1);
+    }
+    invalidate_loop_timeline_cache();
     if (!doc["synthReleaseMs"].isNull()) {
       slot.synth_release_ms = std::clamp<uint16_t>(
         doc["synthReleaseMs"].as<uint16_t>(), 10, 10000);
@@ -32872,26 +38644,46 @@ static void service_sampler_web_command(void)
   }
   if (strcmp(action, "loadBeat") == 0 || strcmp(action, "loadBgm") == 0) {
     const char* path = doc["file"] | "";
+    command_revision_guard.beat_request = doc["beatRequest"] | 0u;
     const std::string beat_path(path);
     const bool midi_pattern = sampler_web_path_is_in(path, "/sampler/loops", "")
       && (has_lower_suffix(beat_path, ".mid") || has_lower_suffix(beat_path, ".midi"));
     bool loaded = false;
+    sampler_web_beat_load_error = "";
     if (strncmp(path, "pattern:", 8) == 0) {
       loaded = load_builtin_beat_pattern(builtin_beat_pattern_index(path + 8));
     } else if (find_builtin_audio_beat(path)) {
       loaded = load_builtin_audio_beat(path);
     } else if (midi_pattern) {
       const char* name = strrchr(path, '/');
-      loaded = load_midi_beat_file(path, name ? name + 1 : path);
+      const int start_note = doc["startNote"] | 0;
+      const int bass_channel = doc["bassChannel"] | -2;
+      midi_beat_selection_t selection;
+      if (read_midi_selection(selection)
+       && std::find(std::begin(midi_beat_start_notes), std::end(midi_beat_start_notes),
+                    start_note) != std::end(midi_beat_start_notes)
+       && bass_channel >= -2 && bass_channel < 16 && (bass_channel != 9 || selection.bass_track >= 0)) {
+        beat_rec_snapshot_t snapshot;
+        const uint32_t previous_bpm = transport_bpm_x100();
+        capture_beat_rec(snapshot, true, selection);
+        loaded = load_midi_beat_file(path, name ? name + 1 : path, (uint8_t)start_note,
+                                    nullptr, bass_channel, snapshot.events.size(), selection);
+        if (loaded) { restore_beat_rec(snapshot, previous_bpm); }
+      }
     } else if (sampler_web_audio_path_is_in(path, "/sampler/loops")) {
       const char* name = strrchr(path, '/');
-      loaded = load_audio_beat_file(path, name ? name + 1 : path);
+      loaded = load_audio_beat_file(path, name ? name + 1 : path, doc["autoTrimLoop"] | true);
     }
     if (loaded) {
       bool swing_confident = false;
       const uint8_t detected = detect_loaded_beat_swing_amount(&swing_confident);
       set_loop_swing_amount(swing_confident ? quantized_swing_amount(detected) : 0, false);
+      if (!fit_chop_groups_to_beat(false)) {
+        sampler_web_beat_load_error = "Beat loaded. Chop pitch lock unavailable. Original audio retained.";
+      }
       save_resume_kit();
+    } else {
+      sampler_web_beat_load_error = "Could not load Beat. Check the file, MIDI mapping and length (max 20 seconds).";
     }
     return;
   }
@@ -32934,14 +38726,14 @@ static void service_sampler_web_command(void)
   }
   if (strcmp(action, "setEvents") == 0) {
     for (auto& history : loop_undo_history) { history.clear(); }
-    uint16_t max_layer = 0;
     {
       loop_events_guard_t guard;
       loop_events.clear();
       for (JsonObject item : doc["events"].as<JsonArray>()) {
         if (loop_events.size() >= loop_event_max) { break; }
         loop_event_t e;
-        uint8_t page = item["page"] | (uint8_t)performance_page_t::sample;
+        uint8_t page = item["part"]
+          | (item["page"] | (uint8_t)performance_page_t::sample);
         e.page = page < (uint8_t)performance_page_t::max
           ? (performance_page_t)page : performance_page_t::sample;
         e.pad = item["pad"] | def::pad::pad_count;
@@ -32949,16 +38741,22 @@ static void service_sampler_web_command(void)
         e.pos_ms = (item["pos"] | 0) % std::max<uint32_t>(1, loop_length_msec);
         e.layer = item["layer"] | 0;
         e.chord_flags = item["chordFlags"] | 0;
+        const int midi_note = item["midiNote"] | -1;
+        if (e.page == performance_page_t::bass && midi_note >= 0 && midi_note < 128) {
+          e.midi_note = (uint8_t)midi_note;
+        }
         e.velocity = sanitize_beat_velocity((uint8_t)std::clamp<int>(
           item["velocity"] | (int)beat_velocity_default, 1, beat_velocity_max));
         if (e.pad < def::pad::pad_count) {
           loop_events.push_back(e);
-          max_layer = std::max(max_layer, e.layer);
         }
       }
+      migrate_imported_bass_events(loop_events);
       normalize_synth_note_off_positions_unlocked(loop_length_msec);
     }
-    loop_layer_seq = max_layer + 1;
+    loop_reset_recording_state_if_empty();
+    update_loop_layer_sequence();
+    advance_loop_events_revision();
     invalidate_loop_timeline_cache();
     request_wave_draw();
   }
@@ -33000,6 +38798,9 @@ static void power_on_base(void)
 
 static void init(void)
 {
+#if !defined(M5UNIFIED_PC_BUILD)
+  sampler_reset::begin();
+#endif
   // Keep loop recording allocation-free.  These vectors are touched from the
   // performance path, where a first-time heap growth can postpone a dense
   // synth hit by an audible amount.
@@ -33142,7 +38943,7 @@ static void init(void)
   }
   sampler_audio_t::setFxTargetMask(fx_target_mask);
   sampler_audio_t::setOutputGainPercent(fixed_output_gain_percent);
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
     sampler_audio_t::setFx(i, false, fx_param[i]);
   }
   sampler_audio_t::setMasterDelay(false);
@@ -33256,13 +39057,21 @@ static void init(void)
   // Probe once at boot so System > SD Card can distinguish READY from a
   // card-less startup. No file list or Project is loaded by this probe.
   kp::storage_sd.beginStorage();
+#if !defined(M5UNIFIED_PC_BUILD)
+  sampler_reset::report();
+#endif
   const external_input_mode_t boot_input_mode = external_input_mode;
   char boot_ble_address[sizeof(ble_preferred_address)] = {};
   char boot_ble_name[sizeof(ble_preferred_name)] = {};
   snprintf(boot_ble_address, sizeof(boot_ble_address), "%s", ble_preferred_address);
   snprintf(boot_ble_name, sizeof(boot_ble_name), "%s", ble_preferred_name);
-  if (!load_resume_kit()) {
+  const bool resumed = load_resume_kit();
+  if (!resumed) {
     load_factory_start_project();
+  } else {
+    // This small overlay may be newer than the full Resume when the last
+    // change was followed by a hardware reset during loop playback.
+    load_sampler_groove_resume();
   }
   // Resumeの保存失敗や旧いinputSource値があっても、メニュー操作で
   // RTCに渡した今回の切替先は起動完了まで最優先する。
@@ -33270,16 +39079,6 @@ static void init(void)
     external_input_mode = boot_input_mode;
     snprintf(ble_preferred_address, sizeof(ble_preferred_address), "%s", boot_ble_address);
     snprintf(ble_preferred_name, sizeof(ble_preferred_name), "%s", boot_ble_name);
-  }
-  if (!applying_input_change_restart
-   && (external_input_mode == external_input_mode_t::usb_midi_host
-    || external_input_mode == external_input_mode_t::usb_keyboard
-    || external_input_mode == external_input_mode_t::usb_gamepad)) {
-    // 通常起動ではUSB-CをPC接続・充電へ確実に戻す。メニュー変更による
-    // 自動再起動だけは上のRTCマーカーで選択したHostモードを一度適用する。
-    external_input_mode = external_input_mode_t::off;
-    usb_host_disabled_on_boot = true;
-    save_external_input_config();
   }
   if (input_assign_repair_pending) {
     // Rewrite Resume before BLE auto-connect starts and internal heap becomes
@@ -33303,6 +39102,7 @@ static void init(void)
   // Wi-Fiを起動する挙動と、無線初期化のメモリピークを避ける。更新確認は
   // メニューのUpdateから明示的に実行でき、その場合は排他的にBLEを停止する。
   startup_update_check_pending = wifi_auto_update_check
+    && !sampler_reset::interrupted_check
     && kp::task_wifi_t::hasSavedSTAConfig()
     && external_input_mode != external_input_mode_t::ble_midi;
   startup_update_check_active = false;
@@ -33337,11 +39137,13 @@ static void init(void)
              ble_boot_recovery_midi_stack_kb, ble_boot_recovery_callback_stack_kb);
     show_status_message(message, 6000, true);
   }
-  if (usb_host_disabled_on_boot) {
-    show_status_message("USB Host reset to Off", 2400, true);
-  }
-
 #if !defined (M5UNIFIED_PC_BUILD)
+  if (!ble_boot_recovery_stage && sampler_reset::unexpected(esp_reset_reason())) {
+    char msg[48];
+    snprintf(msg, sizeof(msg), "Reset %s%s", sampler_reset::reason(esp_reset_reason()),
+             sampler_reset::saved ? " (SD log)" : "");
+    show_status_message(msg, 8000, true);
+  }
   // One clock tick may dispatch several voices plus pitch-bend MIDI. The
   // former 2KB stack was marginal for these nested C++ paths and could fail
   // only under dense loop automation, making the crash appear intermittent.
@@ -33370,6 +39172,14 @@ static void init(void)
       kp::def::system::task_cpu_i2s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (loop_task_result != pdPASS) { loop_clock_task_handle = nullptr; }
+  printf("[KP:BOOT] fw=%s ver=%u.%u.%u role=sender\n",
+         def::app::app_name,
+         (unsigned)def::app::app_version_major,
+         (unsigned)def::app::app_version_minor,
+         (unsigned)def::app::app_version_patch);
+  if (external_input_mode != external_input_mode_t::ble_midi) {
+    espnow::init(1);
+  }
 #endif
 }
 
@@ -33388,9 +39198,9 @@ static void service_internal_synth_restore(uint32_t now)
 {
   if (!internal_synth_restore_pending
    || (int32_t)(now - internal_synth_restore_not_before) < 0) { return; }
-  // Recording owns the input path and intentionally silences the output.
-  // Wait until PCM processing and its full-screen status have both ended.
-  if (recording_pad >= 0 || processing_screen_visible) {
+  // Recording and its armed standby own the input path and silence output.
+  // Restoring the codec or unmuting during standby can make continuous noise.
+  if (recording_pad >= 0 || recording_standby_active || processing_screen_visible) {
     internal_synth_restore_not_before = now + 20;
     return;
   }
@@ -33469,6 +39279,7 @@ static void service_startup_update_check(uint32_t now)
   if (!startup_update_check_is_fully_idle(now)) { return; }
 
   startup_update_check_pending = false;
+  sampler_reset::phase = sampler_reset::checking;
   startup_update_check_active = true;
   startup_update_check_returning = false;
   begin_wifi_radio_request(wifi_radio_request_t::update_check);
@@ -33501,7 +39312,7 @@ static void service_startup_update_check_finish(void)
 static void service_sampler_cpu_clock(uint32_t now)
 {
   if (kp::system_registry == nullptr) { return; }
-  const bool busy = loop_playing
+  const bool busy = loop_playing || menu_beat::preview.decoding()
                  || sampler_music_player_t::state() == sampler_music_player_t::state_t::loading
                  || sampler_music_player_t::isPlaying()
                  || recording_pad >= 0
@@ -33527,8 +39338,41 @@ static void service_sampler_cpu_clock(uint32_t now)
   }
 }
 
+#if !defined(M5UNIFIED_PC_BUILD)
+static void sample_reset_context(uint32_t now)
+{
+  static uint32_t last;
+  auto& s = sampler_reset::live;
+  if (s.magic && now - last < 5000) { return; }
+  last = now;
+  constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  s.magic = 0;
+  s.ms = now;
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, caps);
+  s.free_bytes = info.total_free_bytes;
+  s.low_bytes = info.minimum_free_bytes;
+  s.largest = info.largest_free_block;
+  s.main_stack = uxTaskGetStackHighWaterMark(nullptr);
+  s.ui_stack = touch_render_task_handle ? uxTaskGetStackHighWaterMark(touch_render_task_handle) : 0;
+  s.clock_stack = loop_clock_task_handle ? uxTaskGetStackHighWaterMark(loop_clock_task_handle) : 0;
+  s.mode = unsigned(current_mode);
+  s.page = unsigned(current_page);
+  s.section = current_loop_section + 1;
+  s.input = unsigned(external_input_mode);
+  s.flags = (loop_playing ? 1u : 0u) | (loop_record_enabled ? 2u : 0u)
+          | (menu_visible ? 4u : 0u) | (recording_pad >= 0 ? 8u : 0u)
+          | (cpu_performance_clock ? 16u : 0u) | (wifi_file_server_qr_active ? 32u : 0u)
+          | (wifi_update_active ? 64u : 0u) | (processing_screen_visible ? 128u : 0u);
+  s.magic = sampler_reset::signature;
+}
+#endif
+
 static void update(void)
 {
+#if !defined(M5UNIFIED_PC_BUILD)
+  sample_reset_context(M5.millis());
+#endif
   // With BLE selected the external controller is the primary instrument.
   // Its Note queue is drained first, with a strict time/message budget so the
   // Loop clock and local controls still receive a scheduling point.
@@ -33587,6 +39431,7 @@ static void update(void)
         static bool resume_saved = false;
         if (!resume_saved) {
           resume_saved = true;
+          apply_pending_synth_sound_swing();
           save_resume_kit();
         }
         kp::system_registry->runtime_info.setPowerOff(sc);
@@ -33607,6 +39452,12 @@ static void update(void)
 #endif
 
   service_sampler_cpu_clock(msec);
+  service_pattern_capture_limit(msec);
+  if (loop_clear_prompt.active || sample_mix_prompt.active() || source_save_active()) { return; }
+  if (tempo_lock.active()) {
+    service_tempo_pitch_lock(msec);
+    return;
+  }
 
   // The audio engine uses this only for already-sustaining Pad voices. Keep
   // its lifetime in lockstep with the existing LCD/input priority window.
@@ -33615,16 +39466,16 @@ static void update(void)
   // Loop playback draws the piano roll instead, so stop producing cross-core
   // visual data there and return that small but continuous budget to audio.
   sampler_audio_t::setLiveWaveCapture(!menu_visible
-    && learn_state == learn_state_t::idle
+    && learn_session.phase() == learn_state_t::idle
     && uses_incremental_wave_transfer());
 
   service_internal_synth_restore(msec);
   service_touch_play(msec);
   service_fx_mixer_motion(msec);
-  service_fx_speed(msec);
   service_master_scratch(msec);
   service_menu_feedback(msec);
   service_tap_tempo(msec);
+  service_pending_synth_sound_swing(msec);
   service_menu_settings_save(msec);
   service_synth_menu_preview(msec);
   service_learn_target_timeout(msec);
@@ -33637,14 +39488,19 @@ static void update(void)
   service_startup_update_check_finish();
   service_wifi_ble_resume(msec);
   service_performance_ui_arena(msec);
+  service_status_message_timeout(msec);
   if (startup_update_check_returning) {
     if (performance_ui_arena_suspended) { return; }
     startup_update_check_returning = false;
+#if !defined(M5UNIFIED_PC_BUILD)
+    sampler_reset::phase = 0;
+#endif
   }
   if (wifi_update_active || startup_update_check_active) { return; }
   service_sampler_sd_error();
   service_sampler_web_storage_stop();
   service_sampler_web_command();
+  web_beat::service();
   service_music_key_analysis();
   service_performance_recording();
   service_startup_update_check(msec);
@@ -33653,13 +39509,17 @@ static void update(void)
   service_pad_recording();
   service_edit_beat_preview(msec);
   service_edit_trim_reset_hold(msec);
-  service_sample_move_hold(msec);
   service_sample_add_hold(msec);
   service_sample_delete_confirm(msec);
-  service_sample_asset_compaction(msec);
-  service_pending_sustain_analysis();
-  service_sampler_sustain_cache();
-  service_pending_session_save();
+  // File Editor also suspends idle maintenance during streaming. Don't
+  // let SD saves or offline pitch renders block a menu MP3 decoder batch.
+  if (!menu_beat::preview.decoding()) {
+    service_sample_asset_compaction(msec);
+    service_pending_sustain_analysis();
+    service_sampler_sustain_cache();
+    service_pending_session_save();
+    service_sample_stretch(msec);
+  }
   if (loop_record_full_notice_pending) {
     loop_record_full_notice_pending = false;
     if ((int32_t)(msec - loop_record_full_notice_cooldown_msec) >= 0) {
@@ -33667,7 +39527,6 @@ static void update(void)
       show_status_message("REC FULL", 1800, false);
     }
   }
-  service_fn_modifier_hint(msec);
   service_surface_sync(msec);
 #if defined (M5UNIFIED_PC_BUILD)
   service_loop(msec);
@@ -33680,7 +39539,7 @@ static void update(void)
   }
 #endif
 
-  if (menu_visible || learn_state != learn_state_t::idle) {
+  if (menu_visible || learn_session.phase() != learn_state_t::idle) {
     service_wifi_setup_result();
     service_wifi_setup_qr();
     static uint32_t prev_status_anim_msec = 0;
@@ -33690,9 +39549,6 @@ static void update(void)
       // loading animation remains visible without repainting the menu text.
       draw_busy_status_dots_tick();
       return;
-    }
-    if (menu_visible && status_message[0] && status_message_until && (int32_t)(msec - status_message_until) >= 0) {
-      clear_status_message(true);
     }
     return;
   }
@@ -33712,15 +39568,6 @@ static void update(void)
     mixer_notice_until_msec = 0;
     if (mixer_active) { request_wave_draw(); }
   }
-  // A pending Mix uses a small white outline blink. Refresh only that one pad
-  // while the Mixer is visible, leaving normal performance drawing untouched.
-  static uint32_t mixer_pending_blink_msec = 0;
-  if (mixer_active && mixer_pending_snapshot >= 0
-   && msec - mixer_pending_blink_msec >= 250) {
-    mixer_pending_blink_msec = msec;
-    request_pad_draw(display_order_to_pad((uint8_t)(8 + mixer_pending_snapshot)));
-  }
-
   // The decoder changes state on its own task after a Pad command. Refresh
   // the transport surface only on an actual state edge so Play/Pause remains
   // truthful without adding a periodic full-grid redraw.
@@ -33776,8 +39623,8 @@ static void update(void)
     prev_header_msec = msec;
     if (!sound_priority_active(msec) && !ui_async_display_busy()) { draw_header(); }
     else { request_header_draw(); }
-    if (current_page == performance_page_t::music
-     && current_mode == sampler_mode_t::mode_play) {
+    if (recording_pad >= 0 || (current_page == performance_page_t::music
+     && current_mode == sampler_mode_t::mode_play)) {
       request_wave_draw();
     }
   }
@@ -33858,6 +39705,22 @@ static void update(void)
   // Performance notices sit above wave/timeline/cursor layers. Their backing
   // image is the retained Wave Canvas, restored once when the notice expires.
   service_performance_status_overlay(msec);
+  {
+    auto reg = kp::system_registry;
+    const bool wifi_idle = (reg != nullptr)
+      && (reg->wifi_control.getOperation() == kp::def::command::wifi_operation_t::wfop_disable)
+      && (reg->wifi_control.getWifiMode() == kp::def::command::wifi_mode_t::wifi_disable)
+      && (reg->runtime_info.getWiFiSTAInfo() == kp::def::command::wifi_sta_info_t::wsi_off)
+      && (reg->runtime_info.getWiFiAPInfo() == kp::def::command::wifi_ap_info_t::wai_off)
+      && !wifi_setup_active && !wifi_file_server_qr_active && !startup_update_check_active
+      && (wifi_radio_request == wifi_radio_request_t::none);
+    const bool ble_active = (external_input_mode == external_input_mode_t::ble_midi)
+      || (reg != nullptr
+          && reg->runtime_info.getMidiPortStateBLE() != kp::def::command::midiport_info_t::mp_off);
+    espnow::service(msec, wifi_idle, ble_active,
+                    beat_dance_bpm_x10(), beat_dance_key_mood(),
+                    beat_dance_step_phase(msec), beat_dance_flags(false));
+  }
 }
 
 //-------------------------------------------------------------------------

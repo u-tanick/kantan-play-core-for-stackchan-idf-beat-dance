@@ -1,7 +1,7 @@
 # KANTAN Sampler Product Specification
 
-- 最終同期日: 2026-09-17
-- 同期確認バージョン: 0.9.0
+- 最終同期日: 2026-12-12
+- 同期確認バージョン: 0.9.23
 
 この文書は、KANTAN Samplerのマニュアル、広告、Webサイト、製品紹介で使用する
 **製品仕様の正本**です。ユーザーが触れる名称、操作、対応形式、制限はこの文書を優先します。
@@ -126,6 +126,8 @@ Audio BeatとPattern Beatは排他的で、同時に2レイヤーとして扱い
 - 内蔵パターン: Disco / Pop / Rock / House / Hip Hop / Break / Funk / Reggae
 - 内蔵Kit: Acoustic / Dance / Chiptune
 - SDからStandard MIDI File（`.mid` / `.midi`）を読み込み可能
+- MIDI読み込みではGM、または半音順（開始ノート24・36・48・60）を選択して試聴可能。一部のノートを取り込めなかった場合は読み込み後に通知
+- BEAT Padには割り当てた音源名の先頭を1行で表示。英字は最大5文字、全角を含む名前は最大3文字。編集画面ではフルネームを表示
 - Pad演奏で新しいPatternを作成可能
 - PatternはNoteごとのVelocity `1〜127`を保持。未指定および本体Pad入力は110、127をAccentとして使用
 - Tap Tempoと0.5 BPM単位の微調整
@@ -138,7 +140,8 @@ Audio BeatとPattern Beatは排他的で、同時に2レイヤーとして扱い
 
 - 対応: PCM WAV、MP3、mono / stereo
 - 読み込み時に48kHz / mono / PCM16へ変換
-- 最大8秒
+- 最大20秒。読み込み時のBeat Repeat初期値は1回
+- Audio BeatとSampler音源の常駐PCM合計は5MiB以内
 - Beat Repeatを含む長さをRecの基準に使用
 - Half Speed / Double Speedに対応。速度とともに音程も変化
 - Sampler Padの現在のStart / End / Reverse範囲からBeatを作成可能
@@ -155,7 +158,7 @@ Beat選択画面では候補を試聴できます。Patternは元のTempoで1周
 - 内蔵Sample、SD上のWAV / MP3、マイク録音に対応
 - 内蔵SampleのVoiceカテゴリに、Voice 1〜4 / Go / Ha / Hey / Yeah / Haiの9つの短いボイス・ワンショットを収録
 - 最大20秒のLong Sampleに対応
-- 12 Pad全体で約5MBのPCMメモリ予算を共有
+- 12 PadとAudio Beatで5MiBのPCMメモリ予算を共有。Audio Beatが長いほど録音可能時間も短くなる
 - 長いChop元素材と短い効果音を、固定スロット長ではなく共有メモリで管理
 - PadごとにStart、End、Volume、Pitch、Reverse、Hold、Repeatを保持
 - パートVolume: 0～100%、5%単位。上下限で循環しない
@@ -175,11 +178,13 @@ Beat選択画面では候補を試聴できます。Patternは元のTempoで1周
 - Volume: 0～100%、5%単位。上下限で循環しない
 - `Pitch Bend`: `1 Semitone / 1 Octave`。初期値は`1 Semitone`
 - レバーを倒すと設定幅まで滑らかに変化し、中央復帰で原音へ戻る
-- PLAY中のTOUCH操作に対応
+- FREE OFFではPLAY・RECともに、次のパッド操作または録音済みの音程変更まで、選んだ音程を基準にパターンを演奏する。
+- `Set as Pattern`は現在のSectionのBass演奏記録をパターンに設定し、FREE OFFに切り替える。
 
 ### MELODY
 
-- Key / Scaleに沿った12音を演奏
+- Key / Scaleに沿った12音をモノフォニックで演奏。次の音を押すと前の音を終了する
+- FREE OFFでは選んだ音を基準に、記録したフレーズを演奏する
 - General MIDIまたは通常Sampleを音源に選択可能
 - Octave: -2 / -1 / 0 / +1 / +2
 - Volume: 0～100%、5%単位。上下限で循環しない
@@ -189,6 +194,7 @@ Beat選択画面では候補を試聴できます。Patternは元のTempoで1周
 
 ### CHORD
 
+- FREE OFFでは選んだコードをパターンのリズムで演奏する
 - 7つの度数とModifierを組み合わせて4音のClose Voicingを演奏
 - ルートPadを押した瞬間に、押されているModifierを判定
 - Modifierだけを押しても発音、Note On、Rec開始は行わない
@@ -236,6 +242,7 @@ Bass、Melody、Chordは共通のKeyとScaleを使用します。Key / Scale変�
 
 - SOUNDでは空Padを選び、案内に従ってImportまたはRecordへ進む
 - PLAYでは誤操作を避けるため、空Padの長押し完了後に追加操作へ進む
+- PLAYで空Padを短押しした場合は長押しメーターをリセットし、`HOLD TO ADD`の案内を約1.8秒表示する
 - ImportとRecordの選択待機中は、案内を自動消去せず操作完了まで表示
 - 録音準備は選択待機中に開始し、押下開始付近から取り込めるようプリロールを使用
 - 録音開始・終了の物理クリックを避けるため、自動Cropと短い端処理を適用
@@ -268,6 +275,11 @@ Editでは次を使用できます。
 Start / End編集中にPreviewを再生し、目的位置でStart / End Padを押すと現在位置を設定できます。
 Start / Endを長押しすると、その境界を解除します。確定後の処理中は待機画面を表示します。
 
+サンプル編集を開いた直後は`Volume`が選択され、波形全体を表示します。`Start`または`End`を選ぶかダイヤルでトリム位置を動かすと、Beat Pointと同じ表示幅でその位置の周辺を拡大します。
+
+P3の`Time`から`Beat Point`と`Beat Sync`を設定します。Timeを開いた直後とBeat Sync選択時は、通常のサンプルでは波形全体、チョップしたサンプルではSlice Start / Endと同じく編集中のSliceとその前後を表示します。Beat Pointを選んだときだけ、設定位置（未設定なら再生開始位置）の周辺を拡大します。このときの表示幅は再生区間の半分（最大250 ms）で、Beat Pointを画面端に近づけると波形がスクロールします。WAVのACIDと固定テンポのiXML、およびMP3のID3 TBPMから元BPMを取得します。元BPMがある新規サンプルでは`Beat Sync`がオンになり、再生速度と音程が現在のテンポに追従します。元BPMがない場合は`Beat Sync`がグレー表示になります。
+ループ再生中のPLAYでは、Beat SyncがオンのワンショットをNote Gridに合わせます。わずかな遅れは再生位置で補正し、補正範囲を超える場合は次のグリッドまで待ちます。
+
 ### Sample Synth
 
 通常SampleをBass / Melody / Chordの音源として使用できます。
@@ -275,12 +287,13 @@ Start / Endを長押しすると、その境界を解除します。確定後の
 - Pad Base Noteを自動推定または手動設定
 - Attack後の安定区間を解析し、適性がある素材だけSustain Loopを使用
 - Attack、Loop In / Out、Release、サンプル固有のTuneを編集可能
+- Fn3の`BACK`でサンプル編集画面に戻る
 - Release: 10 / 50 / 100 / 200 / 500 / 750 / 1000 / 1250 / 1500 ms
 - Loop点はゼロクロスだけでなく、前後波形の類似性も使って選択
 - 音程変化、音色変化、減衰が大きい素材は無理にLoopしない
 
 Chop Sliceは拍頭AnchorとChoke処理を持つリズム素材のため、Synth音源には割り当てません。
-SliceのStart / End、Pitch、Reverse、再Chopも無効にし、タイミング情報を保護します。
+通常のStart / End、Pitch、Reverse、再Chopを無効にし、タイミング情報を保護します。`Time`の`Slice Start / End`では、編集中のSliceを拡大し、前後の音をグレーで表示します。ダイヤルで境界を動かすと隣のSliceも連動し、境界が画面端に近づくと同じ倍率でスクロールします。Fn1で編集中のSliceを試聴し、OKで連動した編集を保存できます。
 
 ### Chop
 
@@ -316,27 +329,35 @@ Mix、Delete操作を使用します。Beat Padは最大2秒です。
 
 ### Bass / Melody / Chord SOUND
 
-Samplerの12音から音源候補を選びます。
+3パートで共通の設定面を使います。選択した値は下のダイヤルまたは左のジョグで変更します。
 
-- 1回目のタップ: 選択、単音Preview、確認メッセージ
-- 2回目のタップ: 現在パートへ割り当て
-- 編集へ入った場合はSamplerと共通の波形編集画面を使用
-- 空PadからImport / Recordも可能
-- Chop Sliceは暗く表示し、選択不可
+| Pad | 設定 |
+|---|---|
+| 9〜12 | Sound、Vol、Oct、Bend（Chordでは空欄） |
+| 5〜8 | Tempo、Swing、Grid、Rec |
+| 1〜4 | Key、Scale、Tune、空欄 |
+
+Soundは各パートの音源メニューへの入口です。General MIDI、SampleのPadやファイル、
+KANTAN Synthへの切り替えは、音色やファイルの選択を確定した時点で行います。
+Tempoはテンポ変更メニュー、Recは演奏記録メニューを開きます。
 
 ## PLAYモード
 
 - Recへ追加せず、現在パートを自由演奏
 - ループ再生中も生演奏を重ねられる
 - Fn1: Loop Play / Stop。ProjectメニューでPerformance RecordingをOnにした場合は録音開始 / 停止
-- Fn2: 現在パートの記録済みシーケンスMute
-- Melody / BassのFn3: TOUCH
+- Fn2はMelodyでTOUCH、それ以外のパートでMute
+- Bass、Melody、ChordはFn3で各パートのFREEを切り替える
+- Bass・Melody・Chordは現在のSectionにそのパートのパターンがない場合、FREE ON固定。Fn3を押すと「パターンなし」と表示する。パターンを設定・取り込みしたパートはFREE OFF、削除したパートはFREE ONに切り替わる。登録済みならFn3で自由に切り替えられ、選択はプロジェクトに保存される。
+- Melody・Chordの登録パターンは、FREE OFFでパッドを押すか、録音済みのNote Onに達すると演奏を開始する。入力のNote Offから4グリッドの間はパターンの発音を続ける。期限をまたいだ音は対応するパターンのNote Offで終了する。次の入力が来れば新しい音程・コードで演奏する。
+- Bass・Melody・ChordのFREE OFFでは、パターン音の途中の打鍵・録音済みNote Onでその音を打ち直す。元のパターンのNote Offで最後に打ち直した音を止める。パターンと同じ位置の録音済みNote Onは音程を指定し、発音は1回。
+- Melody・Chordのパターン演奏中のRECは、押した位置と離した位置を記録する。FREE ONではその長さで入力音を再生する。
 - Mute中も生演奏は鳴るため、記録演奏と生演奏を切り替えられる
 - Samplerのライブ波形は発音を優先しつつ更新
 
 ### TOUCH
 
-Melody / Bassをタッチ面または本体の傾きで演奏します。
+MelodyのFn2を押している間、タッチ面または本体の傾きで演奏します。
 
 - 縦方向: Scale内の音程
 - 横方向: 音色変化。中央を原音とし、左右で効果を強める
@@ -351,6 +372,19 @@ Melody / Bassをタッチ面または本体の傾きで演奏します。
 
 各パートの演奏をLoopへ記録します。BPMを直接指定しなくても、Loop全体をGridへ分割して
 タイミングを整えられます。
+
+Recには1〜4個の`Loop Section`があります。Loop Sectionは従来の`BEAT / SAMPLER / BASS / MELODY / CHORD`
+というPerformance Partとは別の、曲展開用の区間です。各Loop SectionはRecとPattern Beatを持ち、
+Sampleや各パートの音色、Key、Loop長、Tempo/Groove、FX/Mixer、Audio Beat、MusicはProject全体で共有します。
+
+- 通常演奏中はENC2でPerformance Part、ENC3でLoop Sectionを選択
+- 停止中は即時切替。再生中は次のLoop先頭へ予約し、画面に`S1 > S3`のように表示
+- 予約後に現在Sectionへ戻すと予約解除
+- Recメニューは`Quantize / Clear Rec / Add Loop Section / Delete Loop Section / Save as Beat`
+- `Add Loop Section`には、現在Section全体を直後へ複製する`Duplicate Current Loop`と、現在のPattern Beatだけを引き継いでユーザー演奏なしのSectionを直後へ作る`Add Blank Loop`がある
+- 追加時はコピー元と追加先をメッセージで表示する。最大4 Section。再生中は追加先への移動をLoop境界へ予約
+- Deleteは2回押しで確定し、最低1 Sectionを残す。再生中はLoop境界で削除
+- `Clear Rec`は現在Loop Sectionのユーザー演奏だけを消し、Pattern Beat本体は残す
 
 - Beatがある場合はBeatの長さをLoop基準にする
 - BeatもRecも空の場合は、最初の演奏からFn1 `END`までを新しいLoop長にする
@@ -370,10 +404,10 @@ Melody / Bassをタッチ面または本体の傾きで演奏します。
 - Melody / BassのPitch BendもRecへ記録
 - パート内の全イベントがなくなっても、他パートのためLoop再生を継続
 
-Delete履歴はパートごとに保持し、ページを移動した時に破棄します。Fn3を短く押して離すとUndo、
+Delete履歴はパートごとに保持し、Sectionを移動した時に破棄します。Fn3を短く押して離すとUndo、
 長押しすると現在パートの記録を全消去します。個別Pad Deleteを行った場合はUndoを実行しません。
 
-`Clear Rec`は記録シーケンスだけを消し、現在のBeat音源、Pattern Kit、Tempo、Beat Repeatを維持します。
+`Clear Rec`は現在Loop Sectionの記録シーケンスだけを消し、現在のBeat音源、Pattern Kit、Tempo、Beat Repeatを維持します。
 
 ## FXモード
 
@@ -389,7 +423,6 @@ Performance Recordingには結果を含めます。
 - Pad 8: Delay
 - Musicなし: Pad 9 = Target `BEAT`、Pad 10 = Target `PARTS`
 - Music読み込み済み: Pad 9 = Target `LIVE`（Beat＋Parts）、Pad 10 = Target `MUSIC`
-- Pad 11: Tempo
 - Pad 12: Tape Stop
 
 Targetは左右のどちらか、または両方を選択できます。Music読み込み中は、
@@ -403,11 +436,10 @@ FX Padを押していない時のEnc2 / Enc3は、他モードと同じパート
 
 ### エフェクト
 
-- Repeat: 押した位置から最終ミックスをGrid単位で反復
+- Repeat: ループ再生中、Grid頭から区間の3分の1以内（最大40 ms）に押すと、そのGrid頭から反復。それ以降は次のGrid頭から反復する。判定にはSwingを反映する
 - Filter: 下でLow Pass、上でHigh Pass。中央は効果が分かる中程度のLow Pass
 - Gater: 下端は原音、中央からGrid同期のゲートが明確にかかり、上ほど細かくなる
 - Crusher: 下端は原音、中央で明確な8bit風、上ほどビット低減と間引きを強くする
-- Tempo: テープ速度のように滑らかに加速、減速し、解除後は約1秒以内で本来位置へ復帰
 - Tape Stop: 急ブレーキのように速度と音程を落として停止
 - Delay: 4 / 2 / 1 / 0.5 Grid、WetとFeedbackは演奏向け固定値
 - Scratch: 右側面レバーで最終ミックスの履歴を前後操作
@@ -458,11 +490,12 @@ Loop再生と最終ミックス録音を開始します。もう一度Fn1を押�
 
 - Load Sample Kit
 - Save Sample Kit: Copy / New / Save as Default
-- New Kit
+- Clear Kit
 - Reset Kit
 - Default Kit: `/sampler/kits/Default/Default_Kit.ktkit`（旧JSONは読込互換）
 
 Sample KitはBeat、Rec、FX、Mixer、Key / Scaleを置き換えません。音色セットだけを交換できます。
+`Clear Kit`は12 Padを空にし、`Reset Kit`は内蔵Project `KANTAN_01`と同じSampler Kitへ戻します。
 
 ### Project
 
@@ -470,7 +503,7 @@ Sample KitはBeat、Rec、FX、Mixer、Key / Scaleを置き換えません。音
 
 - Sampler波形と編集設定
 - Beat形式、AudioまたはPattern音源
-- RecシーケンスとLoop長
+- 最大4個のLoop Section、各SectionのRec／Pattern Beat、選択中Section、共有Loop長
 - Key / Scale / Fine Tuning
 - Bass / Melody / Chordの音源、Octave、Volume
 - FX値とTarget
@@ -484,12 +517,13 @@ Input Assign、Wi-Fi、画面輝度などの本体設定はProjectへ含めま�
 - Clear Project
 - 保存先: `/sampler/projects/`
 
-Loadの先頭に内蔵Project `DISCO Beat` を表示します。Clear Projectは確認後に音楽データを空にし、Acoustic Kitだけを読み込みます。Wi-Fi、外部入力、
+Loadの先頭に内蔵Project `KANTAN_01` を表示します。読み込みは`OK`を2回押して確認します。Clear Projectは確認後に音楽データを空にし、Acoustic Kitだけを読み込みます。Wi-Fi、外部入力、
 Input Assign、本体設定、SD上の保存済みファイルは消しません。
 
 ### Resume
 
 電源を切っても直前状態を復元するため、内部メモリとSDのセッション領域を使用します。
+Loop Section数、各SectionのRec／Pattern Beat、選択中Sectionも復元します。旧形式Projectは全RecをS1として読み込みます。
 録音SampleはSD装着時に一時保存し、Projectを明示保存していなくても次回起動時に復元します。
 SDがない場合、未保存録音は電源断後に復元できません。
 
@@ -563,9 +597,14 @@ File Editorはファイル管理を中心とし、演奏状態やRec設定を操
 
 - Sample、Beat、Kit、Project、Musicの一覧、Upload、Download、Rename、Delete
 - Sampleの参照元を `Device Preset`、`SD / Samples`、すべてのSD下位フォルダーから1つ選び、選択中の場所だけを一覧表示
-- 選択したPadへのSample割り当てとSampleのPreview
+- SampleとBeatのPadへの音源割り当て。パッドや音源名をタップして試聴し、同じ項目をタップして停止
+- 音源をPadへドラッグ＆ドロップして割り当て
+- Sample Kitの読み込み・保存はSample、Beat Kitの読み込み・保存はBeatの`Pad Assignment`から操作
+- Beat Kitは、順番に並べたWAVからWebファイラーで作成可能
 - Start / End、Pitch、Volume、RepeatなどのSample編集は本体で行う
-- BeatのLoad / Clear / Volume、Rec設定、ProjectのSave / Load / Clearなど、演奏状態を変える操作は本体で行う
+- Beatの`Beat Pattern`からパターンを割り当て。MIDI Beatはマッピングを選んで実機試聴し、現在のBeat Kitのまま取り込める
+- MIDI Bassを実機で試聴してから取り込み可能
+- BeatのClear / Volume、Rec設定、ProjectのSave / Load / Clearは本体で操作
 - `.ktkit`は単一ファイルとしてUpload / Download / Rename / Deleteする
 - 旧JSON Kit / Project削除時は対応する`_assets`フォルダも削除し、Rename時はJSON内のAsset参照も更新する
 - Upload中は操作付近に進行表示を出し、完了まで二重操作を防止
@@ -615,8 +654,8 @@ Wi-Fiは演奏中の常用機能ではなく、UpdateとFile Editorに使用し�
 択一で選択します。USB Host系は必要な場合だけ再起動します。
 
 - Off
-- USB MIDI Controller
-- USB MIDI Computer
+- USB MIDI Device
+- USB MIDI PC
 - USB Keyboard
 - BLE MIDI
 - USB Gamepad
@@ -633,11 +672,12 @@ Port C MIDIとPort A拡張ボタンは、選択式Input Sourceとは別に受信
 
 - MIDI Note / CC
 - BLE MIDI
-- USB MIDI Controller / Computer
+- USB MIDI Device / PC
 - USB Keyboard
 - USB Gamepadのデジタルボタン
 - Port A拡張ボタン、最大32入力
-- Pad、Fn、モード、停止などへLearn
+- Pad、Fn、モード、停止、左右側面ボタン、上／下ダイヤル、ジョグダイヤル、レバー上下へLearn
+- 割り当てたダイヤルと側面ボタンはメニュー内でも本体操作と同じ動作を行う
 - Assign Listから個別削除
 - Learn待機中はBack / Exitを使用可能
 
@@ -693,23 +733,22 @@ PC接続と充電を優先し、メニュー変更による再起動時だけ選
 - 外部入力: Off
 - 製品出力ゲイン: 175%
 
-## Reset
+## ClearとReset
 
 ### Clear Project
 
-Sampler、Beat、Rec、Key / Scale / Tuning、シンセ設定、FX、Mixerを初期状態へ戻します。
+Samplerの12 Pad、Beatパターン、Rec、Key / Scale / Tuning、シンセ設定、FX、Mixerを空の新規Project状態へ戻します。
 Wi-Fi、外部入力、Input Assign、本体設定、SD上の保存済みProjectは維持します。
 
 ### Reset Kit
 
-SD上にDefault Kitがあれば読み込み、なければ消去できない内蔵Kitへ戻します。Defaultを読み込んだ
-場合も現在Kit名は`NEW_KIT`として扱い、誤上書きを防ぎます。
+内蔵Project `KANTAN_01`に含まれる10個のSampler音源とPad編集設定へ戻します。Beat、Rec、
+FX、Mixer、Key / Scaleは変更しません。SD上のDefault Kitの有無には依存しません。
 
 ### Reset All
 
 - Clear Rec
-- Reset Kit
-- Beat、FX、Mixer、Key / Scale / Tuningを初期化
+- 内蔵Project `KANTAN_01`を完全に読み込み
 - Default KitをSDから削除
 - ファイル選択フォルダを親階層へ戻す
 - 外部入力をOffへ戻す

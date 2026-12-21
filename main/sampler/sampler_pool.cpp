@@ -15,6 +15,7 @@ namespace sampler_ns {
 
 static sampler_pool_t::progress_callback_t progress_callback = nullptr;
 static bool pool_compaction_pending = false;
+static size_t audio_beat_bytes = 0;
 
 static inline void report_import_progress(uint32_t index, uint32_t interval_mask = 0x07FFu)
 {
@@ -85,6 +86,7 @@ static void pool_release_asset(sample_asset_t* asset)
 {
   if (!asset || asset->references == 0) { return; }
   if (--asset->references != 0) { return; }
+  pool_free(asset->stretched);
   pool_free(asset->pcm);
   *asset = {};
 }
@@ -510,13 +512,20 @@ size_t sampler_pool_t::usedBytes(void)
 {
   size_t used = 0;
   for (const auto& asset : sampler_assets) { used += asset.bytes(); }
+  for (const auto& pad : slot) { used += pad.slice_render.stretched_frames * sizeof(int16_t); }
   return used;
 }
 
 size_t sampler_pool_t::freeBytes(void)
 {
   size_t used = usedBytes();
-  return (used < pool_budget_bytes) ? (pool_budget_bytes - used) : 0;
+  return used + audio_beat_bytes < pool_budget_bytes
+    ? pool_budget_bytes - used - audio_beat_bytes : 0;
+}
+
+void sampler_pool_t::setAudioBeatBytes(size_t bytes)
+{
+  audio_beat_bytes = bytes;
 }
 
 static size_t compactable_asset_bytes(const sample_asset_t& asset)
@@ -526,6 +535,9 @@ static size_t compactable_asset_bytes(const sample_asset_t& asset)
   uint16_t slot_references = 0;
   for (const auto& sample : sampler_pool_t::slot) {
     if (sample.asset != &asset) { continue; }
+    // Timing edits require the original coordinates and the PCM on both
+    // sides of each cut. Packing overlapping Slices would destroy both.
+    if (sample.isChopSlice()) { return 0; }
     if (!sample.isValid() || sample.pcm < asset.pcm
      || sample.pcm + sample.frames > asset.pcm + asset.frames) {
       return 0;
@@ -588,6 +600,7 @@ size_t sampler_pool_t::compactSparseAssets(void)
     int16_t* former_pcm = asset.pcm;
     asset.pcm = packed_pcm;
     asset.frames = packed_frames;
+    asset.chop_session_id = 0;
     pool_free(former_pcm);
     reclaimed += reclaimable;
   }
@@ -1166,6 +1179,25 @@ bool sampler_pool_t::loadPcmOwned(uint8_t index, const char* display_name,
   return load_pcm_owned_for_pad(index, display_name, pcm_data, frames, sample_rate, 8192);
 }
 
+bool sampler_pool_t::loadMixedPcm(uint8_t from, uint8_t to, int16_t* pcm, uint32_t frames, uint32_t rate)
+{
+  if (from >= def::pad::pad_count || to >= def::pad::pad_count || from == to
+   || !slot[from].isValid() || !slot[to].isValid() || !pcm || frames < 16
+   || !rate || rate > 48000 || frames > rate * max_sample_sec) { return false; }
+  bool targets[def::pad::pad_count] = {};
+  targets[from] = targets[to] = true;
+  auto* asset = adoptChopPcm(pcm, frames, targets);
+  if (!asset) { return false; }
+  normalize_pcm_for_pad(pcm, frames, 8192);
+  erase(from);
+  erase(to);
+  initialize_asset_sample_slot(slot[to], asset, 0, frames, rate, "MIX");
+  analyzeBaseNote(to);
+  analyzeSynthSustain(to);
+  build_waveform_cache(slot[to]);
+  return true;
+}
+
 bool sampler_pool_t::loadPcmOwnedPreserved(uint8_t index, const char* display_name,
                                            int16_t* pcm_data, uint32_t frames, uint32_t sample_rate)
 {
@@ -1177,6 +1209,26 @@ bool sampler_pool_t::loadRecordedPcmOwned(uint8_t index, const char* display_nam
                                           uint32_t sample_rate)
 {
   return load_pcm_owned_for_pad(index, display_name, pcm_data, frames, sample_rate, 10240);
+}
+
+sample_asset_t* sampler_pool_t::adoptChopPcm(int16_t* pcm, uint32_t frames,
+                                               const bool* targets)
+{
+  // Credit only assets whose last reference is among the replaced Pads.
+  size_t available = freeBytes();
+  for (unsigned i = 0; i < def::pad::pad_count; ++i) {
+    if (targets[i]) { available += slot[i].slice_render.stretched_frames * sizeof(int16_t); }
+  }
+  for (const auto& asset : sampler_assets) {
+    if (!asset.references) { continue; }
+    unsigned replaced = 0;
+    for (unsigned i = 0; i < def::pad::pad_count; ++i) {
+      if (targets[i] && slot[i].asset == &asset) { ++replaced; }
+    }
+    if (replaced == asset.references) { available += asset.bytes(); }
+  }
+  if (frames > available / sizeof(int16_t)) { return nullptr; }
+  return pool_adopt_asset(pcm, frames);
 }
 
 bool sampler_pool_t::loadSharedSlice(uint8_t index, const char* display_name,
@@ -1195,6 +1247,13 @@ bool sampler_pool_t::loadSharedSlice(uint8_t index, const char* display_name,
                                sample_rate, display_name, false);
   build_waveform_cache(slot[index]);
   return slot[index].isValid();
+}
+
+void sampler_pool_t::refreshWaveform(uint8_t index)
+{
+  if (index < def::pad::pad_count && slot[index].isValid()) {
+    build_waveform_cache(slot[index]);
+  }
 }
 
 bool sampler_pool_t::clone(uint8_t destination, uint8_t source)
@@ -1221,6 +1280,25 @@ bool sampler_pool_t::clone(uint8_t destination, uint8_t source)
   // an expensive sustain/repeat setup along with it.
   const bool copy_all_parameters = copy_frames <= src.sample_rate * 3u;
   sample_slot_t duplicate = src;
+  duplicate.slice_render = {};
+  if (src.isChopSlice()) {
+    // The copy owns the stored (possibly FIT) PCM, not a pitched playback
+    // cache. Express that PCM's native pulse in ordinary Beat Sync units.
+    const uint32_t bpm = src.source_bpm_x100 && src.chop_fit_q16
+      ? (uint32_t)(((uint64_t)src.source_bpm_x100 * 65536 + src.chop_fit_q16 / 2) / src.chop_fit_q16)
+      : (24000000u + src.chop_native_loop_msec / 2) / src.chop_native_loop_msec;
+    uint32_t pulse = std::max<uint32_t>(1u, bpm);
+    while (pulse < 2000) { pulse *= 2; }
+    while (pulse > 48000) { pulse = (pulse + 1) / 2; }
+    duplicate.source_bpm_x100 = pulse;
+    duplicate.beat_sync_enabled = true;
+    duplicate.chop_group_id = 0;
+    duplicate.chop_slice_index = duplicate.chop_slice_count = 0;
+    duplicate.chop_native_loop_msec = 0;
+    duplicate.chop_tempo_q8 = 256;
+    duplicate.chop_fit_q16 = 65536;
+    duplicate.chop_boundary_frame = UINT32_MAX;
+  }
   duplicate.pcm = pcm;
   duplicate.asset = asset;
   duplicate.frames = copy_frames;
@@ -1277,6 +1355,7 @@ void sampler_pool_t::erase(uint8_t index)
     M5.delay(8);
     pool_free(s.pcm);
   }
+  pool_free(s.slice_render.stretched);
   // Keep the empty-pad definition in one place.  Besides making deletion
   // complete today, this prevents a newly added per-sample parameter from
   // accidentally surviving into the next recording/import.

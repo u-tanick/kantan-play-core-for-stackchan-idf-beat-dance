@@ -57,7 +57,6 @@ Filter、Gater、Crusher、Delayは、パッドを押している間にダイヤ
 | P7 | Crusher | 粗いデジタル音にする |
 | P8 | Delay | Gridに同期した反響を加える |
 | P9 / P10 | Target | FXをかける対象を選ぶ |
-| P11 | Tempo | テープのように加速・減速する |
 | P12 | Tape Stop | 急ブレーキのように減速して止める |
 
 同時に複数のFX パッドを押した場合は、あとから押したFXが有効になります。

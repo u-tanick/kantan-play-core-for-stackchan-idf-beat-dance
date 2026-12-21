@@ -260,6 +260,13 @@ namespace def {
     NOTIFY_RECORDING_STOP,
     NOTIFY_SLOT_MEMORY_WARN,
     NOTIFY_SLOT_MEMORY_HIGH,
+    MESSAGE_SD_SONG_ONLY,
+    MESSAGE_SAVE_SONG_FIRST,
+    MESSAGE_SAVE_CHANGES_FIRST,
+    MESSAGE_FIRST_SONG,
+    MESSAGE_LAST_SONG,
+    MESSAGE_NO_SD_SONGS,
+    MESSAGE_SONG_LOADING,
     NOTIFY_MAX,
   };
   static constexpr const localize_text_array_t notify_name_array = { NOTIFY_MAX, (const localize_text_t[]){
@@ -267,8 +274,8 @@ namespace def {
     { "Storage Open"      , nullptr },
     { "File Load"         , nullptr },
     { "File Save"         , nullptr },
-    { "Copy Slot"         , nullptr },
-    { "Paste Slot"        , nullptr },
+    { "Copy Section"      , nullptr },
+    { "Paste Section"     , nullptr },
     { "Copy Part"         , nullptr },
     { "Paste Part"        , nullptr },
     { "Clear All Notes"   , nullptr },
@@ -287,6 +294,13 @@ namespace def {
     { "Recording Stopped" , "レコーディングを終了しました" },
     { "Memory usage high" , "メモリ使用量が多くなっています" },
     { "Memory near limit!", "メモリ使用量が限界に近いです!" },
+    { "SD songs only"      , "SDソングで使用できます" },
+    { "Save song first"    , "先にソングを保存してください" },
+    { "Save changes first" , "先に変更を保存してください" },
+    { "First song"         , "最初のソングです" },
+    { "Last song"          , "最後のソングです" },
+    { "No SD songs"        , "SDソングがありません" },
+    { "Loading song..."    , "ソングを読み込み中..." },
   }};
 
   enum qrcode_type_t : uint8_t {
@@ -545,6 +559,10 @@ Button Index mapping
       melody_edit_parameter_ud,
       melody_preview,
       side1_modifier,
+      song_select_ud,
+      control_mapping_capture, // Physical control selected while assigning an external input.
+      control_mapping_external_input,
+      control_mapping_midi_input,
       command_max,
     };
 
@@ -552,7 +570,7 @@ Button Index mapping
     static constexpr const char** const command_name_table[] = {
       (const char*[]){ nullptr, },    // none
       (const char*[]){ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "Back", "OK", "Down", "Up", "Exit" }, // menu_function
-      (const char*[]){ "-", "slot 1", "slot 2", "slot 3", "slot 4", "slot 5", "slot 6", "slot 7", "slot 8", }, // slot_select
+      (const char*[]){ "-", "Sec.1", "Sec.2", "Sec.3", "Sec.4", "Sec.5", "Sec.6", "Sec.7", "Sec.8", }, // slot_select
       (const char*[]){ "-", "Chord", "Note", "Drum", },                               // perform_style_set
       (const char*[]){ "-", "1 off", "2 off", "3 off", "4 off", "5 off", "6 off", },  // part_off
       (const char*[]){ "-", "1 ON", "2 ON", "3 ON", "4 ON", "5 ON", "6 ON", },        // part_on
@@ -605,6 +623,10 @@ Button Index mapping
       (const char*[]){ nullptr, }, // melody_edit_parameter_ud
       (const char*[]){ "Stop", "Pitch", "Volume", "Step" }, // melody_preview
       (const char*[]){ nullptr, }, // side1_modifier
+      (const char*[]){ "-", "Prev Song", "Next Song" }, // song_select_ud
+      (const char*[]){ nullptr, }, // control_mapping_capture
+      (const char*[]){ nullptr, }, // control_mapping_external_input
+      (const char*[]){ nullptr, }, // control_mapping_midi_input
     };
     static_assert(sizeof(command_name_table) / sizeof(command_name_table[0]) == command_max,
                   "command_name_table must stay aligned with command_t");
@@ -613,6 +635,9 @@ Button Index mapping
     };
     enum slot_select_ud_t : uint8_t {
       slot_prev = 1, slot_next,
+    };
+    enum song_select_ud_t : uint8_t {
+      song_previous = 1, song_next,
     };
     enum edit_function_t : uint8_t {
       left = 1, right, edit_down, edit_up, page_left, page_right, backhome, ef_on, ef_off, ef_mute, onoff, clear, copy, paste,
@@ -681,6 +706,7 @@ Button Index mapping
       case melody_edit_parameter_ud: count = 1; break;
       case melody_preview: count = melody_preview_step + 1; break;
       case side1_modifier: count = 1; break;
+      case song_select_ud: count = song_next + 1; break;
       default: return nullptr;
       }
       return command < command_max && param < count ? command_name_table[command][param] : nullptr;
@@ -771,6 +797,7 @@ Button Index mapping
       external_input_usb_midi_host,
       external_input_usb_midi_device,
       external_input_ble_midi,
+      external_input_uart_midi,
       external_input_source_max,
     };
 
@@ -978,6 +1005,21 @@ Button Index mapping
       { progression_pos_ud, -1 }, { progression_pos_ud, 1 }, { menu_open, menu_autosong },  // ENC2_DOWN, ENC2_UP, ENC2_PUSH
       { master_key_ud, -1}, { master_key_ud,  1 }, // ENC3_DOWN, ENC3_UP
     };
+    // Auto SongのTap Beatモード。15個の演奏ボタンはすべて同じ拍送り入力として扱い、
+    // Sectionボタンやダイヤルなどのナビゲーション操作は通常どおり維持する。
+    static constexpr const command_param_array_t command_mapping_auto_song_tap_table[] = {
+      { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 },
+      { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 },
+      { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 }, { chord_beat, 1 },
+      { sub_button, 1 }, { sub_button, 2 }, { sub_button, 3 }, { sub_button, 4 },
+      { side1_modifier, 1 }, { menu_open, menu_play_mode },
+      { slot_select_ud, slot_select_ud_t::slot_next }, { slot_select_ud, slot_select_ud_t::slot_prev }, { none },
+      { master_vol_ud, -1 }, { master_vol_ud, 1 }, { autoplay_switch, autoplay_pause, play_control, pc_sustain, play_control, pc_reset_arpeggio },
+      { progression_pos_ud, -1 }, { progression_pos_ud, 1 }, { menu_open, menu_autosong },
+      { master_key_ud, -1 }, { master_key_ud, 1 },
+    };
+    static_assert(sizeof(command_mapping_auto_song_tap_table) / sizeof(command_mapping_auto_song_tap_table[0]) == 32,
+                  "Tap Beat mapping must cover every internal control index");
     // Song専用メロディトラック編集。6伴奏パートの編集マッピングとは分離する。
     static constexpr const command_param_array_t command_mapping_melody_edit_table[] = {
       { melody_edit_function, melody_page_left }, { melody_edit_function, melody_down }, { melody_edit_function, melody_page_right }, { melody_edit_function, melody_discard }, { melody_edit_function, melody_save },
@@ -1210,8 +1252,8 @@ Button Index mapping
       "♭"   , nullptr, "m7-5" , { command::chord_semitone, 1,                               command::chord_modifier, KANTANMusic_Modifier_m7_5 },
       "♯"   , nullptr, "m7-5" , { command::chord_semitone, 2,                               command::chord_modifier, KANTANMusic_Modifier_m7_5 },
       "5"   , nullptr, "/7"   , { command::chord_bass_degree, 7, command::chord_degree, 5 },
-      "", " -1" , "slot" , { command::slot_select_ud, command::slot_select_ud_t::slot_prev },
-      "", " +1" , "slot" , { command::slot_select_ud, command::slot_select_ud_t::slot_next },
+      "", " -1" , "Sec." , { command::slot_select_ud, command::slot_select_ud_t::slot_prev },
+      "", " +1" , "Sec." , { command::slot_select_ud, command::slot_select_ud_t::slot_next },
       nullptr,nullptr,nullptr, {},
     };
   };
@@ -1231,6 +1273,12 @@ Button Index mapping
       song_part_auto = 0,
       song_part_manual,
       song_part_max,
+    };
+
+    enum auto_song_advance_t : uint8_t {
+      auto_song_advance_automatic = 0,
+      auto_song_advance_tap_beat,
+      auto_song_advance_max,
     };
 
     enum sustain_state_t : uint8_t {
@@ -1524,13 +1572,15 @@ Button Index mapping
 
     // playbutton_table の並び:
     //   0〜69  : コード演奏系 (70件)
-    //   70     : Slot -1
-    //   71     : Slot +1
-    //   72     : --- (割り当てなし)
-    //   73〜136: Jump Slot 1〜64
+    //   70     : Section -1
+    //   71     : Section +1
+    //   72     : Previous Song
+    //   73     : Next Song
+    //   74     : --- (割り当てなし)
+    //   75〜138: Jump Section 1〜64
     static constexpr const size_t playbutton_slot_ud_index  = 70;   // Slot -1 のインデックス
-    static constexpr const size_t playbutton_play_size      = 73;   // PlayButton 用選択肢数 (コード+Slot±1+---)
-    static constexpr const size_t playbutton_slot_start_index = 73; // Jump Slot 先頭インデックス
+    static constexpr const size_t playbutton_play_size      = 75;   // PlayButton 用選択肢数 (コード+Section±1+Song±1+---)
+    static constexpr const size_t playbutton_slot_start_index = 75; // Jump Section 先頭インデックス
 
     static constexpr const control_assignment_t playbutton_table[] = {
       { "1"            , { "1"             , nullptr               }, { command::chord_degree, make_degree(1, false               ) } },
@@ -1603,73 +1653,75 @@ Button Index mapping
       { "sharp[dim]"   , { "♯ [ dim ]"      , nullptr              }, { command::chord_semitone, 2,                               command::chord_modifier, KANTANMusic_Modifier_dim  } },
       { "flat[m7_5]"   , { "♭ [ m7-5 ]"    , nullptr              }, { command::chord_semitone, 1,                               command::chord_modifier, KANTANMusic_Modifier_m7_5 } },
       { "sharp[m7_5]"  , { "♯ [ m7-5 ]"     , nullptr              }, { command::chord_semitone, 2,                               command::chord_modifier, KANTANMusic_Modifier_m7_5 } },
-      { "slot -1"      , { "Slot -1"       , "スロット -1"          }, { command::slot_select_ud  , command::slot_select_ud_t::slot_prev } },
-      { "slot +1"      , { "Slot +1"       , "スロット +1"          }, { command::slot_select_ud  , command::slot_select_ud_t::slot_next } },
+      { "slot -1"      , { "Section -1"    , "セクション -1"        }, { command::slot_select_ud  , command::slot_select_ud_t::slot_prev } },
+      { "slot +1"      , { "Section +1"    , "セクション +1"        }, { command::slot_select_ud  , command::slot_select_ud_t::slot_next } },
+      { "song previous", { "Previous Song" , "前のソング"            }, { command::song_select_ud  , command::song_select_ud_t::song_previous } },
+      { "song next"    , { "Next Song"     , "次のソング"            }, { command::song_select_ud  , command::song_select_ud_t::song_next } },
       { ""             , { "---"            , nullptr             }, {} },
-      { "jump slot 01" , { "slot 1"   , "スロット 1 へ"        }, { command::slot_select,  1 } },
-      { "jump slot 02" , { "slot 2"   , "スロット 2 へ"        }, { command::slot_select,  2 } },
-      { "jump slot 03" , { "slot 3"   , "スロット 3 へ"        }, { command::slot_select,  3 } },
-      { "jump slot 04" , { "slot 4"   , "スロット 4 へ"        }, { command::slot_select,  4 } },
-      { "jump slot 05" , { "slot 5"   , "スロット 5 へ"        }, { command::slot_select,  5 } },
-      { "jump slot 06" , { "slot 6"   , "スロット 6 へ"        }, { command::slot_select,  6 } },
-      { "jump slot 07" , { "slot 7"   , "スロット 7 へ"        }, { command::slot_select,  7 } },
-      { "jump slot 08" , { "slot 8"   , "スロット 8 へ"        }, { command::slot_select,  8 } },
-      { "jump slot 09" , { "slot 9"   , "スロット 9 へ"        }, { command::slot_select,  9 } },
-      { "jump slot 10" , { "slot 10"  , "スロット 10 へ"       }, { command::slot_select, 10 } },
-      { "jump slot 11" , { "slot 11"  , "スロット 11 へ"       }, { command::slot_select, 11 } },
-      { "jump slot 12" , { "slot 12"  , "スロット 12 へ"       }, { command::slot_select, 12 } },
-      { "jump slot 13" , { "slot 13"  , "スロット 13 へ"       }, { command::slot_select, 13 } },
-      { "jump slot 14" , { "slot 14"  , "スロット 14 へ"       }, { command::slot_select, 14 } },
-      { "jump slot 15" , { "slot 15"  , "スロット 15 へ"       }, { command::slot_select, 15 } },
-      { "jump slot 16" , { "slot 16"  , "スロット 16 へ"       }, { command::slot_select, 16 } },
-      { "jump slot 17" , { "slot 17"  , "スロット 17 へ"       }, { command::slot_select, 17 } },
-      { "jump slot 18" , { "slot 18"  , "スロット 18 へ"       }, { command::slot_select, 18 } },
-      { "jump slot 19" , { "slot 19"  , "スロット 19 へ"       }, { command::slot_select, 19 } },
-      { "jump slot 20" , { "slot 20"  , "スロット 20 へ"       }, { command::slot_select, 20 } },
-      { "jump slot 21" , { "slot 21"  , "スロット 21 へ"       }, { command::slot_select, 21 } },
-      { "jump slot 22" , { "slot 22"  , "スロット 22 へ"       }, { command::slot_select, 22 } },
-      { "jump slot 23" , { "slot 23"  , "スロット 23 へ"       }, { command::slot_select, 23 } },
-      { "jump slot 24" , { "slot 24"  , "スロット 24 へ"       }, { command::slot_select, 24 } },
-      { "jump slot 25" , { "slot 25"  , "スロット 25 へ"       }, { command::slot_select, 25 } },
-      { "jump slot 26" , { "slot 26"  , "スロット 26 へ"       }, { command::slot_select, 26 } },
-      { "jump slot 27" , { "slot 27"  , "スロット 27 へ"       }, { command::slot_select, 27 } },
-      { "jump slot 28" , { "slot 28"  , "スロット 28 へ"       }, { command::slot_select, 28 } },
-      { "jump slot 29" , { "slot 29"  , "スロット 29 へ"       }, { command::slot_select, 29 } },
-      { "jump slot 30" , { "slot 30"  , "スロット 30 へ"       }, { command::slot_select, 30 } },
-      { "jump slot 31" , { "slot 31"  , "スロット 31 へ"       }, { command::slot_select, 31 } },
-      { "jump slot 32" , { "slot 32"  , "スロット 32 へ"       }, { command::slot_select, 32 } },
-      { "jump slot 33" , { "slot 33"  , "スロット 33 へ"       }, { command::slot_select, 33 } },
-      { "jump slot 34" , { "slot 34"  , "スロット 34 へ"       }, { command::slot_select, 34 } },
-      { "jump slot 35" , { "slot 35"  , "スロット 35 へ"       }, { command::slot_select, 35 } },
-      { "jump slot 36" , { "slot 36"  , "スロット 36 へ"       }, { command::slot_select, 36 } },
-      { "jump slot 37" , { "slot 37"  , "スロット 37 へ"       }, { command::slot_select, 37 } },
-      { "jump slot 38" , { "slot 38"  , "スロット 38 へ"       }, { command::slot_select, 38 } },
-      { "jump slot 39" , { "slot 39"  , "スロット 39 へ"       }, { command::slot_select, 39 } },
-      { "jump slot 40" , { "slot 40"  , "スロット 40 へ"       }, { command::slot_select, 40 } },
-      { "jump slot 41" , { "slot 41"  , "スロット 41 へ"       }, { command::slot_select, 41 } },
-      { "jump slot 42" , { "slot 42"  , "スロット 42 へ"       }, { command::slot_select, 42 } },
-      { "jump slot 43" , { "slot 43"  , "スロット 43 へ"       }, { command::slot_select, 43 } },
-      { "jump slot 44" , { "slot 44"  , "スロット 44 へ"       }, { command::slot_select, 44 } },
-      { "jump slot 45" , { "slot 45"  , "スロット 45 へ"       }, { command::slot_select, 45 } },
-      { "jump slot 46" , { "slot 46"  , "スロット 46 へ"       }, { command::slot_select, 46 } },
-      { "jump slot 47" , { "slot 47"  , "スロット 47 へ"       }, { command::slot_select, 47 } },
-      { "jump slot 48" , { "slot 48"  , "スロット 48 へ"       }, { command::slot_select, 48 } },
-      { "jump slot 49" , { "slot 49"  , "スロット 49 へ"       }, { command::slot_select, 49 } },
-      { "jump slot 50" , { "slot 50"  , "スロット 50 へ"       }, { command::slot_select, 50 } },
-      { "jump slot 51" , { "slot 51"  , "スロット 51 へ"       }, { command::slot_select, 51 } },
-      { "jump slot 52" , { "slot 52"  , "スロット 52 へ"       }, { command::slot_select, 52 } },
-      { "jump slot 53" , { "slot 53"  , "スロット 53 へ"       }, { command::slot_select, 53 } },
-      { "jump slot 54" , { "slot 54"  , "スロット 54 へ"       }, { command::slot_select, 54 } },
-      { "jump slot 55" , { "slot 55"  , "スロット 55 へ"       }, { command::slot_select, 55 } },
-      { "jump slot 56" , { "slot 56"  , "スロット 56 へ"       }, { command::slot_select, 56 } },
-      { "jump slot 57" , { "slot 57"  , "スロット 57 へ"       }, { command::slot_select, 57 } },
-      { "jump slot 58" , { "slot 58"  , "スロット 58 へ"       }, { command::slot_select, 58 } },
-      { "jump slot 59" , { "slot 59"  , "スロット 59 へ"       }, { command::slot_select, 59 } },
-      { "jump slot 60" , { "slot 60"  , "スロット 60 へ"       }, { command::slot_select, 60 } },
-      { "jump slot 61" , { "slot 61"  , "スロット 61 へ"       }, { command::slot_select, 61 } },
-      { "jump slot 62" , { "slot 62"  , "スロット 62 へ"       }, { command::slot_select, 62 } },
-      { "jump slot 63" , { "slot 63"  , "スロット 63 へ"       }, { command::slot_select, 63 } },
-      { "jump slot 64" , { "slot 64"  , "スロット 64 へ"       }, { command::slot_select, 64 } },
+      { "jump slot 01" , { "Section 1"   , "セクション 1 へ"        }, { command::slot_select,  1 } },
+      { "jump slot 02" , { "Section 2"   , "セクション 2 へ"        }, { command::slot_select,  2 } },
+      { "jump slot 03" , { "Section 3"   , "セクション 3 へ"        }, { command::slot_select,  3 } },
+      { "jump slot 04" , { "Section 4"   , "セクション 4 へ"        }, { command::slot_select,  4 } },
+      { "jump slot 05" , { "Section 5"   , "セクション 5 へ"        }, { command::slot_select,  5 } },
+      { "jump slot 06" , { "Section 6"   , "セクション 6 へ"        }, { command::slot_select,  6 } },
+      { "jump slot 07" , { "Section 7"   , "セクション 7 へ"        }, { command::slot_select,  7 } },
+      { "jump slot 08" , { "Section 8"   , "セクション 8 へ"        }, { command::slot_select,  8 } },
+      { "jump slot 09" , { "Section 9"   , "セクション 9 へ"        }, { command::slot_select,  9 } },
+      { "jump slot 10" , { "Section 10"  , "セクション 10 へ"       }, { command::slot_select, 10 } },
+      { "jump slot 11" , { "Section 11"  , "セクション 11 へ"       }, { command::slot_select, 11 } },
+      { "jump slot 12" , { "Section 12"  , "セクション 12 へ"       }, { command::slot_select, 12 } },
+      { "jump slot 13" , { "Section 13"  , "セクション 13 へ"       }, { command::slot_select, 13 } },
+      { "jump slot 14" , { "Section 14"  , "セクション 14 へ"       }, { command::slot_select, 14 } },
+      { "jump slot 15" , { "Section 15"  , "セクション 15 へ"       }, { command::slot_select, 15 } },
+      { "jump slot 16" , { "Section 16"  , "セクション 16 へ"       }, { command::slot_select, 16 } },
+      { "jump slot 17" , { "Section 17"  , "セクション 17 へ"       }, { command::slot_select, 17 } },
+      { "jump slot 18" , { "Section 18"  , "セクション 18 へ"       }, { command::slot_select, 18 } },
+      { "jump slot 19" , { "Section 19"  , "セクション 19 へ"       }, { command::slot_select, 19 } },
+      { "jump slot 20" , { "Section 20"  , "セクション 20 へ"       }, { command::slot_select, 20 } },
+      { "jump slot 21" , { "Section 21"  , "セクション 21 へ"       }, { command::slot_select, 21 } },
+      { "jump slot 22" , { "Section 22"  , "セクション 22 へ"       }, { command::slot_select, 22 } },
+      { "jump slot 23" , { "Section 23"  , "セクション 23 へ"       }, { command::slot_select, 23 } },
+      { "jump slot 24" , { "Section 24"  , "セクション 24 へ"       }, { command::slot_select, 24 } },
+      { "jump slot 25" , { "Section 25"  , "セクション 25 へ"       }, { command::slot_select, 25 } },
+      { "jump slot 26" , { "Section 26"  , "セクション 26 へ"       }, { command::slot_select, 26 } },
+      { "jump slot 27" , { "Section 27"  , "セクション 27 へ"       }, { command::slot_select, 27 } },
+      { "jump slot 28" , { "Section 28"  , "セクション 28 へ"       }, { command::slot_select, 28 } },
+      { "jump slot 29" , { "Section 29"  , "セクション 29 へ"       }, { command::slot_select, 29 } },
+      { "jump slot 30" , { "Section 30"  , "セクション 30 へ"       }, { command::slot_select, 30 } },
+      { "jump slot 31" , { "Section 31"  , "セクション 31 へ"       }, { command::slot_select, 31 } },
+      { "jump slot 32" , { "Section 32"  , "セクション 32 へ"       }, { command::slot_select, 32 } },
+      { "jump slot 33" , { "Section 33"  , "セクション 33 へ"       }, { command::slot_select, 33 } },
+      { "jump slot 34" , { "Section 34"  , "セクション 34 へ"       }, { command::slot_select, 34 } },
+      { "jump slot 35" , { "Section 35"  , "セクション 35 へ"       }, { command::slot_select, 35 } },
+      { "jump slot 36" , { "Section 36"  , "セクション 36 へ"       }, { command::slot_select, 36 } },
+      { "jump slot 37" , { "Section 37"  , "セクション 37 へ"       }, { command::slot_select, 37 } },
+      { "jump slot 38" , { "Section 38"  , "セクション 38 へ"       }, { command::slot_select, 38 } },
+      { "jump slot 39" , { "Section 39"  , "セクション 39 へ"       }, { command::slot_select, 39 } },
+      { "jump slot 40" , { "Section 40"  , "セクション 40 へ"       }, { command::slot_select, 40 } },
+      { "jump slot 41" , { "Section 41"  , "セクション 41 へ"       }, { command::slot_select, 41 } },
+      { "jump slot 42" , { "Section 42"  , "セクション 42 へ"       }, { command::slot_select, 42 } },
+      { "jump slot 43" , { "Section 43"  , "セクション 43 へ"       }, { command::slot_select, 43 } },
+      { "jump slot 44" , { "Section 44"  , "セクション 44 へ"       }, { command::slot_select, 44 } },
+      { "jump slot 45" , { "Section 45"  , "セクション 45 へ"       }, { command::slot_select, 45 } },
+      { "jump slot 46" , { "Section 46"  , "セクション 46 へ"       }, { command::slot_select, 46 } },
+      { "jump slot 47" , { "Section 47"  , "セクション 47 へ"       }, { command::slot_select, 47 } },
+      { "jump slot 48" , { "Section 48"  , "セクション 48 へ"       }, { command::slot_select, 48 } },
+      { "jump slot 49" , { "Section 49"  , "セクション 49 へ"       }, { command::slot_select, 49 } },
+      { "jump slot 50" , { "Section 50"  , "セクション 50 へ"       }, { command::slot_select, 50 } },
+      { "jump slot 51" , { "Section 51"  , "セクション 51 へ"       }, { command::slot_select, 51 } },
+      { "jump slot 52" , { "Section 52"  , "セクション 52 へ"       }, { command::slot_select, 52 } },
+      { "jump slot 53" , { "Section 53"  , "セクション 53 へ"       }, { command::slot_select, 53 } },
+      { "jump slot 54" , { "Section 54"  , "セクション 54 へ"       }, { command::slot_select, 54 } },
+      { "jump slot 55" , { "Section 55"  , "セクション 55 へ"       }, { command::slot_select, 55 } },
+      { "jump slot 56" , { "Section 56"  , "セクション 56 へ"       }, { command::slot_select, 56 } },
+      { "jump slot 57" , { "Section 57"  , "セクション 57 へ"       }, { command::slot_select, 57 } },
+      { "jump slot 58" , { "Section 58"  , "セクション 58 へ"       }, { command::slot_select, 58 } },
+      { "jump slot 59" , { "Section 59"  , "セクション 59 へ"       }, { command::slot_select, 59 } },
+      { "jump slot 60" , { "Section 60"  , "セクション 60 へ"       }, { command::slot_select, 60 } },
+      { "jump slot 61" , { "Section 61"  , "セクション 61 へ"       }, { command::slot_select, 61 } },
+      { "jump slot 62" , { "Section 62"  , "セクション 62 へ"       }, { command::slot_select, 62 } },
+      { "jump slot 63" , { "Section 63"  , "セクション 63 へ"       }, { command::slot_select, 63 } },
+      { "jump slot 64" , { "Section 64"  , "セクション 64 へ"       }, { command::slot_select, 64 } },
       { nullptr        , nullptr                                   , {} },
     };
     static constexpr const control_assignment_t external_table[] = {
@@ -1688,14 +1740,14 @@ Button Index mapping
       { "play 13"      , { "Play Button 13", "プレイボタン13"       },  {                               command::internal_button, 13 } },
       { "play 14"      , { "Play Button 14", "プレイボタン14"       },  {                               command::internal_button, 14 } },
       { "play 15"      , { "Play Button 15", "プレイボタン15"       },  {                               command::internal_button, 15 } },
-      { "slot 01"      , { "Slot Button 1" , "スロットボタン1"      },  {                               command::internal_button, 16 } },
-      { "slot 02"      , { "Slot Button 2" , "スロットボタン2"      },  {                               command::internal_button, 17 } },
-      { "slot 03"      , { "Slot Button 3" , "スロットボタン3"      },  {                               command::internal_button, 18 } },
-      { "slot 04"      , { "Slot Button 4" , "スロットボタン4"      },  {                               command::internal_button, 19 } },
-      { "slot 05"      , { "Slot Button 5" , "スロットボタン5"      },  { command::internal_button, 22, command::internal_button, 16 } },
-      { "slot 06"      , { "Slot Button 6" , "スロットボタン6"      },  { command::internal_button, 22, command::internal_button, 17 } },
-      { "slot 07"      , { "Slot Button 7" , "スロットボタン7"      },  { command::internal_button, 22, command::internal_button, 18 } },
-      { "slot 08"      , { "Slot Button 8" , "スロットボタン8"      },  { command::internal_button, 22, command::internal_button, 19 } },
+      { "slot 01"      , { "Section Button 1", "セクションボタン1"  },  {                               command::internal_button, 16 } },
+      { "slot 02"      , { "Section Button 2", "セクションボタン2"  },  {                               command::internal_button, 17 } },
+      { "slot 03"      , { "Section Button 3", "セクションボタン3"  },  {                               command::internal_button, 18 } },
+      { "slot 04"      , { "Section Button 4", "セクションボタン4"  },  {                               command::internal_button, 19 } },
+      { "slot 05"      , { "Section Button 5", "セクションボタン5"  },  { command::internal_button, 22, command::internal_button, 16 } },
+      { "slot 06"      , { "Section Button 6", "セクションボタン6"  },  { command::internal_button, 22, command::internal_button, 17 } },
+      { "slot 07"      , { "Section Button 7", "セクションボタン7"  },  { command::internal_button, 22, command::internal_button, 18 } },
+      { "slot 08"      , { "Section Button 8", "セクションボタン8"  },  { command::internal_button, 22, command::internal_button, 19 } },
       { "side l"       , { "Side Button L" , "左サイドボタン"       },  {                               command::internal_button, 20 } },
       { "side r"       , { "Side Button R" , "右サイドボタン"       },  {                               command::internal_button, 21 } },
       { "lever d"      , { "Lever Down"    , "シフトレバー下"       },  {                               command::internal_button, 22 } },
@@ -1709,7 +1761,7 @@ Button Index mapping
       { "dial 2 p"     , { "Dial 2 Push"   , "下ダイヤル押す"       },  {                               command::internal_button, 30 } },
       { "wheel l"      , { "Wheel Left"    , "ジョグダイヤル左回転" },  {                               command::internal_button, 31 } },
       { "wheel r"      , { "Wheel Right"   , "ジョグダイヤル右回転" },  {                               command::internal_button, 32 } },
-      { "beat"         , { "beat"          , "ビート"              }, {                                command::chord_beat     , 1 } },
+      { "beat"         , { "Beat"          , "ビート"              }, {                                command::chord_beat     , 1 } },
       { "1"            , { "1"             , nullptr               }, { command::chord_degree, make_degree(1                      ) } },
       { "2 flat"       , { "2♭"           , nullptr               }, { command::chord_degree, make_degree(2, false, semitone_flat) } },
       { "2"            , { "2"             , nullptr               }, { command::chord_degree, make_degree(2                      ) } },
@@ -1799,11 +1851,21 @@ Button Index mapping
       { "p4_edit"      , { "Part 4 Edit"    , "パート4 編集"       }, { command::part_edit_menu, 4 } },
       { "p5_edit"      , { "Part 5 Edit"    , "パート5 編集"       }, { command::part_edit_menu, 5 } },
       { "p6_edit"      , { "Part 6 Edit"    , "パート6 編集"       }, { command::part_edit_menu, 6 } },
-      { "slot -1"      , { "Slot -1"       , "スロット -1"          }, { command::slot_select_ud  , command::slot_select_ud_t::slot_prev } },
-      { "slot +1"      , { "Slot +1"       , "スロット +1"          }, { command::slot_select_ud  , command::slot_select_ud_t::slot_next } },
+      { "slot -1"      , { "Section -1"    , "セクション -1"        }, { command::slot_select_ud  , command::slot_select_ud_t::slot_prev } },
+      { "slot +1"      , { "Section +1"    , "セクション +1"        }, { command::slot_select_ud  , command::slot_select_ud_t::slot_next } },
+      { "song previous", { "Previous Song" , "前のソング"            }, { command::song_select_ud  , command::song_select_ud_t::song_previous } },
+      { "song next"    , { "Next Song"     , "次のソング"            }, { command::song_select_ud  , command::song_select_ud_t::song_next } },
       { ""             , { "---"            , nullptr             }, {} },
       { nullptr        , nullptr                                   , {} },
     };
+  }
+
+  namespace ctrl_assign {
+    static constexpr const control_assignment_t* directFunctionTable() {
+      const auto* entry = external_table;
+      while (entry->command.array[0].command == command::internal_button) { ++entry; }
+      return entry;
+    }
   }
 
   namespace ntp {

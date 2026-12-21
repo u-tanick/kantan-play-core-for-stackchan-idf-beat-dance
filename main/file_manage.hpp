@@ -106,6 +106,7 @@ public:
   uint32_t mediaGeneration(void) const { return _media_generation; }
   bool isMounted(void) const { return _media_state == sd_media_state_t::mounted && _is_begin; }
   bool takeMediaError(void);
+  int64_t availableBytes();
   int getFileSize(const char* path) override;
   int loadFromFileToMemory(const char* path, uint8_t* dst, size_t max_length) override;
   int saveFromMemoryToFile(const char* path, const uint8_t* data, size_t length) override;
@@ -207,6 +208,10 @@ struct memory_info_t {
   uint8_t* data = nullptr;
   size_t size = 0;
   def::app::data_type_t dir_type;
+  // Genre presets have two user-facing meanings: applying an arrangement to
+  // the current composition, or starting a completely new Song from one.
+  // Carry that intent with the queued file instead of relying on global state.
+  bool replace_song_on_load = false;
 
   void release(void);
 
@@ -255,6 +260,13 @@ public:
 
   // ファイルを読み込む。
   memory_info_t* loadFile(def::app::data_type_t dir_type, const char* file_name);
+
+  // ソングを読み込みキューへ追加する。
+  // 付随するコントロールマッピングは、ソング本体の読み込み成功後に
+  // task_operator 側で同名の .kmap から切り替える。
+  // 戻り値はキューに積んだ memory_info のインデックス。失敗時は -1。
+  int queueSongLoad(def::app::data_type_t dir_type, const char* file_name,
+                    bool replace_song_on_load = false);
 
   // ファイルを保存する。保存が終わったら system_registry経由でcommandを発行する
   bool saveFile(def::app::data_type_t dir_type, size_t memory_index);

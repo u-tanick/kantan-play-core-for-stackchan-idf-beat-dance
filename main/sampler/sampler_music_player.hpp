@@ -28,6 +28,7 @@ public:
   static uint32_t positionSeconds(void);
   static uint32_t positionMilliseconds(void);
   static uint32_t durationSeconds(void);
+  static uint16_t sourceBpmX100(void);
   static uint32_t underruns(void);
   static bool hasTrack(void);
   static const char* path(void);

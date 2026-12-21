@@ -126,10 +126,12 @@ asm (\
 // ソングプリセット: Dance / Funk / R&B / Jazz / Latin / Acoustic / Ballad / Specialty
 // (各カテゴリにデータが追加されたら IMPORT_FILE ブロックをここに追加する)
 
-// ソングプリセット: 楽曲データ
+// ソングプリセット: 楽曲データ (KANTAN Sampler 未使用; Windows GNU as の UTF-8 パス制約回避 & Flash 節約)
+#if !defined(KANPLAY_SAMPLER)
 #define ENTRY(idx, filename) IMPORT_FILE(.rodata, "song_song/", filename, ss_##idx);
 #include "../incbin/preset/song_song/_list.inl"
 #undef ENTRY
+#endif
 
 // コード進行プリセット
 #define ENTRY(idx, filename) IMPORT_FILE(.rodata, "progression/", filename, prog_##idx);
@@ -280,11 +282,13 @@ static const incbin_file_t incbin_song_genre_rock[] = {
 // (データが追加されたら各カテゴリの ENTRY ブロックをここに追加する)
 
 // ソングプリセット: 楽曲データ
+#if !defined(KANPLAY_SAMPLER)
 #define ENTRY(idx, filename) { filename_ss_##idx, ss_##idx, (size_t)sizeof_ss_##idx },
 static const incbin_file_t incbin_song_song[] = {
 #include "../incbin/preset/song_song/_list.inl"
 };
 #undef ENTRY
+#endif
 
 // コード進行プリセット
 #define ENTRY(idx, filename) { filename_prog_##idx, prog_##idx, (size_t)sizeof_prog_##idx },
@@ -312,7 +316,11 @@ storage_littlefs_t storage_littlefs;
 file_manage_t file_manage;
 
 static storage_incbin_t storage_incbin_progression { incbin_progression, sizeof(incbin_progression) / sizeof(incbin_progression[0]) };
+#if !defined(KANPLAY_SAMPLER)
 static storage_incbin_t storage_incbin_song_song   { incbin_song_song,   sizeof(incbin_song_song)   / sizeof(incbin_song_song[0]) };
+#else
+static storage_incbin_t storage_incbin_song_song   { nullptr, 0 };
+#endif
 static storage_incbin_t storage_incbin_song_blank  { incbin_song_blank,  sizeof(incbin_song_blank)  / sizeof(incbin_song_blank[0]) };
 static storage_incbin_t storage_incbin_arp_guitar  { incbin_arp_guitar,  sizeof(incbin_arp_guitar)  / sizeof(incbin_arp_guitar[0]) };
 static storage_incbin_t storage_incbin_arp_empty   { nullptr, 0 };
@@ -388,6 +396,7 @@ static std::string trimExtension(const std::string& filename)
 void memory_info_t::release(void) {
   filename.clear();
   size = 0;
+  replace_song_on_load = false;
   if (data) {
     m5gfx::heap_free(data);
     data = nullptr;
@@ -544,6 +553,20 @@ bool storage_sd_t::takeMediaError(void)
   const bool pending = _media_error_pending;
   _media_error_pending = false;
   return pending;
+}
+
+int64_t storage_sd_t::availableBytes()
+{
+  if (!isMounted()) { return -1; }
+#if !defined(M5UNIFIED_PC_BUILD) && !KANPLAY_USE_VFS_SD && __has_include(<SdFat.h>)
+  spi_lock();
+  const int32_t clusters = SD.vol()->freeClusterCount();
+  const uint32_t bytes = SD.vol()->bytesPerCluster();
+  spi_unlock();
+  return clusters < 0 || !bytes ? -1 : (int64_t)clusters * bytes;
+#else
+  return -1;
+#endif
 }
 
 int storage_sd_t::getFileSize(const char* path)
@@ -1666,6 +1689,19 @@ M5_LOGV(" loaded:%s size:%d", fullpath.c_str(), memory->size);
   }
 M5_LOGE(" load failed:%s", fullpath.c_str());
   return nullptr;
+}
+
+int file_manage_t::queueSongLoad(def::app::data_type_t dir_type, const char* file_name,
+                                 bool replace_song_on_load)
+{
+  if (file_name == nullptr || file_name[0] == '\0') { return -1; }
+
+  auto mem = loadFile(dir_type, file_name);
+  if (mem == nullptr) { return -1; }
+
+  mem->replace_song_on_load = replace_song_on_load;
+  system_registry->operator_command.addQueue({ def::command::file_load_notify, mem->index });
+  return mem->index;
 }
 
 bool file_manage_t::saveFile(def::app::data_type_t dir_type, size_t memory_index)

@@ -1,0 +1,88 @@
+[
+  {
+    "title": "Cat",
+    "tag": "Animals",
+    "file": "Cat.wav",
+    "size": 77186,
+    "crc": 1977395755,
+    "frames": 38571,
+    "rate": 48000
+  },
+  {
+    "title": "Sheep",
+    "tag": "Animals",
+    "file": "Sheep.wav",
+    "size": 46690,
+    "crc": 2501263737,
+    "frames": 23323,
+    "rate": 48000
+  },
+  {
+    "title": "Laser",
+    "tag": "Arcade",
+    "file": "Laser.wav",
+    "size": 75996,
+    "crc": 2677939033,
+    "frames": 37976,
+    "rate": 48000
+  },
+  {
+    "title": "Jump",
+    "tag": "Arcade",
+    "file": "Jump.wav",
+    "size": 32786,
+    "crc": 266828372,
+    "frames": 16371,
+    "rate": 48000
+  },
+  {
+    "title": "Air Horn",
+    "tag": "Effects",
+    "file": "Air-Horn.wav",
+    "size": 60566,
+    "crc": 3108913594,
+    "frames": 30261,
+    "rate": 32000
+  },
+  {
+    "kind": "kits",
+    "title": "FX Pads",
+    "tag": "Effects",
+    "file": "FX Pads.ktkit",
+    "sounds": [
+      "Cat.wav",
+      "Sheep.wav",
+      "Laser.wav",
+      "Jump.wav",
+      "Air-Horn.wav"
+    ],
+    "kitType": "beat"
+  },
+  {
+    "kind": "kits",
+    "title": "FX Pads",
+    "tag": "Effects",
+    "file": "FX Pads Sample.ktkit",
+    "sounds": [
+      "Cat.wav",
+      "Sheep.wav",
+      "Laser.wav",
+      "Jump.wav",
+      "Air-Horn.wav"
+    ],
+    "kitType": "sample"
+  },
+  {
+    "kind": "projects",
+    "title": "FX Playground",
+    "tag": "Starter",
+    "file": "FX Playground.json",
+    "sounds": [
+      "Cat.wav",
+      "Sheep.wav",
+      "Laser.wav",
+      "Jump.wav",
+      "Air-Horn.wav"
+    ]
+  }
+]

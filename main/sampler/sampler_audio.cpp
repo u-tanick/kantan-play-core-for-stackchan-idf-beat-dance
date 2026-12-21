@@ -9,6 +9,7 @@
 #include <M5Unified.h>
 
 #include "sampler_audio.hpp"
+#include "sampler_beat_preview.hpp"
 #include "sampler_amy_engine.hpp"
 #include "sampler_performance_probe.hpp"
 #include "sampler_pcm_render.hpp"
@@ -270,6 +271,8 @@ static volatile uint8_t processing_load_q8 = 0;
 static volatile uint8_t processing_peak_q8 = 0;
 static volatile bool live_wave_capture_enabled = false;
 static volatile bool live_wave_clear_pending = false;
+// Lock-free 3-bus max-held envelope snapshot (beat | parts<<8 | music<<16 | duck<<24)
+static uint32_t beat_dance_env_packed = 0;
 
 struct fx_state_t {
   volatile bool active = false;
@@ -287,6 +290,12 @@ static int32_t filter_l = 0;
 static int32_t filter_r = 0;
 static volatile uint32_t fx_quantize_step_frames = output_sample_rate / 8u;
 static uint32_t gater_phase = 0;
+static uint32_t gater_transport_phase = 0;
+static uint32_t gater_step_frames = 0;
+static uint8_t gater_amount = 0;
+static volatile uint32_t gater_phase_request_frames = 0;
+static volatile uint32_t gater_phase_request = 0;
+static uint32_t gater_phase_request_seen = 0;
 static int32_t crusher_hold_l = 0;
 static int32_t crusher_hold_r = 0;
 static uint8_t crusher_hold_remaining = 0;
@@ -322,6 +331,7 @@ struct deck_buffer_t {
   volatile bool enabled = false;
   volatile bool reset_pending = false;
   uint64_t write_frames = 0;
+  uint32_t write_index = 0;  // Next physical slot, maintained by the I2S writer.
   uint32_t valid_frames = 0;
   uint32_t recent_frames = 0;
 };
@@ -330,20 +340,32 @@ static deck_buffer_t deck_buffer;
 enum class master_scratch_state_t : uint8_t { idle, active, releasing };
 struct master_scratch_t {
   volatile bool requested = false;
-  volatile int16_t rate_q8 = 0;
+  volatile int8_t target_direction = 0;
+  volatile uint32_t motion_request = 0;
+  volatile bool target_reached = false;
   int64_t read_fp = 0;
+  int64_t window_min_fp = 0;
+  int64_t window_max_fp = 0;
+  int64_t motion_start_fp = 0;
+  int64_t motion_target_fp = 0;
+  uint64_t motion_phase_q32 = 0;
+  uint64_t motion_phase_step_q32 = 0;
+  uint32_t motion_request_seen = 0;
   uint16_t fade_frames = 0;
+  bool window_locked = false;
   master_scratch_state_t state = master_scratch_state_t::idle;
 };
 static master_scratch_t master_scratch;
 static constexpr uint16_t deck_crossfade_frames = output_sample_rate * 10u / 1000u;
 static constexpr uint32_t scratch_headroom_frames = output_sample_rate * 72u / 1000u;
+static constexpr uint16_t scratch_peak_rate_q8 = 512;  // 2.0x at the S-curve midpoint
 
 enum class master_repeat_state_t : uint8_t { idle, capturing, active, releasing };
 struct master_repeat_t {
   volatile bool requested = false;
   volatile uint32_t requested_frames = 1;
   volatile uint32_t requested_capture_frames = 1;
+  volatile uint32_t requested_lookback_frames = 0;
   uint64_t start_frame = 0;
   int64_t read_fp = 0;
   uint32_t repeat_frames = 1;
@@ -788,6 +810,16 @@ uint8_t sampler_audio_t::processingPeakQ8(void)
   return processing_peak_q8;
 }
 
+void sampler_audio_t::consumeEnvelopeSnapshot(uint8_t* beat_env, uint8_t* parts_env,
+                                              uint8_t* music_env, uint8_t* limiter_duck)
+{
+  const uint32_t packed = __atomic_exchange_n(&beat_dance_env_packed, 0u, __ATOMIC_ACQ_REL);
+  if (beat_env)     *beat_env     = (uint8_t)(packed & 0xFFu);
+  if (parts_env)    *parts_env    = (uint8_t)((packed >> 8) & 0xFFu);
+  if (music_env)    *music_env    = (uint8_t)((packed >> 16) & 0xFFu);
+  if (limiter_duck) *limiter_duck = (uint8_t)((packed >> 24) & 0xFFu);
+}
+
 void sampler_audio_t::setLiveWaveCapture(bool enabled)
 {
   if (live_wave_capture_enabled == enabled) { return; }
@@ -964,6 +996,13 @@ void sampler_audio_t::setFxQuantizeStepMs(uint32_t step_ms)
     ((uint64_t)output_sample_rate * std::max<uint32_t>(1, step_ms)) / 1000u);
 }
 
+void sampler_audio_t::setFxGaterTransportPhaseMs(uint32_t phase_ms)
+{
+  gater_phase_request_frames = (uint32_t)(
+    ((uint64_t)output_sample_rate * phase_ms) / 1000u);
+  gater_phase_request = gater_phase_request + 1u;
+}
+
 void sampler_audio_t::setFxTargetMask(uint8_t mask)
 {
   mask &= fx_target_all;
@@ -1049,9 +1088,16 @@ void sampler_audio_t::setMasterScratch(bool active)
   }
 }
 
-void sampler_audio_t::setMasterScratchRateQ8(int16_t rate_q8)
+void sampler_audio_t::setMasterScratchTargetDirection(int8_t direction)
 {
-  master_scratch.rate_q8 = std::clamp<int16_t>(rate_q8, -512, 512);
+  master_scratch.target_direction = direction < 0 ? -1 : direction > 0 ? 1 : 0;
+  master_scratch.target_reached = false;
+  master_scratch.motion_request = master_scratch.motion_request + 1u;
+}
+
+bool sampler_audio_t::masterScratchTargetReached(void)
+{
+  return master_scratch.target_reached;
 }
 
 bool sampler_audio_t::masterScratchAvailable(void)
@@ -1069,8 +1115,9 @@ void sampler_audio_t::setMasterRepeatFrames(uint32_t repeat_frames, uint32_t cap
   master_repeat.requested_capture_frames = capture_frames;
 }
 
-void sampler_audio_t::setMasterRepeat(bool active)
+void sampler_audio_t::setMasterRepeat(bool active, uint32_t lookback_frames)
 {
+  if (active) { master_repeat.requested_lookback_frames = lookback_frames; }
   master_repeat.requested = active && tape_stop.pcm != nullptr
                           && deck_buffer.enabled;
   if (active) {
@@ -1543,9 +1590,15 @@ static inline void reset_deck_history_if_pending(void)
 {
   if (!deck_buffer.reset_pending) { return; }
   deck_buffer.write_frames = 0;
+  deck_buffer.write_index = 0;
   deck_buffer.valid_frames = 0;
   deck_buffer.recent_frames = 0;
   master_scratch.state = master_scratch_state_t::idle;
+  master_scratch.target_reached = false;
+  master_scratch.window_locked = false;
+  master_scratch.motion_phase_q32 = 0;
+  master_scratch.motion_phase_step_q32 = 0;
+  master_scratch.motion_request_seen = master_scratch.motion_request;
   master_repeat.state = master_repeat_state_t::idle;
   tape_stop.state = tape_stop_state_t::idle;
   deck_buffer.reset_pending = false;
@@ -1555,6 +1608,16 @@ static inline void write_deck_frame(int64_t l, int64_t r)
 {
   if (!deck_buffer.enabled || !tape_stop.pcm || tape_stop.capacity == 0) { return; }
   reset_deck_history_if_pending();
+  // A real record keeps the same groove under the hand. Freeze the captured
+  // Scratch window until the gesture fully rejoins the live mix, otherwise a
+  // long or repeated rub would eventually overwrite the sound being moved.
+  if (master_scratch.requested) { return; }
+  if (master_scratch.window_locked) {
+    master_scratch.window_locked = false;
+    // The writer skipped time while the dry transport continued. Only frames
+    // written from this point are contiguous enough for the next Scratch.
+    deck_buffer.recent_frames = 0;
+  }
   // Once the complete Repeat source is present, preserve it in place. The
   // dry engine still runs; Deck recording resumes as soon as Repeat releases.
   if (master_repeat.requested
@@ -1570,9 +1633,10 @@ static inline void write_deck_frame(int64_t l, int64_t r)
    && master_repeat.state == master_repeat_state_t::active) {
     deck_buffer.recent_frames = 0;
   }
-  const uint32_t index = (uint32_t)(deck_buffer.write_frames % tape_stop.capacity);
+  const uint32_t index = deck_buffer.write_index;
   tape_stop.pcm[index * 2u] = tape_stop_pcm16(l);
   tape_stop.pcm[index * 2u + 1u] = tape_stop_pcm16(r);
+  deck_buffer.write_index = index + 1u == tape_stop.capacity ? 0 : index + 1u;
   ++deck_buffer.write_frames;
   if (deck_buffer.valid_frames < tape_stop.capacity) { ++deck_buffer.valid_frames; }
   if (deck_buffer.recent_frames < tape_stop.capacity) { ++deck_buffer.recent_frames; }
@@ -1586,9 +1650,11 @@ static inline bool read_deck_frame(int64_t read_fp, int64_t& l, int64_t& r)
   int64_t frame = read_fp >> 16;
   if (frame < oldest) { frame = oldest; }
   if (frame > newest) { frame = newest; }
-  const int64_t next_frame = std::min<int64_t>(newest, frame + 1);
-  const uint32_t index = (uint32_t)((uint64_t)frame % tape_stop.capacity);
-  const uint32_t next = (uint32_t)((uint64_t)next_frame % tape_stop.capacity);
+  // The clamped frame is within one ring length behind the writer.
+  const uint32_t back = (uint32_t)(deck_buffer.write_frames - (uint64_t)frame);
+  const uint32_t index = deck_buffer.write_index >= back ? deck_buffer.write_index - back
+    : tape_stop.capacity - (back - deck_buffer.write_index);
+  const uint32_t next = frame == newest ? index : (index + 1u == tape_stop.capacity ? 0 : index + 1u);
   const uint16_t fraction = (uint16_t)(read_fp & 0xFFFFu);
   const int32_t left0 = tape_stop_pcm32(tape_stop.pcm[index * 2u]);
   const int32_t left1 = tape_stop_pcm32(tape_stop.pcm[next * 2u]);
@@ -1701,17 +1767,87 @@ static inline bool process_master_delay(int64_t& l, int64_t& r)
   return true;
 }
 
+static inline void begin_master_scratch_curve(int8_t direction)
+{
+  master_scratch.motion_request_seen = master_scratch.motion_request;
+  if (direction == 0) {
+    master_scratch.motion_phase_q32 = 0;
+    master_scratch.motion_phase_step_q32 = 0;
+    master_scratch.target_reached = true;
+    return;
+  }
+
+  master_scratch.motion_start_fp = master_scratch.read_fp;
+  master_scratch.motion_target_fp = direction < 0
+    ? master_scratch.window_min_fp : master_scratch.window_max_fp;
+  const uint64_t distance_fp = master_scratch.motion_target_fp >= master_scratch.read_fp
+    ? (uint64_t)(master_scratch.motion_target_fp - master_scratch.read_fp)
+    : (uint64_t)(master_scratch.read_fp - master_scratch.motion_target_fp);
+  if (distance_fp == 0) {
+    master_scratch.motion_phase_q32 = 1ull << 32;
+    master_scratch.motion_phase_step_q32 = 0;
+    master_scratch.target_reached = true;
+    return;
+  }
+
+  const uint32_t distance_frames = (uint32_t)((distance_fp + 0xFFFFu) >> 16);
+  // Smoothstep peaks at 1.5 times its average speed. Choose the duration so
+  // that the midpoint reaches 2.0x while both endpoints arrive at zero speed.
+  const uint32_t duration_frames = std::max<uint32_t>(
+    2u, (distance_frames * 384u + scratch_peak_rate_q8 - 1u) / scratch_peak_rate_q8);
+  master_scratch.motion_phase_q32 = 0;
+  master_scratch.motion_phase_step_q32 = ((1ull << 32) + duration_frames - 1u)
+                                       / duration_frames;
+  master_scratch.target_reached = false;
+}
+
+static inline void advance_master_scratch_curve(void)
+{
+  if (master_scratch.motion_phase_step_q32 == 0) { return; }
+  const uint64_t complete = 1ull << 32;
+  master_scratch.motion_phase_q32 = std::min<uint64_t>(
+    complete, master_scratch.motion_phase_q32 + master_scratch.motion_phase_step_q32);
+  if (master_scratch.motion_phase_q32 >= complete) {
+    master_scratch.read_fp = master_scratch.motion_target_fp;
+    master_scratch.motion_phase_step_q32 = 0;
+    master_scratch.target_reached = true;
+    return;
+  }
+
+  const uint32_t phase_q20 = (uint32_t)(master_scratch.motion_phase_q32 >> 12);
+  // Keep the complete Q60 product until the final shift. Truncating phase²
+  // first can make tiny backwards steps near the ends of the curve.
+  const uint32_t smooth_q20 = (uint32_t)(((uint64_t)phase_q20 * phase_q20
+    * (3u * 1048576u - 2u * phase_q20)) >> 40);
+  const int64_t distance_fp = master_scratch.motion_target_fp
+                            - master_scratch.motion_start_fp;
+  master_scratch.read_fp = master_scratch.motion_start_fp
+                         + ((distance_fp * (int64_t)smooth_q20) >> 20);
+}
+
 static inline void process_master_scratch(int64_t& l, int64_t& r)
 {
   if (master_scratch.requested && (master_scratch.state == master_scratch_state_t::idle
                                 || master_scratch.state == master_scratch_state_t::releasing)) {
-    if (deck_buffer.valid_frames < 2) { return; }
-    const uint32_t headroom = std::min<uint32_t>(scratch_headroom_frames,
-      deck_buffer.recent_frames > 1 ? deck_buffer.recent_frames - 1 : 0);
-    const int64_t start = (int64_t)deck_buffer.write_frames - 1 - headroom;
-    master_scratch.read_fp = start << 16;
+    if (deck_buffer.recent_frames < 3) {
+      master_scratch.target_reached = true;
+      return;
+    }
+    // Put the first cursor in the centre of one immutable, symmetric window.
+    // Both a forward-first Baby Scratch and a reverse-first pull therefore
+    // have the same amount of already-recorded material available.
+    const uint32_t half_window = std::min<uint32_t>(
+      scratch_headroom_frames, (deck_buffer.recent_frames - 1u) / 2u);
+    const int64_t newest = (int64_t)deck_buffer.write_frames - 1;
+    const int64_t centre = newest - half_window;
+    master_scratch.window_min_fp = (centre - half_window) << 16;
+    master_scratch.window_max_fp = (centre + half_window) << 16;
+    master_scratch.read_fp = centre << 16;
     master_scratch.fade_frames = 0;
+    master_scratch.target_reached = false;
+    master_scratch.window_locked = true;
     master_scratch.state = master_scratch_state_t::active;
+    begin_master_scratch_curve(master_scratch.target_direction);
   } else if (!master_scratch.requested
           && master_scratch.state == master_scratch_state_t::active) {
     master_scratch.fade_frames = 0;
@@ -1739,7 +1875,12 @@ static inline void process_master_scratch(int64_t& l, int64_t& r)
   }
   l = ((l * (32768u - wet_q15)) + (wet_l * wet_q15)) >> 15;
   r = ((r * (32768u - wet_q15)) + (wet_r * wet_q15)) >> 15;
-  master_scratch.read_fp += (int64_t)master_scratch.rate_q8 << 8;
+  if (master_scratch.motion_request_seen != master_scratch.motion_request) {
+    // A lever reversal retargets from the exact current cursor immediately.
+    // It never waits for a previously queued endpoint.
+    begin_master_scratch_curve(master_scratch.target_direction);
+  }
+  advance_master_scratch_curve();
 }
 
 static inline void update_master_repeat_length(void)
@@ -1761,9 +1902,12 @@ static inline void update_master_repeat_length(void)
 
 static inline void process_master_repeat(int64_t& l, int64_t& r)
 {
-  if (master_repeat.requested && master_repeat.state == master_repeat_state_t::idle) {
-    master_repeat.start_frame = deck_buffer.write_frames > 0
-      ? deck_buffer.write_frames - 1 : 0;
+  if (master_repeat.requested && (master_repeat.state == master_repeat_state_t::idle
+                              || master_repeat.state == master_repeat_state_t::releasing)) {
+    const uint32_t available = deck_buffer.recent_frames ? deck_buffer.recent_frames - 1 : 0;
+    const uint32_t requested = master_repeat.requested_lookback_frames;
+    const uint32_t back = std::min(requested, available);
+    master_repeat.start_frame = deck_buffer.write_frames ? deck_buffer.write_frames - 1 - back : 0;
     master_repeat.fade_frames = 0;
     update_master_repeat_length();
     master_repeat.read_fp = (int64_t)master_repeat.start_frame << 16;
@@ -1788,7 +1932,9 @@ static inline void process_master_repeat(int64_t& l, int64_t& r)
   const uint64_t repeat_end = master_repeat.start_frame + master_repeat.repeat_frames;
   if (master_repeat.state == master_repeat_state_t::capturing) {
     if (deck_buffer.write_frames <= repeat_end) { return; }
-    master_repeat.read_fp = (int64_t)master_repeat.start_frame << 16;
+    const uint64_t overshoot = deck_buffer.write_frames - repeat_end - 1;
+    master_repeat.read_fp = (int64_t)(master_repeat.start_frame
+      + (overshoot ? overshoot % master_repeat.repeat_frames : 0)) << 16;
     master_repeat.fade_frames = 0;
     master_repeat.state = master_repeat_state_t::active;
   }
@@ -1914,6 +2060,39 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
   if (tape_stop.state != tape_stop_state_t::idle) { process_tape_stop(l, r); }
 }
 
+static inline uint32_t gater_period_frames(uint8_t amount, uint32_t step_frames)
+{
+  const uint8_t level = (uint8_t)std::min<int>(4, (amount - 1) / 20);
+  uint32_t period = step_frames;
+  if (level == 0) { period *= 4u; }
+  else if (level == 1) { period *= 2u; }
+  else if (level == 3) { period = std::max<uint32_t>(1, period / 2u); }
+  else if (level == 4) { period = std::max<uint32_t>(1, period / 4u); }
+  return std::max<uint32_t>(4, period);
+}
+
+static inline uint32_t sync_gater_clock(uint8_t amount, uint32_t step_frames)
+{
+  const uint32_t master_period = std::max<uint32_t>(4, step_frames * 4u);
+  const uint32_t period = gater_period_frames(amount, step_frames);
+  const bool phase_requested = gater_phase_request_seen != gater_phase_request;
+  const bool step_changed = gater_step_frames != step_frames;
+  if (phase_requested) {
+    gater_phase_request_seen = gater_phase_request;
+    gater_transport_phase = gater_phase_request_frames % master_period;
+  } else if (step_changed) {
+    gater_transport_phase %= master_period;
+  }
+  if (phase_requested || step_changed || gater_amount != amount) {
+    // Derive every subdivision from one transport clock. Changing
+    // 4/2/1/0.5/0.25 Grid never creates a new off-beat origin.
+    gater_phase = gater_transport_phase % period;
+    gater_step_frames = step_frames;
+    gater_amount = amount;
+  }
+  return period;
+}
+
 static inline void process_master_fx(int64_t& l, int64_t& r)
 {
   if (fx[audio_fx_filter].active) {
@@ -1956,14 +2135,9 @@ static inline void process_master_fx(int64_t& l, int64_t& r)
   if (fx[audio_fx_gater].active) {
     const uint8_t amount = (uint8_t)std::clamp<int>(fx[audio_fx_gater].param, 0, 100);
     if (amount != 0) {
-      const uint8_t level = (uint8_t)std::min<int>(4, (amount - 1) / 20);
-      uint32_t period = fx_quantize_step_frames;
-      if (level == 0) { period *= 4u; }
-      else if (level == 1) { period *= 2u; }
-      else if (level == 3) { period = std::max<uint32_t>(1, period / 2u); }
-      else if (level == 4) { period = std::max<uint32_t>(1, period / 4u); }
-      period = std::max<uint32_t>(4, period);
-      if (gater_phase >= period) { gater_phase %= period; }
+      const uint32_t step_frames = fx_quantize_step_frames;
+      const uint32_t master_period = std::max<uint32_t>(4, step_frames * 4u);
+      const uint32_t period = sync_gater_clock(amount, step_frames);
       const uint32_t open_frames = std::max<uint32_t>(2, period / 2u);
       const uint32_t fade_frames = std::min<uint32_t>(96, std::max<uint32_t>(1, period / 16u));
       uint32_t gain_q15 = 0;
@@ -1976,6 +2150,7 @@ static inline void process_master_fx(int64_t& l, int64_t& r)
       }
       l = (l * gain_q15) >> 15;
       r = (r * gain_q15) >> 15;
+      if (++gater_transport_phase >= master_period) { gater_transport_phase = 0; }
       if (++gater_phase >= period) { gater_phase = 0; }
     }
   }
@@ -2277,6 +2452,7 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
     int32_t min_level = INT32_MAX;
     int32_t max_level = INT32_MIN;
     mix_voice_block();
+    beat_preview_bus.mix(mixed_block);
     for (int i = 0; i < i2s_dma_frame_num; i += 2) {
       const mixed_buses_t mixed = mixed_block[i / 2];
       int64_t deck_l = 0;
@@ -2386,7 +2562,11 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
     int32_t min_level = INT32_MAX;
     int32_t max_level = INT32_MIN;
 
-    if (!output_muted) { mix_voice_block(); }
+    if (!output_muted) { mix_voice_block(); beat_preview_bus.mix(mixed_block); }
+
+    int64_t env_beat_pk = 0;
+    int64_t env_parts_pk = 0;
+    int64_t env_music_pk = 0;
 
     for (int i = 0; i < i2s_dma_frame_num; i += 2) {
       // 入力(SAM音源/マイク)のパススルーにボイスをミキシング
@@ -2410,6 +2590,18 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       int64_t parts_r = output_muted ? 0 : (int64_t)i2sbuf[i+1] + mixed.parts + amy_r;
       int64_t music_l = output_muted ? 0 : deck_l;
       int64_t music_r = output_muted ? 0 : deck_r;
+      if (!output_muted) {
+        const int64_t ab = beat_l < 0 ? -beat_l : beat_l;
+        if (ab > env_beat_pk) env_beat_pk = ab;
+        const int64_t apl = parts_l < 0 ? -parts_l : parts_l;
+        const int64_t apr = parts_r < 0 ? -parts_r : parts_r;
+        const int64_t ap = apl > apr ? apl : apr;
+        if (ap > env_parts_pk) env_parts_pk = ap;
+        const int64_t aml = music_l < 0 ? -music_l : music_l;
+        const int64_t amr = music_r < 0 ? -music_r : music_r;
+        const int64_t am = aml > amr ? aml : amr;
+        if (am > env_music_pk) env_music_pk = am;
+      }
       const uint8_t target = active_fx_target_mask;
       int64_t ll = ((target & sampler_audio_t::fx_target_beat) ? beat_l : 0)
                  + ((target & sampler_audio_t::fx_target_parts) ? parts_l : 0)
@@ -2470,6 +2662,25 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       i2sbuf[i+1] = output_r;
     }
     if (capture_raw_wave) { push_raw_wave(min_level, max_level); }
+    {
+      // Publish max-held 3-bus peaks (0..255) + limiter ducking atomically (<2us).
+      auto scale_env = [](int64_t pk) -> uint8_t {
+        const int64_t v = pk >> 21;  // ~2x perceptual headroom for crisp dance motion
+        return v > 255 ? 255u : (uint8_t)v;
+      };
+      const uint8_t b_val = scale_env(env_beat_pk);
+      const uint8_t p_val = scale_env(env_parts_pk);
+      const uint8_t m_val = scale_env(env_music_pk);
+      const int32_t lg = limiter_gain_q15;
+      const uint8_t d_val = lg >= 32768 ? 0u : (uint8_t)(((32768 - lg) * 255) >> 15);
+      uint32_t cur = __atomic_load_n(&beat_dance_env_packed, __ATOMIC_RELAXED);
+      uint32_t next =
+          (uint32_t)(b_val > (cur & 0xFFu) ? b_val : (cur & 0xFFu))
+        | ((uint32_t)(p_val > ((cur >> 8) & 0xFFu) ? p_val : ((cur >> 8) & 0xFFu)) << 8)
+        | ((uint32_t)(m_val > ((cur >> 16) & 0xFFu) ? m_val : ((cur >> 16) & 0xFFu)) << 16)
+        | ((uint32_t)(d_val > ((cur >> 24) & 0xFFu) ? d_val : ((cur >> 24) & 0xFFu)) << 24);
+      __atomic_store_n(&beat_dance_env_packed, next, __ATOMIC_RELEASE);
+    }
 
     const uint32_t processing_usec = M5.micros() - processing_started_usec;
 #if defined(KANPLAY_SAMPLER_LATENCY_PROBE)

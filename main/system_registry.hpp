@@ -9,6 +9,7 @@
 #include <assert.h>
 
 #include "registry.hpp"
+#include "external_input_route.hpp"
 #include "common_define.hpp"
 
 #include <string.h>
@@ -21,6 +22,19 @@
 
 namespace kanplay_ns {
 //-------------------------------------------------------------------------
+
+static_assert(uint8_t(def::command::external_input_off)
+              == uint8_t(external_input_route_source_t::off));
+static_assert(uint8_t(def::command::external_input_usb_midi_host)
+              == uint8_t(external_input_route_source_t::usb_midi_host));
+static_assert(uint8_t(def::command::external_input_usb_midi_device)
+              == uint8_t(external_input_route_source_t::usb_midi_device));
+static_assert(uint8_t(def::command::external_input_ble_midi)
+              == uint8_t(external_input_route_source_t::ble_midi));
+static_assert(uint8_t(def::command::external_input_uart_midi)
+              == uint8_t(external_input_route_source_t::uart_midi));
+static_assert(uint8_t(def::command::external_input_source_max)
+              == uint8_t(external_input_route_source_t::max));
 
 class system_registry_t;
 
@@ -66,6 +80,7 @@ public:
     void updateControlMapping(void);
 
     // Mapping 1 (Device) を工場出荷時の既定値に戻す
+    static def::command::command_param_array_t defaultMidiMapping(uint8_t note);
     void resetDeviceMapping(void);
 
     void reset(void);
@@ -221,34 +236,35 @@ protected:
         }
         // Boot only, before the MIDI/I2C workers start. Selection at runtime
         // only stages the saved source; it must not start a second stack.
-        void applyExternalInputSourceAtBoot(void) {
+        void applyExternalInputSourceAtBoot(bool defer_usb_host_power = false) {
             const auto source = getExternalInputSource();
-            _reg_data_8[BLE_MIDI] = def::command::midi_off;
-            _reg_data_8[USB_MIDI] = def::command::midi_off;
-            _reg_data_8[USB_POWER_ENABLED] = false;
-            _reg_data_8[USB_MODE] = def::command::usb_device;
-            switch (source) {
-            case def::command::external_input_usb_midi_host:
-                _reg_data_8[USB_MODE] = def::command::usb_host;
-                _reg_data_8[USB_MIDI] = def::command::midi_input;
-                // task_i2c delays physical VBUS until the host stack is ready.
-                _reg_data_8[USB_POWER_ENABLED] = true;
-                break;
-            case def::command::external_input_usb_midi_device:
-                _reg_data_8[USB_MIDI] = def::command::midi_input;
-                break;
-            case def::command::external_input_ble_midi:
-                _reg_data_8[BLE_MIDI] = def::command::midi_input;
-                break;
-            case def::command::external_input_off:
-            default:
-                break;
+            const auto boot_route = static_cast<external_input_route_source_t>(source);
+            const auto plan = externalInputRoutePlan(boot_route);
+            const bool uart_output = getPortCMIDI() & def::command::midi_output;
+            _reg_data_8[PORT_C_MIDI] = (uart_output ? def::command::midi_output : 0)
+                                     | (plan.uart_input ? def::command::midi_input : 0);
+            _reg_data_8[BLE_MIDI] = plan.ble_input ? def::command::midi_input : def::command::midi_off;
+            _reg_data_8[USB_MIDI] = static_cast<def::command::ex_midi_mode_t>(
+                (plan.usb_input ? def::command::midi_input : 0)
+              | (plan.usb_output ? def::command::midi_output : 0));
+            _reg_data_8[USB_POWER_ENABLED] = externalInputUsbPowerEnabled(
+                boot_route, defer_usb_host_power);
+            _reg_data_8[USB_MODE] = plan.usb_host ? def::command::usb_host : def::command::usb_device;
+
+            // InstaChord Link may have been saved by an older firmware while
+            // its transport was configured independently.  Do not let that
+            // stale route start a second BLE/USB input behind the selected one.
+            const auto link = getInstaChordLinkPort();
+            if ((link == def::command::iclp_ble
+                  && boot_route != external_input_route_source_t::ble_midi)
+             || (link == def::command::iclp_usb
+                  && boot_route != external_input_route_source_t::usb_midi_host)) {
+                _reg_data_8[INSTACHORD_LINK_PORT] = def::command::iclp_off;
             }
         }
         def::command::external_input_source_t getExternalInputSource(void) const {
-            auto source = static_cast<def::command::external_input_source_t>(get8(EXTERNAL_INPUT_SOURCE));
-            return source < def::command::external_input_source_max
-                 ? source : def::command::external_input_off;
+            return static_cast<def::command::external_input_source_t>(
+                sanitizeExternalInputRoute(get8(EXTERNAL_INPUT_SOURCE)));
         }
     } midi_port_setting;
 
@@ -313,6 +329,7 @@ protected:
             MELODY_CURSOR_STEP_H,
             MELODY_CURSOR_PITCH,
             MELODY_SCALE_FOLD,
+            AUTO_SONG_ADVANCE,
         };
 
         // 音が鳴ったパートへの発光エフェクト設定
@@ -463,6 +480,13 @@ protected:
             // ソング記録モードはガイド演奏モードと同等扱いとする
             if (getGuiFlag_SongRecording()) { seq = def::playmode::pm_guide_play; }
 
+            // Tap Beat is driven only by explicit button presses.  Reporting
+            // an autoplay state here would allow timer-driven advancement.
+            if (seq == def::playmode::pm_auto_song
+             && getAutoSongAdvance() == def::play::auto_song_advance_tap_beat) {
+                return def::play::auto_play_state_t::auto_play_none;
+            }
+
             if (seq == def::playmode::pm_beat_play || seq == def::playmode::pm_auto_song) {
                 res = (def::play::auto_play_state_t)get8(CHORD_AUTOPLAY_STATE);
                 // ビート演奏モードと自動演奏モード時はnoneは無効化してwaitingにする
@@ -583,6 +607,18 @@ protected:
         // シーケンス演奏時のパート操作 (Auto / Manual)
         void setSongPartOperation(def::play::song_part_operation_t mode) { set8(SONG_PART_OPERATION, mode); }
         def::play::song_part_operation_t getSongPartOperation(void) const { return (def::play::song_part_operation_t)get8(SONG_PART_OPERATION); }
+
+        void setAutoSongAdvance(def::play::auto_song_advance_t mode) {
+            if (mode >= def::play::auto_song_advance_max) {
+                mode = def::play::auto_song_advance_automatic;
+            }
+            set8(AUTO_SONG_ADVANCE, mode);
+        }
+        def::play::auto_song_advance_t getAutoSongAdvance(void) const {
+            auto mode = static_cast<def::play::auto_song_advance_t>(get8(AUTO_SONG_ADVANCE));
+            return mode < def::play::auto_song_advance_max
+                 ? mode : def::play::auto_song_advance_automatic;
+        }
     } runtime_info;
 
     struct reg_popup_notify_t : public registry_t {
@@ -1033,7 +1069,7 @@ protected:
     };
 
     struct reg_slot_info_t : public registry_t {
-        reg_slot_info_t(void) : registry_t(6, 0, DATA_SIZE_8) {}
+        reg_slot_info_t(void) : registry_t(7, 0, DATA_SIZE_8) {}
         enum index_t : uint16_t {
             TEMPO_BPM_L,
             TEMPO_BPM_H,
@@ -1041,6 +1077,7 @@ protected:
             KEY_OFFSET,
             STEP_PER_BEAT,
             NOTE_PROGRAM,
+            PERFORM_STYLE,
         };
 
         // 基準キーに対するオフセット量
@@ -1064,10 +1101,23 @@ protected:
         void setNoteProgram(uint8_t program) { set8(NOTE_PROGRAM, program); }
         uint8_t getNoteProgram(void) const { return get8(NOTE_PROGRAM); }
 
+        void setPerformStyle(def::perform_style_t style) {
+            if (style >= def::perform_style_t::ps_max) {
+                style = def::perform_style_t::ps_chord;
+            }
+            set8(PERFORM_STYLE, static_cast<uint8_t>(style));
+        }
+        def::perform_style_t getPerformStyle(void) const {
+            auto style = static_cast<def::perform_style_t>(get8(PERFORM_STYLE));
+            return style < def::perform_style_t::ps_max
+                 ? style : def::perform_style_t::ps_chord;
+        }
+
         void reset(void) {
             setStepPerBeat(def::app::step_per_beat_default);
             setKeyOffset(0);
             setNoteProgram(0);
+            setPerformStyle(def::perform_style_t::ps_chord);
         }
     };
 
@@ -1765,7 +1815,9 @@ protected:
         kanplay_slot_t slot[def::app::max_slot];
 
         size_t saveSongJSON(uint8_t* data, size_t data_length);
-        bool loadSongJSON(const uint8_t* data, size_t data_length, def::app::data_type_t dir_type = def::app::data_type_t::data_unknown);
+        bool loadSongJSON(const uint8_t* data, size_t data_length,
+                          def::app::data_type_t dir_type = def::app::data_type_t::data_unknown,
+                          bool preserve_composition = true);
 
         void init(bool psram = false) {
             song_info.init(psram);
@@ -1841,10 +1893,14 @@ protected:
         reg_command_mapping_t(uint8_t button_count) : registry_t(button_count * 8, 0, DATA_SIZE_32) {}
         void setCommandParamArray(uint8_t button_index, def::command::command_param_array_t command)
         {
+            if (button_index >= getButtonCount()) { return; }
             set32(button_index * 8, command.raw32_0);
             set32(button_index * 8 + 4, command.raw32_1);
         }
-        def::command::command_param_array_t getCommandParamArray(uint8_t button_index) const { return def::command::command_param_array_t { get32(button_index * 8), get32(button_index * 8 + 4) }; }
+        def::command::command_param_array_t getCommandParamArray(uint8_t button_index) const {
+            if (button_index >= getButtonCount()) { return {}; }
+            return def::command::command_param_array_t { get32(button_index * 8), get32(button_index * 8 + 4) };
+        }
         void reset(void) {
             for (int i = 0; i < _registry_size; i += 4) {
                 set32(i, 0);

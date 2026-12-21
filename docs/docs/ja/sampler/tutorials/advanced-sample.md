@@ -35,7 +35,7 @@ P7 `Reverse`をONにすると、Start / Endで指定した範囲を逆向きに�
 
 ### Choke
 
-P2 `Choke`をONにしたサンプル同士は、新しい音を鳴らすと前の音が止まります。開いたHiHatを閉じたHiHatで止める場合や、長いフレーズを重ねず切り替える場合に便利です。
+P8 `Choke`をONにしたサンプル同士は、新しい音を鳴らすと前の音が止まります。開いたHiHatを閉じたHiHatで止める場合や、長いフレーズを重ねず切り替える場合に便利です。
 
 <!-- IMAGE SAMPLE-ADV-01: Sample Edit画面。Hold、Repeat、Reverse、Chokeの状態が読める。 -->
 

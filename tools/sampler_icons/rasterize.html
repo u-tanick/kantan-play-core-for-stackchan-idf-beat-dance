@@ -30,6 +30,8 @@ const icons = [
   ["repeat-fill",               "loop"],
   ["play-fill",                 "play"],
   ["stop-fill",                 "stop"],
+  ["ok-bold",                   "ok", [24]],
+  ["touch-finger",              "touch", [24]],
 ];
 const sizes = [24, 12];
 const SS = 8; // supersample rate
@@ -45,13 +47,14 @@ function loadSvg(name) {
   }));
 }
 
-function rasterize(img, size) {
+function rasterize(img, size, id) {
   // 高解像度で描いてから縮小してアンチエイリアスを得る
   const big = document.createElement("canvas");
   big.width = big.height = size * SS;
   const bctx = big.getContext("2d");
   // 小サイズは細線が消えるため、わずかにオフセット重ね描きして太らせる
-  const offsets = size <= 12
+  // ゴミ箱の縦溝とミュートの×が潰れないよう、太らせずに縮小する。
+  const offsets = size <= 12 && id !== "trash" && id !== "mute"
     ? [[0,0],[6,0],[-6,0],[0,6],[0,-6],[4,4],[-4,4],[4,-4],[-4,-4]]
     : [[0,0]];
   for (const [ox, oy] of offsets) {
@@ -88,13 +91,13 @@ async function main() {
   out.push("// アイコンの8bitアルファマップ (行優先)");
   out.push("");
   let table = [];
-  for (const [file, id] of icons) {
+  for (const [file, id, iconSizes = sizes] of icons) {
     const img = await loadSvg(file);
     const row = document.createElement("div");
     row.className = "row";
     row.innerHTML = "<span style='width:8em'>" + id + "</span>";
-    for (const size of sizes) {
-      const { canvas, alpha } = rasterize(img, size);
+    for (const size of iconSizes) {
+      const { canvas, alpha } = rasterize(img, size, id);
       canvas.className = size >= 24 ? "big" : "small";
       row.appendChild(canvas);
       out.push("static constexpr const uint8_t icon_alpha_" + id + "_" + size + "[] = {");

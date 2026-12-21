@@ -10,6 +10,7 @@
 
 #include "system_registry.hpp"
 #include "file_manage.hpp"
+#include "chord_assignment.hpp"
 #include "menu_data.hpp"
 #include "sequencer_external.hpp"
 

@@ -288,6 +288,17 @@ bool ktkit_open_validate(const char* path, ktkit_kind_t expected_kind,
   return validate_internal(path, expected_kind, asset_budget, package, true);
 }
 
+bool ktkit_read_kind(const char* path, ktkit_kind_t& kind)
+{
+  uint8_t header[ktkit_header_size] = {};
+  if (kanplay_ns::storage_sd.loadFromFileToMemory(path, header, sizeof(header)) != sizeof(header)
+   || memcmp(header, ktkit_magic, sizeof(ktkit_magic)) != 0
+   || read_u16(header + 8) != ktkit_format_version
+   || read_u16(header + 10) != ktkit_header_size) { return false; }
+  kind = static_cast<ktkit_kind_t>(header[12]);
+  return kind == ktkit_kind_t::sampler || kind == ktkit_kind_t::beat;
+}
+
 bool ktkit_read_asset(const char* path, const ktkit_asset_info_t& asset,
                       uint8_t* destination, size_t capacity)
 {

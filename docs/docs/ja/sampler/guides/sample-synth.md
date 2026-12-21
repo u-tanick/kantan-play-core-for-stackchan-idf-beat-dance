@@ -15,11 +15,11 @@
 1. 単音のサンプルをサンプラーパッドへ追加します
 2. `SAMPLER`の`SOUND`モードで、そのパッドを2回短く押してEditへ入ります
 3. Start / End、Volume、Pitchを必要に応じて調整します
-4. P8 `Synth`を押します
+4. P2 `Synth`を押します
 
 [サンプルを編集する](../tutorials/edit-sample.md){ .md-button }
 
-<!-- IMAGE SYNTH-01: Sample Edit画面からP8 Synthを選べることが分かる状態。 -->
+<!-- IMAGE SYNTH-01: Sample Edit画面からP2 Synthを選べることが分かる状態。 -->
 
 ## 2. Sustainを試す
 
@@ -34,6 +34,8 @@
 初心者はまず`AUTO`を選びます。`NO SUSTAIN`と表示された場合は、そのサンプルには安定して繰り返せる区間が見つかっていません。別のサンプルを試すか、`ON`で手動調整します。
 
 `Fn1`はPreviewです。サンプルシンセ画面では、`Fn1`を押している間Sustainが続き、離すとReleaseへ移ります。
+
+`Fn3`の`BACK`でサンプル編集画面に戻ります。
 
 <!-- IMAGE SYNTH-02: Sample Synth画面。Sustain、In、Out、Relと波形上のSustain区間が読める状態。 -->
 

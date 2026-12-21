@@ -4,6 +4,7 @@
 #include "system_registry.hpp"
 
 #include "file_manage.hpp"
+#include "chord_assignment.hpp"
 
 #include <M5Unified.hpp>
 #include <set>
@@ -188,6 +189,34 @@ struct note_cp_t {
   def::command::command_param_array_t command_param;
 };
 
+def::command::command_param_array_t system_registry_t::defaultMidiMapping(uint8_t note)
+{
+  static constexpr const note_cp_t note_cp_table[] = {
+    { 53, { def::command::chord_modifier  , KANTANMusic_Modifier_dim } },
+    { 55, { def::command::chord_modifier  , KANTANMusic_Modifier_7 } },
+    { 56, { def::command::chord_modifier  , KANTANMusic_Modifier_sus4 } },
+    { 57, { def::command::chord_minor_swap, 1 } },
+    { 58, { def::command::chord_modifier  , KANTANMusic_Modifier_Add9 } },
+    { 59, { def::command::chord_modifier  , KANTANMusic_Modifier_M7 } },
+    { 60, { def::command::chord_degree, make_degree(1, false               ) } },
+    { 61, { def::command::chord_degree, make_degree(2, false, semitone_flat) } },
+    { 62, { def::command::chord_degree, make_degree(2, false               ) } },
+    { 63, { def::command::chord_degree, make_degree(3, false, semitone_flat) } },
+    { 64, { def::command::chord_degree, make_degree(3, false               ) } },
+    { 65, { def::command::chord_degree, make_degree(4, false               ) } },
+    { 66, { def::command::chord_degree, make_degree(5, false, semitone_flat) } },
+    { 67, { def::command::chord_degree, make_degree(5, false               ) } },
+    { 68, { def::command::chord_degree, make_degree(6, false, semitone_flat) } },
+    { 69, { def::command::chord_degree, make_degree(6, false               ) } },
+    { 70, { def::command::chord_degree, make_degree(7, false, semitone_flat) } },
+    { 71, { def::command::chord_degree, make_degree(7, false               ) } },
+  };
+  for (const auto& cp : note_cp_table) {
+    if (cp.note == note) { return cp.command_param; }
+  }
+  return {};
+}
+
 void system_registry_t::resetDeviceMapping(void)
 {
   // Mapping 1 (Device) の各セクションを工場出荷時の既定値に戻す。
@@ -216,28 +245,8 @@ void system_registry_t::resetDeviceMapping(void)
 
   // MIDI ノートのコマンドマッピング
   control_mapping[0].midinote.reset();
-  static constexpr const note_cp_t note_cp_table[] = {
-    { 53, { def::command::chord_modifier  , KANTANMusic_Modifier_dim } },
-    { 55, { def::command::chord_modifier  , KANTANMusic_Modifier_7 } },
-    { 56, { def::command::chord_modifier  , KANTANMusic_Modifier_sus4 } },
-    { 57, { def::command::chord_minor_swap, 1 } },
-    { 58, { def::command::chord_modifier  , KANTANMusic_Modifier_Add9 } },
-    { 59, { def::command::chord_modifier  , KANTANMusic_Modifier_M7 } },
-    { 60, { def::command::chord_degree, make_degree(1, false               ) } },
-    { 61, { def::command::chord_degree, make_degree(2, false, semitone_flat) } },
-    { 62, { def::command::chord_degree, make_degree(2, false               ) } },
-    { 63, { def::command::chord_degree, make_degree(3, false, semitone_flat) } },
-    { 64, { def::command::chord_degree, make_degree(3, false               ) } },
-    { 65, { def::command::chord_degree, make_degree(4, false               ) } },
-    { 66, { def::command::chord_degree, make_degree(5, false, semitone_flat) } },
-    { 67, { def::command::chord_degree, make_degree(5, false               ) } },
-    { 68, { def::command::chord_degree, make_degree(6, false, semitone_flat) } },
-    { 69, { def::command::chord_degree, make_degree(6, false               ) } },
-    { 70, { def::command::chord_degree, make_degree(7, false, semitone_flat) } },
-    { 71, { def::command::chord_degree, make_degree(7, false               ) } },
-  };
-  for (const auto& cp : note_cp_table) {
-    control_mapping[0].midinote.setCommandParamArray(cp.note, cp.command_param);
+  for (int note = 0; note < def::midi::max_note; ++note) {
+    control_mapping[0].midinote.setCommandParamArray(note, defaultMidiMapping(note));
   }
 }
 
@@ -827,8 +836,25 @@ static bool saveMappingInternal(system_registry_t::reg_command_mapping_t* mappin
     auto cmd = mapping->getCommandParamArray(num);
     if (cmd.empty()) { continue; }
     auto index = def::ctrl_assign::get_index_from_command(table, cmd);
-    if (index < 0) { continue; }
-    json[std::to_string(num + 1)] = table[index].jsonname;
+    auto catalog = table;
+    if (index < 0 && table == def::ctrl_assign::playbutton_table) {
+      catalog = def::ctrl_assign::directFunctionTable();
+      index = def::ctrl_assign::get_index_from_command(catalog, cmd);
+    }
+    auto key = std::to_string(num + 1);
+    auto value = json[key];
+    if (index >= 0) {
+      value = catalog[index].jsonname;
+    } else {
+      def::ctrl_assign::chord_assignment_t chord;
+      if (!chord.decode(cmd)) { continue; }
+      auto atoms = value.to<JsonArray>();
+      for (auto cp : chord.elements) {
+        if (cp.command == def::command::none) { continue; }
+        const auto* entry = chord.entry(cp);
+        if (entry) { atoms.add(entry->jsonname); }
+      }
+    }
   }
   return true;
 }
@@ -839,11 +865,37 @@ static bool loadMappingInternal(system_registry_t::reg_command_mapping_t* mappin
     mapping->reset();
     size_t count = mapping->getButtonCount();
     for (int num = 0; num < count; ++num) {
-      auto name = json[std::to_string(num + 1)].as<const char*>();
+      const auto key = std::to_string(num + 1);
+      const auto value = json[key];
+      if (value.is<JsonArrayConst>()) {
+        using chord_t = def::ctrl_assign::chord_assignment_t;
+        const auto atoms = value.as<JsonArrayConst>();
+        if (!atoms.size() || atoms.size() > chord_t::max_elements) { continue; }
+        chord_t chord;
+        const auto* direct = def::ctrl_assign::directFunctionTable();
+        for (JsonVariantConst atom : atoms) {
+          const char* key = atom.as<const char*>();
+          const int n = key ? def::ctrl_assign::get_index_from_jsonname(direct, key) : -1;
+          chord_t part;
+          if (n < 0 || !part.decode(direct[n].command) || part.size() != 1) { break; }
+          for (int i = 0; i < chord_t::field_count; ++i) {
+            const auto cp = part.elements[i];
+            if (cp.command != def::command::none) { chord.put(chord_t::field_t(i), cp); }
+          }
+        }
+        if (size_t(chord.size()) == atoms.size()) { mapping->setCommandParamArray(num, chord.commands()); }
+        continue;
+      }
+      auto name = value.as<const char*>();
       if (name == nullptr) { continue; }
       auto index = def::ctrl_assign::get_index_from_jsonname(table, name);
+      auto catalog = table;
+      if (index < 0 && table == def::ctrl_assign::playbutton_table) {
+        catalog = def::ctrl_assign::directFunctionTable();
+        index = def::ctrl_assign::get_index_from_jsonname(catalog, name);
+      }
       if (index < 0) { continue; }
-      mapping->setCommandParamArray(num, table[index].command);
+      mapping->setCommandParamArray(num, catalog[index].command);
     }
     return true;
   }
@@ -878,6 +930,7 @@ bool system_registry_t::saveSettingInternal(JsonVariant& json_root)
     json["usb_mode"] = (uint8_t)midi_port_setting.getUSBMode();
     json["usb_power"] = (uint8_t)midi_port_setting.getUSBPowerEnabled();
 #if !defined(KANPLAY_SAMPLER)
+    json["port_c_output"] = (bool)(midi_port_setting.getPortCMIDI() & def::command::midi_output);
     json["external_input_source"] = (uint8_t)midi_port_setting.getExternalInputSource();
 #endif
   }
@@ -949,6 +1002,8 @@ bool system_registry_t::loadSettingInternal(JsonVariant& json_root)
     midi_port_setting.setUSBMode((def::command::usb_mode_t)json["usb_mode"].as<uint8_t>());
     midi_port_setting.setUSBPowerEnabled(json["usb_power"].as<bool>());
 #if !defined(KANPLAY_SAMPLER)
+    midi_port_setting.setPortCMIDI((json["port_c_output"] | false)
+        ? def::command::midi_output : def::command::midi_off);
     auto external_source = (def::command::external_input_source_t)
         (json["external_input_source"] | (uint8_t)def::command::external_input_off);
     midi_port_setting.setExternalInputSource(external_source);
@@ -1697,6 +1752,7 @@ static void loadArpeggioFromJson(system_registry_t::reg_arpeggio_table_t& arpegg
 
 static bool saveSongInternal(system_registry_t::song_data_t* song, JsonVariant &json)
 {
+  // version 5: Sectionごとの perform_style (Chord/Note/Drum) を追加。
   // version 4: Song直下に任意の melody トラックを追加。欠落時は空トラック。
   // version 3:
   //  - 空オブジェクト {} は「未使用スロット/デフォルトパート」専用の意味。
@@ -1704,7 +1760,7 @@ static bool saveSongInternal(system_registry_t::song_data_t* song, JsonVariant &
   //  - フィールド単位でデフォルト一致時は省略する (load 側は is<>() ガードで読む)。
   //  - per-part drum_note はトップレベル drum_note (= slot[0] のドラム) と一致する場合は省略する。
   //  - 「効果的なデフォルト」= part_info/arpeggio が slot_default と一致し、かつ drum が slot[0] のブロードキャスト値と一致する状態。
-  json["version"] = 4;
+  json["version"] = 5;
   json["num_slot"] = song->song_info.getNumSlot();
   json["tempo"] = song->song_info.getTempo();
   json["swing"] = song->song_info.getSwing();
@@ -1790,6 +1846,9 @@ static bool saveSongInternal(system_registry_t::song_data_t* song, JsonVariant &
     if (reg_slot->slot_info.getStepPerBeat() != slot_default.slot_info.getStepPerBeat()) {
       slot_info["step_per_beat"] = reg_slot->slot_info.getStepPerBeat();
     }
+    if (reg_slot->slot_info.getPerformStyle() != slot_default.slot_info.getPerformStyle()) {
+      slot_info["perform_style"] = static_cast<uint8_t>(reg_slot->slot_info.getPerformStyle());
+    }
 
     // 全パートが効果的デフォルトなら chord_mode/part は出力しない
     bool any_nondefault_part = false;
@@ -1858,7 +1917,7 @@ static bool saveSongInternal(system_registry_t::song_data_t* song, JsonVariant &
 static bool loadSongInternal(system_registry_t::song_data_t* song, const JsonVariant &json, bool skip_progression = false)
 {
   int version = json["version"].as<int>();
-  if (version > 4)
+  if (version > 5)
   {
     M5_LOGV("version mismatch: %d", version);
   }
@@ -1958,6 +2017,10 @@ static bool loadSongInternal(system_registry_t::song_data_t* song, const JsonVar
     // slot_info フィールドは欠落時 reset 済みのデフォルト値を維持
     if (slot_info["key_offset"   ].is<int>()) { reg_slot->slot_info.setKeyOffset(   slot_info["key_offset"   ].as<int>()); }
     if (slot_info["step_per_beat"].is<int>()) { reg_slot->slot_info.setStepPerBeat( slot_info["step_per_beat"].as<int>()); }
+    if (slot_info["perform_style"].is<int>()) {
+      reg_slot->slot_info.setPerformStyle(
+        static_cast<def::perform_style_t>(slot_info["perform_style"].as<int>()));
+    }
     auto chord_mode = slot_info["chord_mode"].as<JsonObject>();
     auto part = chord_mode["part"].as<JsonArray>();
     size_t part_size = part.size();
@@ -2023,7 +2086,9 @@ size_t system_registry_t::song_data_t::saveSongJSON(uint8_t* data_buffer, size_t
   return serializeJson(json, (char*)data_buffer, data_length);
 }
 
-bool system_registry_t::song_data_t::loadSongJSON(const uint8_t* data, size_t data_length, def::app::data_type_t dir_type)
+bool system_registry_t::song_data_t::loadSongJSON(const uint8_t* data, size_t data_length,
+                                                   def::app::data_type_t dir_type,
+                                                   bool preserve_composition)
 {
   // ジャンルプリセット読込時に、既に有効なコード進行を持っている場合は
   // JSON 側の progression を読み込まず、現在のコード進行を引き継ぐ
@@ -2047,7 +2112,8 @@ bool system_registry_t::song_data_t::loadSongJSON(const uint8_t* data, size_t da
     }
   };
   bool skip_progression = false;
-  if (is_genre_preset(dir_type)
+  if (preserve_composition
+   && is_genre_preset(dir_type)
    && !system_registry->hasProvisionalProgression()
    && system_registry->song_data.progression.info.getLength() > 0) {
     // メインシーケンスがあり、仮シーケンスでない通常状態のみ引き継ぐ

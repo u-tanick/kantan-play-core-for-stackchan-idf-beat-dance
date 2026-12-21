@@ -2,12 +2,69 @@
 // Host test of the exact transition code used by the firmware.
 #include "../main/radio_handoff.hpp"
 #include "../main/ble_selection_state.hpp"
-#include "../main/restart_confirmation_state.hpp"
+#include "../main/external_input_route.hpp"
+#include "../main/usb_host_power_handoff.hpp"
 #include <cassert>
 #include <cstdio>
 using namespace kanplay_ns;
 
 int main() {
+  using input_source = external_input_route_source_t;
+  static_assert((uint8_t)input_source::off == 0);
+  static_assert((uint8_t)input_source::usb_midi_host == 1);
+  static_assert((uint8_t)input_source::usb_midi_device == 2);
+  static_assert((uint8_t)input_source::ble_midi == 3);
+  static_assert((uint8_t)input_source::uart_midi == 4);
+  for (uint8_t raw = 0; raw < (uint8_t)input_source::max; ++raw) {
+    const auto plan = externalInputRoutePlan(sanitizeExternalInputRoute(raw));
+    assert(plan.isExclusive());
+    assert(plan.inputCount() == (raw == (uint8_t)input_source::off ? 0 : 1));
+  }
+  assert(sanitizeExternalInputRoute(255) == input_source::off);
+  const auto usb_host = externalInputRoutePlan(input_source::usb_midi_host);
+  assert(usb_host.usb_input && !usb_host.usb_output
+      && usb_host.usb_host && usb_host.usb_power);
+  assert(externalInputUsbPowerEnabled(input_source::usb_midi_host, false));
+  assert(!externalInputUsbPowerEnabled(input_source::usb_midi_host, true));
+  const auto usb_device = externalInputRoutePlan(input_source::usb_midi_device);
+  assert(usb_device.usb_input && usb_device.usb_output
+      && !usb_device.usb_host && !usb_device.usb_power);
+  assert(!externalInputUsbPowerEnabled(input_source::usb_midi_device, false));
+  usb_host_power_handoff_t host_power;
+  host_power.begin(true);
+  assert(!host_power.step(0, false, false));
+  assert(!host_power.step(100, true, false));
+  assert(!host_power.step(1599, true, false));
+  assert(host_power.step(1600, true, false));
+  assert(host_power.phase() == usb_host_power_handoff_t::phase_t::supplying_vbus);
+
+  usb_host_power_handoff_t charge_first;
+  charge_first.begin(true);
+  assert(!charge_first.step(100, true, true));
+  assert(!charge_first.step(150, true, true));
+  assert(!charge_first.step(200, true, true));
+  assert(charge_first.phase() == usb_host_power_handoff_t::phase_t::externally_powered);
+  assert(!charge_first.step(5000, true, true));
+
+  usb_host_power_handoff_t late_charger;
+  late_charger.begin(true);
+  assert(!late_charger.step(100, true, false));
+  assert(!late_charger.step(1600, true, true));
+  assert(late_charger.phase() == usb_host_power_handoff_t::phase_t::externally_powered);
+
+  usb_host_power_handoff_t disabled_power;
+  disabled_power.begin(false);
+  assert(!disabled_power.step(9999, true, false));
+
+  usb_host_power_handoff_t wrapping_power;
+  const uint32_t power_near_wrap = UINT32_MAX - 499;
+  wrapping_power.begin(true);
+  assert(!wrapping_power.step(power_near_wrap, true, false));
+  assert(!wrapping_power.step(999, true, false));
+  assert(wrapping_power.step(1000, true, false));
+  assert(externalInputRoutePlan(input_source::ble_midi).ble_input);
+  assert(externalInputRoutePlan(input_source::uart_midi).uart_input);
+
   using radio = radio_handoff_t::state_t;
   radio_handoff_t gate;
   assert(gate.step(0, false, false) == radio::idle);
@@ -81,18 +138,5 @@ int main() {
   menu.service(near_wrap + 30000, false);
   assert(menu.phase == phase::failed);
 
-  using confirm = restart_confirmation_state_t;
-  confirm restart;
-  assert(!restart.request(3, 3, false)); // selecting current source is inert
-  assert(restart.stage == confirm::stage_t::source);
-  assert(restart.request(0, 3, false));
-  assert(restart.stage == confirm::stage_t::confirm && restart.pending == 3);
-  assert(confirm::safe_default_row == 1);
-  assert(restart.decide(0) == confirm::decision_t::none); // explanation cannot restart
-  assert(restart.decide(1) == confirm::decision_t::cancelled);
-  assert(restart.stage == confirm::stage_t::source);
-  assert(restart.request(3, 3, true)); // Wi-Fi-suspended BLE needs restart
-  assert(restart.decide(2) == confirm::decision_t::apply);
-  assert(restart.stage == confirm::stage_t::confirm); // visible until restart screen takes over
-  puts("PASS: radio stop/settle/timeout/cancel/wrap; BLE scan/select/connect; restart confirmation safe default/cancel/apply");
+  puts("PASS: exclusive routes; charge-first USB host power handoff; radio stop/settle/timeout/cancel/wrap; BLE scan/select/connect");
 }

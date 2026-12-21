@@ -57,49 +57,94 @@ protected:
 };
 
 struct mi_load_file_t : public mi_filelist_t {
-  constexpr mi_load_file_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, def::app::data_type_t dir_type, size_t top_index = 1 )
+protected:
+  static constexpr const localize_text_array_t replace_confirm_names = { 2, (const localize_text_t[]){
+    { "Cancel",       "キャンセル" },
+    { "Replace Song", "ソングを置換" },
+  }};
+
+public:
+  constexpr mi_load_file_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title, def::app::data_type_t dir_type, size_t top_index = 1, bool replace_song_on_load = false )
   : mi_filelist_t { cate, menu_id, level, title, dir_type }
   , _top_index { top_index }
+  , _replace_song_on_load { replace_song_on_load }
   {
   }
 protected:
   const size_t _top_index;
+  const bool _replace_song_on_load;
+  mutable bool _confirming_replace = false;
+  mutable size_t _pending_file_index = 0;
+
   int getMinValue(void) const override { return _top_index; }
+
+  const char* getSelectorText(size_t index) const override
+  {
+    if (_confirming_replace) { return replace_confirm_names.at(index)->get(); }
+    return mi_filelist_t::getSelectorText(index);
+  }
+
+  size_t getSelectorCount(void) const override
+  {
+    return _confirming_replace ? replace_confirm_names.size() : mi_filelist_t::getSelectorCount();
+  }
+
+  int getValue(void) const override
+  {
+    return _confirming_replace ? getMinValue() : mi_filelist_t::getValue();
+  }
+
+  bool isDynamic(void) const override { return _replace_song_on_load; }
 
   bool enter(void) const override
   {
+    _confirming_replace = false;
     system_registry->backup_song_data.assign(system_registry->song_data);
     file_manage.updateFileList(_dir_type);
 
     return mi_filelist_t::enter();
   }
-  bool execute(void) const override
+
+  bool exit(void) const override
   {
-    auto fileinfo = file_manage.getFileInfo(_dir_type, _selecting_value - getMinValue());
-    auto mem = file_manage.loadFile(_dir_type, fileinfo->filename);
-    if (mem != nullptr) {
-      system_registry->operator_command.addQueue( { def::command::file_load_notify, mem->index } );
-      std::string filename = fileinfo->filename;
+    if (_confirming_replace) {
+      _confirming_replace = false;
+      _selecting_value = _pending_file_index + getMinValue();
+      return true;
+    }
+    return mi_filelist_t::exit();
+  }
 
-      system_registry->control_mapping[1].reset();
-      system_registry->updateUnchangedKmapCRC32();
-
-      // 拡張子を探す (末尾から . を探す)
-      auto pos = filename.rfind(".");
-      // 拡張子が見つかったら削除
-      if (pos != std::string::npos) { filename = filename.substr(0, pos); }
-      // 拡張子を追加する
-      filename += def::app::fileext_kmap;
-
-      auto mem_kmap = file_manage.loadFile(_dir_type, filename.c_str());
-      if (mem_kmap != nullptr) {
-        mem_kmap->dir_type = def::app::data_type_t::data_kmap;
-        system_registry->operator_command.addQueue( { def::command::file_load_notify, mem_kmap->index } );
-      }
-    } else {
+  bool loadSelectedFile(size_t file_index) const
+  {
+    auto fileinfo = file_manage.getFileInfo(_dir_type, file_index);
+    if (file_manage.queueSongLoad(_dir_type, fileinfo->filename, _replace_song_on_load) < 0) {
       system_registry->popup_notify.setPopup(false, def::notify_type_t::NOTIFY_FILE_LOAD);
     }
     return mi_filelist_t::execute();
+  }
+
+  bool execute(void) const override
+  {
+    if (!_replace_song_on_load) {
+      return loadSelectedFile(_selecting_value - getMinValue());
+    }
+
+    if (!_confirming_replace) {
+      _pending_file_index = _selecting_value - getMinValue();
+      _confirming_replace = true;
+      _selecting_value = getMinValue();
+      return true;
+    }
+
+    const bool replace_song = (_selecting_value - getMinValue()) == 1;
+    _confirming_replace = false;
+    _selecting_value = _pending_file_index + getMinValue();
+    if (!replace_song) {
+      queueExecuteSound(69); // Cabasa: cancel
+      return true;
+    }
+    return loadSelectedFile(_pending_file_index);
   }
 
   void onExecute(void) const override { queueExecuteSound(51); } // Ride Cymbal
@@ -227,6 +272,39 @@ protected:
 
 public:
   constexpr mi_reset_song_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title )
+  : mi_cancel_exec_t { cate, menu_id, level, title, &name_array } {}
+
+  const char* getValueText(void) const override { return "..."; }
+  int getValue(void) const override { return getMinValue(); }
+  bool setValue(int value) const override
+  {
+    if (mi_selector_t::setValue(value) == false) { return false; }
+    value -= getMinValue();
+    if (value == 1) {
+      system_registry->backup_song_data.assign(system_registry->song_data);
+      auto mem = file_manage.loadFile(def::app::data_type_t::data_song_blank, (int)0);
+      if (mem != nullptr) {
+        system_registry->operator_command.addQueue( { def::command::file_load_notify, mem->index } );
+      } else {
+        system_registry->popup_notify.setPopup(false, def::notify_type_t::NOTIFY_FILE_LOAD);
+      }
+    }
+    return true;
+  }
+};
+
+// Start a blank song from Create while keeping the destructive action
+// explicit. This intentionally uses different confirmation text from Reset
+// Song even though both operations load the same blank Song template.
+struct mi_new_song_t : public mi_cancel_exec_t {
+protected:
+  static constexpr const localize_text_array_t name_array = { 2, (const localize_text_t[]){
+    { "Cancel",     "キャンセル" },
+    { "Create New", "新規作成"   },
+  }};
+
+public:
+  constexpr mi_new_song_t( def::menu_category_t cate, uint16_t menu_id, uint8_t level, const localize_text_t& title )
   : mi_cancel_exec_t { cate, menu_id, level, title, &name_array } {}
 
   const char* getValueText(void) const override { return "..."; }

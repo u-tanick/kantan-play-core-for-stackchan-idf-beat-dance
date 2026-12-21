@@ -7,6 +7,7 @@
 
 #include "task_commander.hpp"
 #include "system_registry.hpp"
+#include "menu_data.hpp"
 
 namespace kanplay_ns {
 //-------------------------------------------------------------------------
@@ -108,6 +109,20 @@ public:
       def::command::command_param_array_t command_param_array;
       if (pressed) { // ボタンを押したときのコマンドセットを記憶しておく
         command_param_array = command_mapping->getCommandParamArray(i);
+        if (menu_control.isMappingEditorOpen()) {
+          if (command_mapping == &system_registry->command_mapping_current) {
+            if (menu_control.isControlCaptureActive()) {
+              command_param_array = { def::command::control_mapping_capture, uint8_t(i + 1) };
+            } else {
+              // Only navigation keys operate the editor, regardless of song overrides.
+              const auto nav = def::command::command_mapping_menu_table[i];
+              command_param_array = nav.array[0].command == def::command::menu_function
+                                  ? nav : def::command::command_param_array_t{};
+            }
+          } else if (command_mapping == &system_registry->command_mapping_external) {
+            command_param_array = { def::command::control_mapping_external_input, uint8_t(i) };
+          }
+        }
         _pressed_command_cache[i] = command_param_array;
         if (!imu_requested) {
           // 演奏に関連するボタンを押したときIMUベロシティを反映する

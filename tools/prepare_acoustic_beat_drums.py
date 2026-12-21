@@ -14,15 +14,15 @@ DESTINATION = SOURCE / "Acoustic_Drums"
 # The 12-pad layout needs three toms plus a short crash and open hat, so none
 # of these factory assets needs the long tails of the original recordings.
 SOURCES = (
-    ("Tom_Low_Acc.wav", "01_Acoustic_Tom_Low.wav", 460),
-    ("Tom_Mid_Acc.wav", "02_Acoustic_Tom_Mid.wav", 450),
-    ("Tom.wav", "03_Acoustic_Tom_High.wav", 260),
-    ("Snare_Rim_Acc.wav", "04_Acoustic_Rim.wav", 250),
-    ("Crash.wav", "05_Acoustic_Crash.wav", 450),
-    ("Ride_Acc.wav", "06_Acoustic_Ride.wav", 450),
-    ("Saker.wav", "07_Acoustic_Shaker.wav", 80),
-    ("Hat.wav", "08_Acoustic_Hat_Open.wav", 350),
-    ("Cowbell.wav", "09_Acoustic_Cowbell.wav", 280),
+    ("Tom_Low_Acc.wav", "Tom_Low_Acoustic.wav", 460),
+    ("Tom_Mid_Acc.wav", "Tom_Mid_Acoustic.wav", 450),
+    ("Tom.wav", "Tom_High_Acoustic.wav", 260),
+    ("Snare_Rim_Acc.wav", "Side_Stick_Acoustic.wav", 250),
+    ("Crash.wav", "Crash_Acoustic.wav", 450),
+    ("Ride_Acc.wav", "Ride_Acoustic.wav", 450),
+    ("Saker.wav", "Shaker_Acoustic.wav", 80),
+    ("Acoustic_Drums/HiHat_Open_Acoustic.wav", "HiHat_Open_Acoustic_Short.wav", 350),
+    ("Acoustic_Drums/Cowbell_Acoustic.wav", "Cowbell_Acoustic_Short.wav", 280),
 )
 
 

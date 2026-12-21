@@ -36,6 +36,13 @@ def test_wifi_worker() -> None:
     start = function_body(source, "static bool start_wifi_web_services(")
     stop = function_body(source, "static void stop_wifi_web_services(")
 
+    ordered(start, "esp_wifi_get_ps(", "esp_wifi_set_ps(WIFI_PS_NONE)",
+            "start_webserver()", "restore_editor_power_save()", 'log_wifi_web_memory("start-failed")')
+    ordered(stop, "stop_webserver(", "mdns_free()", "restore_editor_power_save()")
+    restore = function_body(source, "static void restore_editor_power_save(")
+    ordered(restore, "esp_wifi_set_ps(_ws->editor_previous_ps)", "editor_restore_ps = false")
+    ordered(function_body(source, "static void wifi_state_stop("),
+            "restore_editor_power_save()", "esp_wifi_stop()")
     ordered(start, "start_webserver()", "dns_server_start(")
     ordered(start, "start_webserver()", "mdns_init()")
     ordered(stop, "stop_webserver(", "dns_server_stop()", "mdns_free()")
@@ -55,7 +62,7 @@ def test_sampler_arena() -> None:
     resume = function_body(source, "static void service_performance_ui_arena(")
 
     ordered(suspend, "performance_ui_arena_suspended = true",
-            "clear_menu_preview()", "stop_all_audio(false)",
+            "clear_menu_preview()", "stop_all_audio()",
             "releaseUnusedSynthSustainCacheMemory()")
     assert "loop_events.empty() && loop_events.capacity() != 0" in suspend
     assert "std::vector<loop_event_t>().swap(loop_events)" in suspend

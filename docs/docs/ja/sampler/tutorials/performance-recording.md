@@ -51,7 +51,7 @@ Music PlayerとPerformance Recordingは同時に使えません。
 - 保存する：`Fn1`を短く押して離す
 - 保存しない：`Fn1`を長押しし、削除ゲージが完了してから離す
 
-保存したファイルはSDカードの`/sampler/recordings/`へ`Performance_001.wav`のような名前で入ります。File EditorからDownload、Rename、Deleteできます。
+保存したファイルはSDカードの`/sampler/recordings/`へ`Performance_001.wav`のような名前で入ります。ファイルエディタからDownload、Rename、Deleteできます。
 
 ## 録音できない場合
 

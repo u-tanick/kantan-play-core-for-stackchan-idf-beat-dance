@@ -51,7 +51,7 @@ nav:
   - 基本を知る:
     - 画面とボタン: reference/screen-and-controls.md
     - Projectとサンプルキット: reference/save-and-restore.md
-    - File Editor: reference/file-editor.md
+    - ファイルエディタ: reference/file-editor.md
     - Wi-FiとUpdate: reference/wifi-and-update.md
     - 外部コントローラー: reference/external-devices.md
     - System設定とReset: reference/system-and-reset.md

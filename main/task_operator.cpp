@@ -39,6 +39,28 @@ static void queuePartSwitchGuideSound(uint8_t part_index, bool enabled)
   system_registry->player_command.addQueue({ def::command::sound_effect, param });
 }
 
+// Song と同名の .kmap を読み込む。Song 本体の検証が成功してから呼ぶことで、
+// 壊れた Song を選んだ場合に現在の操作マッピングまで失われるのを防ぐ。
+static void loadSongControlMapping(def::app::data_type_t dir_type, const char* song_filename)
+{
+  system_registry->control_mapping[1].reset();
+
+  if (song_filename != nullptr && song_filename[0] != '\0') {
+    std::string filename = song_filename;
+    auto pos = filename.rfind('.');
+    if (pos != std::string::npos) { filename.resize(pos); }
+    filename += def::app::fileext_kmap;
+
+    auto mem = file_manage.loadFile(dir_type, filename.c_str());
+    if (mem != nullptr) {
+      system_registry->control_mapping[1].loadJSON(mem->data, mem->size);
+      mem->release();
+    }
+  }
+
+  system_registry->updateUnchangedKmapCRC32();
+}
+
 static uint32_t getColorByCommand(const def::command::command_param_t &command_param)
 {
   uint32_t color = system_registry->color_setting.getButtonDefaultColor(); //0x555555u;
@@ -47,6 +69,9 @@ static uint32_t getColorByCommand(const def::command::command_param_t &command_p
   default:
       break;
   case def::command::chord_degree:
+    color = system_registry->color_setting.getButtonDegreeColor();
+    break;
+  case def::command::chord_beat:
     color = system_registry->color_setting.getButtonDegreeColor();
     break;
   case def::command::chord_modifier:
@@ -207,6 +232,7 @@ void task_operator_t::task_func(task_operator_t* me)
 #if !defined(KANPLAY_SAMPLER)
     sequencer_external::service();
 #endif
+    menu_control.serviceControlCapture();
 
     bool is_pressed;
     def::command::command_param_t command_param;
@@ -310,10 +336,105 @@ void task_operator_t::syncButtonColor(void)
   }
 }
 
+void task_operator_t::procSongSelect(int direction)
+{
+  if (direction != def::command::song_select_ud_t::song_previous
+   && direction != def::command::song_select_ud_t::song_next) {
+    return;
+  }
+
+  if (_song_navigation_memory_index >= 0) {
+    system_registry->popup_notify.setMessage(def::notify_type_t::MESSAGE_SONG_LOADING);
+    return;
+  }
+
+  const auto dir_type = file_manage.getLatestDataType();
+  if (dir_type != def::app::data_type_t::data_song_users
+   && dir_type != def::app::data_type_t::data_song_extra) {
+    const bool unsaved_song = dir_type == def::app::data_type_t::data_unknown
+                           || file_manage.getLatestFileName().empty();
+    system_registry->popup_notify.setMessage(
+      unsaved_song ? def::notify_type_t::MESSAGE_SAVE_SONG_FIRST
+                   : def::notify_type_t::MESSAGE_SD_SONG_ONLY);
+    return;
+  }
+
+  if (system_registry->runtime_info.getSongModified()) {
+    system_registry->popup_notify.setMessage(def::notify_type_t::MESSAGE_SAVE_CHANGES_FIRST);
+    return;
+  }
+
+  if (!file_manage.updateFileList(dir_type)) {
+    system_registry->popup_notify.setMessage(def::notify_type_t::MESSAGE_NO_SD_SONGS);
+    return;
+  }
+
+  auto dir = file_manage.getDirManage(dir_type);
+  const size_t count = dir != nullptr ? dir->getCount() : 0;
+  if (count == 0) {
+    system_registry->popup_notify.setMessage(def::notify_type_t::MESSAGE_NO_SD_SONGS);
+    return;
+  }
+
+  const std::string current_filename = file_manage.getLatestFileName();
+  int target_index = -1;
+  if (direction == def::command::song_select_ud_t::song_next) {
+    // upper_bound 相当。現在のファイルが削除済みでも辞書順上の次を選べる。
+    for (size_t i = 0; i < count; ++i) {
+      auto info = dir->getInfo(i);
+      if (strcmp(info->filename, current_filename.c_str()) > 0) {
+        target_index = (int)i;
+        break;
+      }
+    }
+    if (target_index < 0) {
+      // 最後のソングから「次」を選んだ場合は先頭へ循環する。
+      target_index = 0;
+    }
+  } else {
+    // lower_bound の直前。現在のファイルが削除済みでも辞書順上の前を選べる。
+    for (size_t i = 0; i < count; ++i) {
+      auto info = dir->getInfo(i);
+      if (strcmp(info->filename, current_filename.c_str()) >= 0) { break; }
+      target_index = (int)i;
+    }
+    if (target_index < 0) {
+      // 先頭のソングから「前」を選んだ場合は末尾へ循環する。
+      target_index = (int)count - 1;
+    }
+  }
+
+  // updateFileList() で得たポインタは次回更新で無効になるため、キュー投入前にコピーする。
+  const std::string target_filename = dir->getInfo((size_t)target_index)->filename;
+  const int memory_index = file_manage.queueSongLoad(dir_type, target_filename.c_str());
+  if (memory_index < 0) {
+    system_registry->popup_notify.setPopup(false, def::notify_type_t::NOTIFY_FILE_LOAD);
+    return;
+  }
+
+  _song_navigation_memory_index = memory_index;
+  system_registry->popup_notify.setMessage(def::notify_type_t::MESSAGE_SONG_LOADING);
+}
+
 void task_operator_t::commandProccessor(const def::command::command_param_t& command_param, bool is_pressed)
 {
   const auto command = command_param.getCommand();
   const auto param = command_param.getParam();
+
+  if (command == def::command::control_mapping_capture) {
+    // Consume releases as well, even after the capture screen has closed.
+    // The commander caches this command on the physical press.
+    if (is_pressed) { menu_control.captureInternalControl(param); }
+    return;
+  }
+  if (command == def::command::control_mapping_external_input
+   || command == def::command::control_mapping_midi_input) {
+    if (is_pressed) {
+      menu_control.captureInput(command == def::command::control_mapping_external_input
+                             ? input_learn_source_t::external : input_learn_source_t::midi_note, param);
+    }
+    return;
+  }
 
   // SIDE_1を修飾キーとして使ったかを、押下中に発生した別コマンドで記録する。
   if (command != def::command::mapping_switch && command != def::command::side1_modifier
@@ -394,6 +515,13 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
   switch (command) {
   default: break;
   case def::command::chord_beat:
+    if (system_registry->currentPlayMode() == def::playmode::pm_auto_song
+     && system_registry->runtime_info.getAutoSongAdvance() == def::play::auto_song_advance_tap_beat) {
+      if (is_pressed) {
+        system_registry->operator_command.addQueue({ def::command::progression_pos_ud, 1 });
+      }
+      break;
+    }
     if (system_registry->runtime_info.getGuiAutoplayState() != def::play::auto_play_state_t::auto_play_beatmode) {
       switch (system_registry->runtime_info.getPlayMode())
       {
@@ -594,6 +722,10 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
     }
     break;
 
+  case def::command::song_select_ud:
+    if (is_pressed) { procSongSelect(param); }
+    break;
+
   case def::command::file_load_notify:
     if (is_pressed) {
 
@@ -623,8 +755,30 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
         case def::app::data_type_t::data_song_extra:
         case def::app::data_type_t::data_song_users:
           {
+            auto is_genre_preset = [](def::app::data_type_t t) {
+              switch (t) {
+              case def::app::data_type_t::data_song_preset_genre:
+              case def::app::data_type_t::data_song_preset_genre_simple:
+              case def::app::data_type_t::data_song_preset_genre_pop:
+              case def::app::data_type_t::data_song_preset_genre_rock:
+              case def::app::data_type_t::data_song_preset_genre_dance:
+              case def::app::data_type_t::data_song_preset_genre_funk:
+              case def::app::data_type_t::data_song_preset_genre_rnb:
+              case def::app::data_type_t::data_song_preset_genre_jazz:
+              case def::app::data_type_t::data_song_preset_genre_latin:
+              case def::app::data_type_t::data_song_preset_genre_acoustic:
+              case def::app::data_type_t::data_song_preset_genre_ballad:
+              case def::app::data_type_t::data_song_preset_genre_specialty:
+              case def::app::data_type_t::data_song_preset_genre_old:
+                return true;
+              default: return false;
+              }
+            };
+            const bool genre_preset = is_genre_preset(mem->dir_type);
+            const bool replace_song = genre_preset && mem->replace_song_on_load;
   uint32_t msec = M5.millis();
-            bool result = system_registry->backup_song_data.loadSongJSON(mem->data, mem->size, mem->dir_type);
+            bool result = system_registry->backup_song_data.loadSongJSON(
+              mem->data, mem->size, mem->dir_type, !replace_song);
   msec = M5.millis() - msec;
   M5_LOGD("load time %d", msec);
             if (!result) {
@@ -640,7 +794,8 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
 
               // assign前にメインシーケンスが空かどうかを記録しておく
               // 仮シーケンスが有効な場合はメインが空として扱う（仮シーケンスを新しいジャンルで更新するため）
-              const bool main_progression_empty = system_registry->hasProvisionalProgression()
+              const bool main_progression_empty = replace_song
+                                               || system_registry->hasProvisionalProgression()
                                                || (system_registry->song_data.progression.info.getLength() == 0);
 
               // 再生中の場合は一旦停止してリセット後に再開する
@@ -653,27 +808,7 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
               system_registry->updateUnchangedSongCRC32();
               system_registry->operator_command.addQueue( { def::command::slot_select, 1 } );
 
-              auto is_genre_preset = [](def::app::data_type_t t) {
-                switch (t) {
-                case def::app::data_type_t::data_song_preset_genre:
-                case def::app::data_type_t::data_song_preset_genre_simple:
-                case def::app::data_type_t::data_song_preset_genre_pop:
-                case def::app::data_type_t::data_song_preset_genre_rock:
-                case def::app::data_type_t::data_song_preset_genre_dance:
-                case def::app::data_type_t::data_song_preset_genre_funk:
-                case def::app::data_type_t::data_song_preset_genre_rnb:
-                case def::app::data_type_t::data_song_preset_genre_jazz:
-                case def::app::data_type_t::data_song_preset_genre_latin:
-                case def::app::data_type_t::data_song_preset_genre_acoustic:
-                case def::app::data_type_t::data_song_preset_genre_ballad:
-                case def::app::data_type_t::data_song_preset_genre_specialty:
-                case def::app::data_type_t::data_song_preset_genre_old:
-                  return true;
-                default: return false;
-                }
-              };
-
-              if (is_genre_preset(mem->dir_type)
+              if (genre_preset
                || mem->dir_type == def::app::data_type_t::data_song_blank) {
                 // プリセットのジャンルデータの時は、パートオペレーションをマニュアルに変更する
                 system_registry->runtime_info.setSongPartOperation(def::play::song_part_operation_t::song_part_manual);
@@ -697,7 +832,7 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
               }
               // ※ ユーザーのデータの時は、パートオペレーションの変更は行わない。
 
-              if (!is_genre_preset(mem->dir_type)) {
+              if (!genre_preset) {
                 if (system_registry->song_data.progression.info.getLength() > 0) {
                   // コード進行データが存在する場合は、フリープレイモードからガイドプレイモードに変更する
                   if (playmode == def::playmode::pm_free_play || playmode == def::playmode::pm_beat_play) {
@@ -716,6 +851,7 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
                 system_registry->player_command.addQueue( { def::command::autoplay_switch, def::command::autoplay_switch_t::autoplay_start } );
               }
               file_manage.setLatestFileInfo(mem->dir_type, mem->filename.c_str());
+              loadSongControlMapping(mem->dir_type, mem->filename.c_str());
             }
           }
           break;
@@ -729,6 +865,9 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
         }
         // メモリを解放しておく
         mem->release();
+        if (_song_navigation_memory_index == param) {
+          _song_navigation_memory_index = -1;
+        }
         system_registry->checkSongModified();
       }
       changeCommandMapping();
@@ -801,6 +940,7 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
   case def::command::perform_style_set:
     if (is_pressed) {
       auto perform_style = (def::perform_style_t)param;
+      system_registry->current_slot->slot_info.setPerformStyle(perform_style);
       system_registry->runtime_info.setGui_PerformStyle(perform_style);
 
       int mapping_switch = 0;
@@ -830,6 +970,12 @@ void task_operator_t::commandProccessor(const def::command::command_param_t& com
 
       system_registry->runtime_info.setProgressionPosition(0);
       system_registry->runtime_info.setPlayMode(seq_mode);
+      if (seq_mode == def::playmode::pm_auto_song
+       && system_registry->runtime_info.getAutoSongAdvance() == def::play::auto_song_advance_tap_beat) {
+        system_registry->player_command.addQueue({
+          def::command::autoplay_switch, def::command::autoplay_switch_t::autoplay_stop
+        });
+      }
     }
     break;
 
@@ -1498,7 +1644,7 @@ void task_operator_t::procChordModifier(const def::command::command_param_t& com
   auto modifier = (KANTANMusic_Modifier)command_param.getParam();
   for (int i = 0; i < sizeof(_modifier_press_order)-1; ++i) {
     if (_modifier_press_order[i] == modifier) {
-      memmove(&_modifier_press_order[i], &_modifier_press_order[i + 1], sizeof(_modifier_press_order) - i);
+      memmove(&_modifier_press_order[i], &_modifier_press_order[i + 1], sizeof(_modifier_press_order) - i - 1);
       _modifier_press_order[sizeof(_modifier_press_order) - 1] = KANTANMusic_Modifier::KANTANMusic_Modifier_None;
     }
   }
@@ -1647,6 +1793,8 @@ void task_operator_t::setSlotIndex(uint8_t slot_index)
     system_registry->working_command.clear( { def::command::slot_select, 1 + prev_slot } );
   }
   system_registry->runtime_info.setPlaySlot(slot_index);
+  system_registry->runtime_info.setGui_PerformStyle(
+    system_registry->current_slot->slot_info.getPerformStyle());
   system_registry->working_command.set( { def::command::slot_select, 1 + slot_index } );
 }
 
@@ -1740,6 +1888,11 @@ void task_operator_t::changeCommandMapping(void)
       };
       main_map = tbl[map_index];
       custom_map = (map_index == 0);
+      if (system_registry->runtime_info.getPlayMode() == def::playmode::pm_auto_song
+       && system_registry->runtime_info.getAutoSongAdvance() == def::play::auto_song_advance_tap_beat) {
+        main_map = def::command::command_mapping_auto_song_tap_table;
+        custom_map = false;
+      }
     }
     break;
 

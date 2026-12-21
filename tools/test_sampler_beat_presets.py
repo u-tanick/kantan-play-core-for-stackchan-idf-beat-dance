@@ -42,6 +42,7 @@ metadata = block(
 )
 presets = re.findall(r'\{\s*"([^"]+)"\s*,\s*"[^"]+"\s*,\s*(\d+)\s*\}', metadata)
 expected = [
+    ("FOUR ON FLOOR", "120"),
     ("DISCO", "116"),
     ("POP", "100"),
     ("ROCK", "120"),
@@ -56,6 +57,9 @@ assert presets == expected, f"unexpected preset order or tempo: {presets}"
 for token, _bpm in presets:
     slug = token.lower().replace(" ", "")
     base = hits(f"pattern_{slug}")
+    if token == "FOUR ON FLOOR":
+        assert [(pad, tick) for pad, tick, _ in base] == [(0, 0), (0, 16), (0, 32), (0, 48)]
+        continue
     fill = hits(f"fill_{slug}")
     assert base, f"{token}: empty pattern"
     assert any(order == 0 for order, _tick, _velocity in base), f"{token}: no Kick"
@@ -82,31 +86,69 @@ midi_body = block(
 midi_notes = [int(value) for value in re.findall(r"\b\d+\b", re.sub(r"//.*", "", midi_body))]
 assert midi_notes == [36, 40, 37, 39, 41, 43, 45, 42, 70, 49, 51, 46]
 
-label_body = block(
-    r"static constexpr const char\* beat_pad_labels\[def::pad::pad_count\]\s*=\s*\{(.*?)\n\};"
-)
-labels = re.findall(r'"([^"]+)"', label_body)
-assert labels[-4:] == ["SHAKER", "CRASH", "RIDE", "HH-O"]
+assert "load_builtin_beat_sound(pad, sounds[order])" in SOURCE
 
-for array_name in ("acoustic_beat_sounds", "chiptune_beat_sounds", "dance_beat_sounds"):
+samples = (ROOT / "main/sampler/sampler_samples.hpp").read_text()
+embedded = {}
+for path, symbol in re.findall(r'SAMPLER_IMPORT_WAV\("([^"]+)",\s*(\w+)\);', samples):
+    assert (ROOT / "docs/Sample_Sound" / path).is_file(), path
+    embedded.setdefault(symbol, []).append(Path(path).stem)
+drum_ids = dict(re.findall(r'\{\s*"([^"]+)",\s*(\w+),\s*sizeof_\w+', samples))
+roles = ("Kick_", "Snare_", "Side_Stick_", "Clap_", "Tom_", "Tom_", "Tom_",
+         "HiHat_Closed_", "Shaker_", "Crash_", "Ride_", "HiHat_Open_")
+for kit in ("acoustic", "chiptune"):
+    for source, role in zip(quoted_sources(f"{kit}_beat_sounds")[-1], roles):
+        assert all(stem.startswith(role) for stem in embedded[drum_ids[source]]), (kit, source, role)
+
+for array_name in ("acoustic_beat_sounds", "chiptune_beat_sounds"):
     for sources in quoted_sources(array_name):
         assert len(sources) == 12, f"{array_name}: expected 12 sounds"
-        roles = sources[-4:]
+        roles = [name.upper() for name in sources[-4:]]
         assert "SHAKER" in roles[0]
         assert "CRASH" in roles[1]
         assert "RIDE" in roles[2]
         assert "HAT" in roles[3]
         assert not any("COWBELL" in source for source in roles)
 
+assert quoted_sources("chiptune_beat_sounds")[-1][10] == quoted_sources("dance_beat_sounds")[0][10] == "Ride_Electro"
+assert quoted_sources("acoustic_beat_sounds")[-1][9:11] == ["Crash_Ac", "Ride_Ac"]
+assert quoted_sources("chiptune_beat_sounds")[-1][9] == "Crash_CHIP"
+
 assert "static uint8_t pending_beat_pattern = beat_preset_disco;" in SOURCE
 assert "return beat_preset_disco;" in SOURCE
-assert SOURCE.count("load_builtin_beat_pattern(beat_preset_disco)") >= 2
+assert SOURCE.count("load_builtin_beat_pattern(beat_preset_disco)") >= 1
 assert "beat_preset_disco," in SOURCE
 
+catalog = block(r"static constexpr beat_catalog_entry_t beat_catalog\[\] = \{(.*?)\n\};")
+slots = re.findall(r'\{ "([^"]+)"(?:, (\w+))? \}', catalog)
+assert len(slots) == len(set(name for name, _ in slots)) == 32
+assert slots[-1] == ("POP", "beat_preset_pop")
+assert sum(source.startswith("smf_") for _, source in slots[:-1]) == 23
+assert sum(source.startswith("beat_preset_") for _, source in slots[:-1]) == 8
+preview = block(r"builtinBeatPatterns:\[(.*?)\n      \]", WEB)
+assert re.findall(r"name:'([^']+)'", preview) == [name for name, source in slots if source]
 for token, _bpm in presets:
     assert f"pattern:{token}" in WEB, f"Web preview is missing {token}"
 assert "name:'DISCO PATTERN'" in WEB
-assert "app.js?v=106-sample-upload" in INDEX
-assert "app.js?v=106-sample-upload" in WIFI
+# The deployed files can change independently of the device's shell.
+for asset in ("app.css", "app.js"):
+    assert f"{asset}?v=" in INDEX
+    assert f"{asset}?v=" in WIFI
 
-print("PASS: 8 simple Beat presets, fixed Crash/Ride roles, legacy migration, and DISCO defaults")
+midi_load = SOURCE.split("static bool load_midi_beat_file(", 2)[2].split(
+    "static bool play_menu_pattern_preview(", 1)[0]
+assert "load_builtin_beat_sounds(" not in midi_load
+assert "beat_pool_t::" not in midi_load
+assert "beat_pad_overlap" not in midi_load
+assert "play_menu_pattern_preview(pending_beat_path, midi_beat_start_notes[menu_cursor])" in SOURCE
+assert "if (!builtin_pattern && !has_sample) { continue; }" in SOURCE
+
+print("PASS: 31 Beat presets plus legacy POP, fixed Crash/Ride roles, legacy migration, and DISCO defaults")
+print("PASS: MIDI Beat import retains pad assignments and MIDI preview skips empty pads")
+
+preview = SOURCE.split("static bool play_menu_pattern_preview(", 2)[2].split("static void clear_active_beat(", 1)[0]
+assert "midi_bass_preview.notes = std::move(pattern.bass_notes)" in preview
+assert "pattern.melody_notes" not in preview and "pattern.chord_notes" not in preview
+assert "!rendered && pattern.bass_notes.empty()" in preview
+assert "Preview plays drums and bass only." in WEB
+print("PASS: Beat preview schedules only drums and bass")

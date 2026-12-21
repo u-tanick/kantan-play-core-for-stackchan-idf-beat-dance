@@ -13,7 +13,7 @@ Systemメニューには、録音入力、画面、LEDなど本体全体の設�
 | `SD Card` | SDカードの状態確認、安全な取り外し、挿し直したカードの読込 |
 | `Display` | 画面の明るさ、1〜5 |
 | `LED` | パッドLEDの明るさ、1〜5 |
-| `Language` | `EN` / `JP` |
+| `Language` | `English` / `日本語`。日本語ではメニュー項目、見出し、設定値、決定・戻る表示も日本語になる |
 | `Info` | 本体情報とファームウェア情報 |
 | `Reset All` | サンプラー設定を初期化する |
 
@@ -41,38 +41,37 @@ SDカードをPCなどへ移すときは、電源を切る代わりに次の手�
 | 状態 | 意味 |
 |---|---|
 | `READY` | SDカードを使用できます |
-| `BUSY` | 録音、保存、File EditorなどがSDカードを使用中です |
+| `BUSY` | 録音、保存、ファイルエディタなどがSDカードを使用中です |
 | `NOT INSERTED` | カードがないか、まだ読み込まれていません |
 | `SAFE TO REMOVE` | 安全に取り外せます |
 | `ERROR` | 読み書きに失敗しました。カードを確認して`Load SD Card`を実行します |
 
 Eject後も、すでに読み込んだサンプル、ビート、KANTAN Synth、Recは演奏できます。
-Music、保存、SDからの読込、File Editor、Performance Recordingは`Load SD Card`が成功するまで使えません。
+Music、保存、SDからの読込、ファイルエディタ、Performance Recordingは`Load SD Card`が成功するまで使えません。
 
 !!! danger
     録音、保存、Upload、Rename、Delete中にカードを物理的に抜くと、ファイルが破損することがあります。
     この機能はどのタイミングでも抜ける「ホットスワップ」ではありません。必ず`SAFE TO REMOVE`を待ってください。
 
-## 3種類のReset
+## ClearとReset
 
 ### Clear Project
 
 `Project` → `Clear Project`から実行します。
 
-サンプル、ビート、Rec、Key / Scale / Tuning、Bass / Melody / Chord、FX、Mixerを初期状態へ戻します。Wi-Fi、外部入力、Input Assign、本体設定、SD上の保存済みファイルは残ります。
+現在の音楽データを空にします。12パッド、ビートパターン、Rec、Key / Scale / Tuning、Bass / Melody / Chord、FX、Mixerは空の新規Project状態になり、Wi-Fi、外部入力、Input Assign、本体設定、SD上の保存済みファイルは残ります。
 
 ### Reset Kit
 
 `Sample` → `Reset Kit`から実行します。
 
-保存済みDefault Kitがあればそれを読み込み、なければ内蔵Kitへ戻します。ビートやRecは消しません。
+内蔵Project `KANTAN_01`と同じSampler Kit（10音とパッド編集設定）を読み込みます。ビートやRecは消しません。SD上のDefault Kitの有無には依存しません。
 
 ### Reset All
 
 `System` → `Reset All`から実行します。
 
-- Recをすべて消す
-- サンプルキット、ビート、FX、Mixer、Key / Scale / Tuningを初期化
+- 内蔵Project `KANTAN_01`を完全に読み込む
 - SD上のDefault Kitを削除
 - 外部入力をOffへ戻す
 - ファイル選択位置を初期化

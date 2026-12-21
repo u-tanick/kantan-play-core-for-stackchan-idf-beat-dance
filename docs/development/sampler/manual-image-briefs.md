@@ -35,7 +35,7 @@
 | `CHOP-03` | 曲をChopして遊ぶ | Chop後のP1から並ぶSliceと`HOLD: MAKE LOOP`表示 |
 | `MUSIC-01` | 曲を流しながら演奏する | `Load Music`のファイル一覧と選択中の曲名 |
 | `MUSIC-02` | 曲を流しながら演奏する | MUSIC + PLAY。曲情報とP5〜P8の再生操作 |
-| `SYNTH-01` | Sampleから楽器を作る | Sample EditからP8 `Synth`を選ぶ状態 |
+| `SYNTH-01` | Sampleから楽器を作る | Sample EditからP2 `Synth`を選ぶ状態 |
 | `SYNTH-02` | Sampleから楽器を作る | Sample SynthのSustain、In、Out、Relと波形上の区間 |
 | `SAMPLE-ADV-01` | Sampleの応用操作 | Hold、Repeat、Reverse、Chokeの状態が分かるSample Edit画面 |
 | `SAMPLE-ADV-02` | Sampleの応用操作 | `MOVE / MIX`と移動先の選び方が分かる画面 |

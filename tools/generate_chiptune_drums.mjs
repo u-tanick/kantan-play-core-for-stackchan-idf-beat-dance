@@ -37,22 +37,22 @@ function wav(name, seconds, generator) {
   writeFileSync(resolve(output, name), Buffer.concat([header, pcm]));
 }
 
-wav('01_Chip_Kick.wav', 0.42, (t) => {
+wav('Kick_Chip.wav', 0.42, (t) => {
   const pitch = 54 * Math.exp(-t * 16) + 38;
   const body = Math.sin(2 * Math.PI * pitch * t) * Math.exp(-t * 10);
   const click = noise() * Math.exp(-t * 80) * 0.14;
   return body * 0.95 + click;
 });
-wav('02_Chip_Snare.wav', 0.30, (t) => {
+wav('Snare_Chip.wav', 0.30, (t) => {
   const envelope = Math.exp(-t * 17);
   return (noise() * 0.78 + square(2 * Math.PI * 178 * t) * 0.22) * envelope;
 });
-wav('03_Chip_Clap.wav', 0.28, (t) => {
+wav('Clap_Chip.wav', 0.28, (t) => {
   const bursts = [0, 0.034, 0.070].reduce((sum, at) => sum + (t >= at ? Math.exp(-(t - at) * 72) : 0), 0);
   return noise() * bursts * 0.48;
 });
-wav('04_Chip_Hat_Closed.wav', 0.11, (t) => noise() * Math.exp(-t * 52) * 0.72);
-wav('05_Chip_Hat_Open.wav', 0.46, (t) => noise() * Math.exp(-t * 9) * 0.58);
-wav('06_Chip_Tom.wav', 0.38, (t) => square(2 * Math.PI * (105 * Math.exp(-t * 4) + 64) * t) * Math.exp(-t * 9) * 0.76);
-wav('07_Chip_Rim.wav', 0.10, (t) => (square(2 * Math.PI * 920 * t) * 0.5 + noise() * 0.26) * Math.exp(-t * 48));
-wav('08_Chip_Cowbell.wav', 0.34, (t) => (square(2 * Math.PI * 540 * t) * 0.43 + square(2 * Math.PI * 800 * t) * 0.36) * Math.exp(-t * 8));
+wav('HiHat_Closed_Chip.wav', 0.11, (t) => noise() * Math.exp(-t * 52) * 0.72);
+wav('HiHat_Open_Chip.wav', 0.46, (t) => noise() * Math.exp(-t * 9) * 0.58);
+wav('Tom_Chip.wav', 0.38, (t) => square(2 * Math.PI * (105 * Math.exp(-t * 4) + 64) * t) * Math.exp(-t * 9) * 0.76);
+wav('Side_Stick_Chip.wav', 0.10, (t) => (square(2 * Math.PI * 920 * t) * 0.5 + noise() * 0.26) * Math.exp(-t * 48));
+wav('Cowbell_Chip.wav', 0.34, (t) => (square(2 * Math.PI * 540 * t) * 0.43 + square(2 * Math.PI * 800 * t) * 0.36) * Math.exp(-t * 8));

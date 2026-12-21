@@ -52,6 +52,7 @@ bool ktkit_write_atomic(const char* path, ktkit_kind_t kind,
 
 bool ktkit_open_validate(const char* path, ktkit_kind_t expected_kind,
                          uint32_t asset_budget, ktkit_package_t& package);
+bool ktkit_read_kind(const char* path, ktkit_kind_t& kind);
 
 bool ktkit_read_asset(const char* path, const ktkit_asset_info_t& asset,
                       uint8_t* destination, size_t capacity);

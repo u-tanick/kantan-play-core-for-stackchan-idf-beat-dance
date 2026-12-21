@@ -9,8 +9,8 @@ MIDIコントローラー、PC、USB Keyboard、USB Gamepad、BLE MIDI機器な�
 | 選択肢 | 主な接続先 |
 |---|---|
 | `Off` | 外部入力を使わない |
-| `USB MIDI Controller` | Class Compliant USB MIDI鍵盤・パッド |
-| `USB MIDI Computer` | PCやタブレットからのUSB MIDI |
+| `USB MIDI Device` | Class Compliant USB MIDI鍵盤・パッド |
+| `USB MIDI PC` | PCやタブレットからのUSB MIDI |
 | `USB Keyboard` | USBキーボード |
 | `BLE MIDI` | Bluetooth MIDI機器 |
 | `USB Gamepad` | デジタルボタンと方向入力 |
@@ -48,14 +48,16 @@ Port C MIDIとPort A拡張ボタンは、この択一設定とは別に受信で
 
 ## Input Assignで操作を覚えさせる
 
-1. `External Device` → `Input Assign` → `Learn`を選びます
-2. 本体で割り当て先を押します
-3. 画面が`Press MIDI or EXT button`になったら、外部機器の割り当てたいキーやボタンを押します
+1. `外部デバイス` → `入力割り当て` → `割り当て設定`を選びます
+2. 本体で割り当てたいパッドや操作子を操作します
+3. 画面が`外部入力を操作`になったら、外部機器の割り当てたいキーやボタンを押します
 4. 登録完了表示を確認します
 
-本体側で選べる割り当て先は、12個のパッド、Fn1〜Fn3、SOUND / PLAY / REC / FX、上のダイヤル押し込みによる全停止です。
+本体側で選べる割り当て先は、12個のパッド、Fn1〜Fn3、SOUND / PLAY / REC / FX、左右側面ボタン、上／下ダイヤルの左右回転と押し込み、ジョグダイヤルの左右回転、レバー上下です。上ダイヤルの押し込みは全停止として動作します。
 
-<!-- IMAGE EXT-02: LEARNのSelect targetとPress MIDI or EXT buttonの2状態。 -->
+ダイヤルと側面ボタンの割り当ては、メニュー表示中も本体と同じように移動、決定、戻る、終了へ使用できます。レバーの割り当ては、現在のPartとModeに応じてRepeat、Pitch Bend、Scratchとして動作します。
+
+<!-- IMAGE EXT-02: 割り当て設定の「割り当て先を選択」と「外部入力を操作」の2状態。 -->
 
 Learnの最初の割り当て先選択は約5秒でTime Outします。時間切れになった場合は、もう一度Learnを開きます。
 
@@ -70,7 +72,7 @@ Learnの最初の割り当て先選択は約5秒でTime Outします。時間切
 
 - MIDI Note / CC
 - BLE MIDI
-- USB MIDI Controller / Computer
+- USB MIDI Device / PC
 - USB Keyboardのキー
 - USB Gamepadのボタンと方向入力
 - Port A拡張ボタン、最大32入力

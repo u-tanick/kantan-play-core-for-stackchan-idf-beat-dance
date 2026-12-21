@@ -14,8 +14,8 @@ PREAMBLE = r'''
 #include <chrono>
 #include "main/sampler/sampler_performance_probe.hpp"
 namespace performance_probe = sampler_ns::performance_probe;
-enum class performance_page_t { sample, drum, bass, melody, chord, max };
-enum class loop_event_type_t { note_on, note_off, pitch_bend_down, pitch_bend_center, pitch_bend_up };
+enum class performance_page_t : uint8_t { sample, drum, bass, melody, chord, max };
+enum class loop_event_type_t : uint8_t { note_on, note_off, pitch_bend_down, pitch_bend_center, pitch_bend_up };
 static constexpr uint8_t beat_velocity_default = 100;
 static uint8_t sanitize_beat_velocity(uint8_t v) { return v; }
 '''
@@ -41,11 +41,25 @@ def storage(source, name):
     event = source[source.index("struct loop_event_t {"):source.index("enum class recording_source_t")]
     signatures = ["static bool loop_event_is_pitch_bend(",
                   "static uint32_t loop_note_off_after_note_on(",
+                  "static uint32_t separate_overlapping_note_off(",
                   "static bool normalize_synth_note_off_positions_unlocked(",
                   "static bool loop_note_on_exists_unlocked(",
                   "static bool reserve_loop_event_room_unlocked(",
                   "static void push_loop_event(performance_page_t page"]
-    return f"namespace {name} {{\n" + event + STATE + "\n".join(function(source, s) for s in signatures) + "}\n"
+    extras = ""
+    if name == "current":
+        extras = r"""
+static uint16_t loop_deferred_note_on_layer[12], sample_sounding_layer[12];
+static bool sample_grid_loop_active[12], sample_whole_loop_active[12], loop_length_fixed = true;
+static void stop_sample_grid_loop(uint8_t pad) {
+  sample_grid_loop_active[pad] = sample_whole_loop_active[pad] = false;
+  sample_sounding_layer[pad] = 0;
+}
+static uint32_t quantize_loop_note_off_pos_ms(uint32_t pos, uint32_t) { return pos; }
+"""
+        signatures.extend(["static uint32_t loop_forward_distance_ms(",
+                           "static bool record_sample_repeat_stop("])
+    return f"namespace {name} {{\n" + event + STATE + extras + "\n".join(function(source, s) for s in signatures) + "}\n"
 
 
 HARNESS = r'''
@@ -69,6 +83,38 @@ static void push(performance_page_t page, uint8_t pad, loop_event_type_t type, u
 }
 int main() {
   using P = performance_page_t; using E = loop_event_type_t;
+  {
+    using namespace current;
+    loop_events = {{P::sample, 2, E::note_on, 3750, 9}};
+    assert(!record_sample_repeat_stop(2, 100));
+    sample_grid_loop_active[2] = true;
+    sample_sounding_layer[2] = 9;
+    assert(record_sample_repeat_stop(2, 100));
+    assert(!sample_grid_loop_active[2] && loop_events.size() == 2);
+    assert(loop_events[1].type == E::note_off && loop_events[1].layer == 9 && loop_events[1].pos_ms == 100);
+    sample_whole_loop_active[2] = true;
+    sample_sounding_layer[2] = 9;
+    assert(record_sample_repeat_stop(2, 50));
+    assert(!sample_whole_loop_active[2] && loop_events.size() == 2 && loop_events[1].pos_ms == 50);
+    loop_events.resize(1);
+    loop_deferred_note_on_layer[2] = 9;
+    assert(record_sample_repeat_stop(2, 3700));
+    assert(!loop_deferred_note_on_layer[2] && loop_events[1].pos_ms == 3875);
+    loop_events.clear();
+    puts("PASS: grid and whole-sample toggle gates, edited return-cycle stop and pre-grid second tap");
+  }
+  current::loop_events = {
+    { P::bass, 0, E::note_on, 1000, 600, 0, 100 }
+  };
+  // A 30ms tap before the beat must not become a nearly full-loop gate when
+  // its On moves forward to 1000ms and its finer-grid Off remains at 875ms.
+  assert(current::separate_overlapping_note_off(600, 875, 30, 4000) == 1125);
+  // Normal short gates and deliberate long wraparound gates remain intact.
+  assert(current::separate_overlapping_note_off(600, 1125, 140, 4000) == 1125);
+  assert(current::separate_overlapping_note_off(600, 875, 3900, 4000) == 875);
+  assert(current::separate_overlapping_note_off(600, 1000, 20, 4000) == 1125);
+  current::loop_events.clear();
+  puts("PASS: reversed short quantized gates get one minimum Note-Off grid");
   for (bool quantized : {false, true}) {
     reference::loop_events.clear(); current::loop_events.clear();
     current::published.clear(); reference::published.clear();
@@ -107,6 +153,17 @@ int main() {
 
 def main():
     source = (ROOT / "main/sampler/sampler_app.cpp").read_text()
+    assert "fn_modifier_hint" not in source
+    print("PASS: holding Beat/Sample pads does not decorate Fn2")
+    assert "request_fn_draw(0)" in function(source, "static void loop_transport_started_visual(")
+    for signature in ("static void loop_record_pad(int pad)",
+                      "static void loop_record_synth_pad(performance_page_t page",
+                      "static void loop_record_pad_repeat(performance_page_t page"):
+        assert "request_fn_draw(0)" not in function(source, signature), signature
+    print("PASS: Fn PLAY/STOP redraw is tied to transport start, not recorded notes")
+    repeat_arm = function(source, "static void arm_pad_repeat_next(")
+    assert "pad_repeat_active_mask |= (uint16_t)(1u << pad)" in repeat_arm
+    print("PASS: lever-first Pad presses register with the Repeat scheduler")
     baseline = subprocess.check_output(["git", "show", "2418bc88:main/sampler/sampler_app.cpp"], cwd=ROOT, text=True)
     with tempfile.TemporaryDirectory(prefix="sampler-rec-test-") as directory:
         path = pathlib.Path(directory)

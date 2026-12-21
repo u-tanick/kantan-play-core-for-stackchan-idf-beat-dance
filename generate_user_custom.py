@@ -38,21 +38,15 @@ def update_web_manifest(project_dir, is_sampler, device):
         manifest = json.load(manifest_file)
     changed = manifest.get("version") != version
     manifest["version"] = version
-    if is_sampler:
-        # The web installer must always follow the current public build.
-        # Versioned archives are for manual rollback only and must never be
-        # referenced from the active manifest.
-        latest_path = "firmware/KANTAN_Sampler_%s_full.bin" % device
-        # ESP Web Tools and the browser may retain a previously downloaded
-        # full image when the public filename stays unchanged. Keep the stable
-        # filename, but give every release a distinct request URL.
-        versioned_latest_path = "%s?v=%s" % (latest_path, version)
-        for build in manifest.get("builds", []):
-            for part in build.get("parts", []):
-                if part.get("offset") == 0 and part.get("path", "").startswith("firmware/KANTAN_Sampler_"):
-                    if part.get("path") != versioned_latest_path:
-                        part["path"] = versioned_latest_path
-                        changed = True
+    # A versioned request URL keeps the installer from reusing an older image.
+    prefix = "firmware/KANTAN_Sampler_" if is_sampler else "firmware/KANTAN_Play_"
+    versioned_path = "%s%s_full.bin?v=%s" % (prefix, device, version)
+    for build in manifest.get("builds", []):
+        for part in build.get("parts", []):
+            if part.get("offset") == 0 and part.get("path", "").startswith(prefix):
+                if part["path"] != versioned_path:
+                    part["path"] = versioned_path
+                    changed = True
     if not changed:
         return
     with open(manifest_path, "w", encoding="utf-8", newline="\n") as manifest_file:

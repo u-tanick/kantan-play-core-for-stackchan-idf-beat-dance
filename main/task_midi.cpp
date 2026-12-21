@@ -9,6 +9,7 @@
 #include "system_registry.hpp"
 #include <atomic>
 #include "sequencer_external.hpp"
+#include "menu_data.hpp"
 // #include "driver_midi.hpp"
 
 #include "midi/midi_transport_uart.hpp"
@@ -44,6 +45,7 @@ struct internal_realtime_midi_t {
   uint8_t data2;
 };
 static QueueHandle_t internal_realtime_midi_queue = nullptr;
+static QueueHandle_t usb_realtime_midi_queue = nullptr;
 #endif
 
 class subtask_midi_t {
@@ -55,6 +57,9 @@ private:
   bool _flg_instachord_link = false;
   bool _flg_instachord_out = false;
   bool _flg_instachord_pad = false;
+#if !defined(KANPLAY_SAMPLER)
+  input_learn_note_gate_t _learn_note_gate;
+#endif
 
 #if __has_include(<freertos/FreeRTOS.h>)
   TaskHandle_t _handle = nullptr;
@@ -160,15 +165,28 @@ public:
         }
         midi_driver::MIDI_Message message;
         if (midi->receiveMessage(&message)) {
-          if (me->_flg_instachord_link && me->_flg_instachord_pad)
-          { // インスタコードリンクでパッド演奏が有効な場合は、自動演奏ビートモードにする
-            if (system_registry->runtime_info.getAutoplayState() != def::play::auto_play_state_t::auto_play_beatmode) {
-              system_registry->operator_command.addQueue( { def::command::autoplay_switch, def::command::autoplay_switch_t::autoplay_beat } );
-            }
-          }
-
           do {
             ++rx_count;
+            // Reject malformed channel events before Learn, mappings or MIDI Thru.
+            if (message.status < 0xF0 && !message.validChannelData()) { continue; }
+#if !defined(KANPLAY_SAMPLER)
+            if (me->_task_status_index != system_registry_t::reg_task_status_t::TASK_MIDI_INTERNAL
+             && message.data.size() >= 2) {
+              const bool learning = menu_control.isMappingEditorOpen();
+              if (me->_learn_note_gate.consume(message.status, message.data[0], message.data[1], learning)) {
+                if (learning && input_learn_note_gate_t::isNoteOn(message.status, message.data[1])) {
+                  system_registry->operator_command.addQueue({ def::command::control_mapping_midi_input, message.data[0] });
+                }
+                continue;
+              }
+            }
+#endif
+            if (me->_flg_instachord_link && me->_flg_instachord_pad)
+            { // Learnで消費した信号は自動演奏の開始にも使わない。
+              if (system_registry->runtime_info.getAutoplayState() != def::play::auto_play_state_t::auto_play_beatmode) {
+                system_registry->operator_command.addQueue( { def::command::autoplay_switch, def::command::autoplay_switch_t::autoplay_beat } );
+              }
+            }
 //  printf("status:%02x  len:%d  data:%02x %02x\n", message.status, message.data.size(), message.data[0], message.data[1]);
 //  fflush(stdout);
             // MIDIスルーフラグ
@@ -264,6 +282,13 @@ public:
       bool queued = false;
       if (prev_tx_enable != tx_enable) {
         prev_tx_enable = tx_enable;
+#if __has_include(<freertos/FreeRTOS.h>) && defined(MIDI_TRANSPORT_USB_HPP)
+        if (!tx_enable
+         && me->_task_status_index == system_registry_t::reg_task_status_t::bitindex_t::TASK_MIDI_USB
+         && usb_realtime_midi_queue != nullptr) {
+          xQueueReset(usb_realtime_midi_queue);
+        }
+#endif
         if (tx_enable) {
           prev_midi_volume = 255;
           prev_slot_key = 255;
@@ -286,6 +311,18 @@ public:
           }
 #endif
         }
+#ifdef MIDI_TRANSPORT_USB_HPP
+        if (me->_task_status_index == system_registry_t::reg_task_status_t::bitindex_t::TASK_MIDI_USB) {
+#if __has_include(<freertos/FreeRTOS.h>)
+          internal_realtime_midi_t message;
+          while (usb_realtime_midi_queue != nullptr
+              && xQueueReceive(usb_realtime_midi_queue, &message, 0) == pdTRUE) {
+            midi->sendMessage(message.status, message.data1, message.data2);
+            queued = true;
+          }
+#endif
+        }
+#endif
         if (me->_flg_instachord_link)
         { // InstaChord連携モードのときは、かんぷれ側のキー変更をインスタコード側に反映する
           int master_key = system_registry->runtime_info.getMasterKey();
@@ -401,6 +438,22 @@ bool task_midi_t::sendInternalRealtime(uint8_t status, uint8_t data1, uint8_t da
   internal_realtime_midi_t message { status, data1, data2 };
   if (xQueueSend(internal_realtime_midi_queue, &message, 0) != pdTRUE) { return false; }
   in_uart_midi_subtask.execNotify();
+  return true;
+#else
+  (void)status;
+  (void)data1;
+  (void)data2;
+  return false;
+#endif
+}
+
+bool task_midi_t::sendUSBRealtime(uint8_t status, uint8_t data1, uint8_t data2)
+{
+#if __has_include(<freertos/FreeRTOS.h>) && defined(MIDI_TRANSPORT_USB_HPP)
+  if (usb_realtime_midi_queue == nullptr) { return false; }
+  internal_realtime_midi_t message { status, data1, data2 };
+  if (xQueueSend(usb_realtime_midi_queue, &message, 0) != pdTRUE) { return false; }
+  usb_midi_subtask.execNotify();
   return true;
 #else
   (void)status;
@@ -708,6 +761,9 @@ void task_midi_t::start(void)
     if (internal_realtime_midi_queue == nullptr) {
       internal_realtime_midi_queue = xQueueCreate(64, sizeof(internal_realtime_midi_t));
     }
+    if (usb_realtime_midi_queue == nullptr) {
+      usb_realtime_midi_queue = xQueueCreate(64, sizeof(internal_realtime_midi_t));
+    }
 #endif
     in_uart_midi_subtask.start();
     in_uart_midi_transport.begin();
@@ -866,6 +922,11 @@ void task_midi_t::task_func(task_midi_t* me)
       if (ble_in || ble_out) {
         ble_midi_subtask.start();
       }
+#if !defined(KANPLAY_SAMPLER)
+      if (suspend_ble && !ble_in && !ble_out) {
+        ble_midi_transport.releaseControllerMemoryOnDisable();
+      }
+#endif
       prev_ble_out = ble_out;
       prev_ble_in  = ble_in;
       ble_midi_transport.setUseTxRx(ble_out, ble_in);
