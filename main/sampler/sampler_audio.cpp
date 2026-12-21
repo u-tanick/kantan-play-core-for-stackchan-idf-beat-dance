@@ -271,6 +271,8 @@ static volatile uint8_t processing_load_q8 = 0;
 static volatile uint8_t processing_peak_q8 = 0;
 static volatile bool live_wave_capture_enabled = false;
 static volatile bool live_wave_clear_pending = false;
+// Lock-free 3-bus max-held envelope snapshot (beat | parts<<8 | music<<16 | duck<<24)
+static uint32_t beat_dance_env_packed = 0;
 
 struct fx_state_t {
   volatile bool active = false;
@@ -806,6 +808,16 @@ uint8_t sampler_audio_t::processingLoadQ8(void)
 uint8_t sampler_audio_t::processingPeakQ8(void)
 {
   return processing_peak_q8;
+}
+
+void sampler_audio_t::consumeEnvelopeSnapshot(uint8_t* beat_env, uint8_t* parts_env,
+                                              uint8_t* music_env, uint8_t* limiter_duck)
+{
+  const uint32_t packed = __atomic_exchange_n(&beat_dance_env_packed, 0u, __ATOMIC_ACQ_REL);
+  if (beat_env)     *beat_env     = (uint8_t)(packed & 0xFFu);
+  if (parts_env)    *parts_env    = (uint8_t)((packed >> 8) & 0xFFu);
+  if (music_env)    *music_env    = (uint8_t)((packed >> 16) & 0xFFu);
+  if (limiter_duck) *limiter_duck = (uint8_t)((packed >> 24) & 0xFFu);
 }
 
 void sampler_audio_t::setLiveWaveCapture(bool enabled)
@@ -2552,6 +2564,10 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
 
     if (!output_muted) { mix_voice_block(); beat_preview_bus.mix(mixed_block); }
 
+    int64_t env_beat_pk = 0;
+    int64_t env_parts_pk = 0;
+    int64_t env_music_pk = 0;
+
     for (int i = 0; i < i2s_dma_frame_num; i += 2) {
       // 入力(SAM音源/マイク)のパススルーにボイスをミキシング
       record_input_frame(i2sbuf[i], i2sbuf[i+1]);
@@ -2574,6 +2590,18 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       int64_t parts_r = output_muted ? 0 : (int64_t)i2sbuf[i+1] + mixed.parts + amy_r;
       int64_t music_l = output_muted ? 0 : deck_l;
       int64_t music_r = output_muted ? 0 : deck_r;
+      if (!output_muted) {
+        const int64_t ab = beat_l < 0 ? -beat_l : beat_l;
+        if (ab > env_beat_pk) env_beat_pk = ab;
+        const int64_t apl = parts_l < 0 ? -parts_l : parts_l;
+        const int64_t apr = parts_r < 0 ? -parts_r : parts_r;
+        const int64_t ap = apl > apr ? apl : apr;
+        if (ap > env_parts_pk) env_parts_pk = ap;
+        const int64_t aml = music_l < 0 ? -music_l : music_l;
+        const int64_t amr = music_r < 0 ? -music_r : music_r;
+        const int64_t am = aml > amr ? aml : amr;
+        if (am > env_music_pk) env_music_pk = am;
+      }
       const uint8_t target = active_fx_target_mask;
       int64_t ll = ((target & sampler_audio_t::fx_target_beat) ? beat_l : 0)
                  + ((target & sampler_audio_t::fx_target_parts) ? parts_l : 0)
@@ -2634,6 +2662,25 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       i2sbuf[i+1] = output_r;
     }
     if (capture_raw_wave) { push_raw_wave(min_level, max_level); }
+    {
+      // Publish max-held 3-bus peaks (0..255) + limiter ducking atomically (<2us).
+      auto scale_env = [](int64_t pk) -> uint8_t {
+        const int64_t v = pk >> 21;  // ~2x perceptual headroom for crisp dance motion
+        return v > 255 ? 255u : (uint8_t)v;
+      };
+      const uint8_t b_val = scale_env(env_beat_pk);
+      const uint8_t p_val = scale_env(env_parts_pk);
+      const uint8_t m_val = scale_env(env_music_pk);
+      const int32_t lg = limiter_gain_q15;
+      const uint8_t d_val = lg >= 32768 ? 0u : (uint8_t)(((32768 - lg) * 255) >> 15);
+      uint32_t cur = __atomic_load_n(&beat_dance_env_packed, __ATOMIC_RELAXED);
+      uint32_t next =
+          (uint32_t)(b_val > (cur & 0xFFu) ? b_val : (cur & 0xFFu))
+        | ((uint32_t)(p_val > ((cur >> 8) & 0xFFu) ? p_val : ((cur >> 8) & 0xFFu)) << 8)
+        | ((uint32_t)(m_val > ((cur >> 16) & 0xFFu) ? m_val : ((cur >> 16) & 0xFFu)) << 16)
+        | ((uint32_t)(d_val > ((cur >> 24) & 0xFFu) ? d_val : ((cur >> 24) & 0xFFu)) << 24);
+      __atomic_store_n(&beat_dance_env_packed, next, __ATOMIC_RELEASE);
+    }
 
     const uint32_t processing_usec = M5.micros() - processing_started_usec;
 #if defined(KANPLAY_SAMPLER_LATENCY_PROBE)

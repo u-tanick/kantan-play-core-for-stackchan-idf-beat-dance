@@ -126,10 +126,12 @@ asm (\
 // ソングプリセット: Dance / Funk / R&B / Jazz / Latin / Acoustic / Ballad / Specialty
 // (各カテゴリにデータが追加されたら IMPORT_FILE ブロックをここに追加する)
 
-// ソングプリセット: 楽曲データ
+// ソングプリセット: 楽曲データ (KANTAN Sampler 未使用; Windows GNU as の UTF-8 パス制約回避 & Flash 節約)
+#if !defined(KANPLAY_SAMPLER)
 #define ENTRY(idx, filename) IMPORT_FILE(.rodata, "song_song/", filename, ss_##idx);
 #include "../incbin/preset/song_song/_list.inl"
 #undef ENTRY
+#endif
 
 // コード進行プリセット
 #define ENTRY(idx, filename) IMPORT_FILE(.rodata, "progression/", filename, prog_##idx);
@@ -280,11 +282,13 @@ static const incbin_file_t incbin_song_genre_rock[] = {
 // (データが追加されたら各カテゴリの ENTRY ブロックをここに追加する)
 
 // ソングプリセット: 楽曲データ
+#if !defined(KANPLAY_SAMPLER)
 #define ENTRY(idx, filename) { filename_ss_##idx, ss_##idx, (size_t)sizeof_ss_##idx },
 static const incbin_file_t incbin_song_song[] = {
 #include "../incbin/preset/song_song/_list.inl"
 };
 #undef ENTRY
+#endif
 
 // コード進行プリセット
 #define ENTRY(idx, filename) { filename_prog_##idx, prog_##idx, (size_t)sizeof_prog_##idx },
@@ -312,7 +316,11 @@ storage_littlefs_t storage_littlefs;
 file_manage_t file_manage;
 
 static storage_incbin_t storage_incbin_progression { incbin_progression, sizeof(incbin_progression) / sizeof(incbin_progression[0]) };
+#if !defined(KANPLAY_SAMPLER)
 static storage_incbin_t storage_incbin_song_song   { incbin_song_song,   sizeof(incbin_song_song)   / sizeof(incbin_song_song[0]) };
+#else
+static storage_incbin_t storage_incbin_song_song   { nullptr, 0 };
+#endif
 static storage_incbin_t storage_incbin_song_blank  { incbin_song_blank,  sizeof(incbin_song_blank)  / sizeof(incbin_song_blank[0]) };
 static storage_incbin_t storage_incbin_arp_guitar  { incbin_arp_guitar,  sizeof(incbin_arp_guitar)  / sizeof(incbin_arp_guitar[0]) };
 static storage_incbin_t storage_incbin_arp_empty   { nullptr, 0 };

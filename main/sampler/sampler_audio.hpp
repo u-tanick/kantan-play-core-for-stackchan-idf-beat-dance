@@ -99,6 +99,10 @@ public:
   // a cheap moving estimate for optional visual/FX work, not an audio clock.
   static uint8_t processingLoadQ8(void);
   static uint8_t processingPeakQ8(void);
+  // Lock-free 3-bus audio envelope snapshot (0..255 max-held since last call)
+  // for Beat Dance ESP-NOW streaming. Safe to call at ~30 Hz from UI/main loop.
+  static void consumeEnvelopeSnapshot(uint8_t* beat_env, uint8_t* parts_env,
+                                      uint8_t* music_env, uint8_t* limiter_duck);
   // Enable the raw output-wave ring only for the Sampler Play live scope.
   // Loop/Piano-roll and edit pages do not consume it.
   static void setLiveWaveCapture(bool enabled);

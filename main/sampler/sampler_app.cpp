@@ -64,6 +64,7 @@
 #include "sampler_menu_locale.hpp"
 #include "sampler_performance_probe.hpp"
 #include "sampler_pitch.hpp"
+#include "sampler_espnow.hpp"
 
 #if defined(KANPLAY_RELEASE_SYNTH_SAM_PCM) && defined(KANPLAY_AMY_INTEGRATION)
 #error "The public SAM2695 + PCM backend and AMY integration are mutually exclusive"
@@ -4394,12 +4395,50 @@ static bool play_sample_sustain_voice(int pad, bool auto_release)
   return started;
 }
 
+static uint16_t beat_dance_bpm_x10(void)
+{
+  if (beat_tempo_bpm_x2 > 0) {
+    return (uint16_t)(beat_tempo_bpm_x2 * 5u);
+  }
+  if (loop_length_fixed && loop_length_msec > 0) {
+    return (uint16_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
+  }
+  return 1200u;
+}
+
+static uint8_t beat_dance_key_mood(void)
+{
+  const uint8_t s = harmony_scale;
+  const bool minor = (s == 3 || s == 4 || s == 5 || s == 6 || s == 7);
+  return BEAT_KEY_MOOD_PACK(true, minor, harmony_key());
+}
+
+static uint8_t beat_dance_flags(bool live_hit)
+{
+  uint8_t f = 0;
+  if (loop_playing || sampler_music_player_t::isPlaying()) f |= BEAT_FLAG_PLAYING;
+  if (beat_format == beat_format_t::audio) f |= BEAT_FLAG_AUDIO_BEAT;
+  if (live_hit) f |= BEAT_FLAG_LIVE_HIT;
+  f |= (uint8_t)((current_loop_section & 0x03u) << BEAT_FLAG_SECTION_SHIFT);
+  return f;
+}
+
+static uint8_t beat_dance_step_phase(uint32_t now_ms)
+{
+  if (!loop_playing || !loop_length_fixed || loop_length_msec == 0) return 0;
+  const uint32_t pos = loop_pos_ms(now_ms);
+  return (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+}
+
 static void play_sample_once(int pad, uint32_t source_offset_frames = 0,
                              bool allow_chop_overlap = false)
 {
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
+  espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
+                               beat_dance_bpm_x10(),
+                               beat_dance_flags(sample_voice_live[pad]));
   if (source_offset_frames == 0 && play_sample_sustain_voice(pad, !slot.hold_enabled)) { return; }
   choke_other_sample_pads(pad, allow_chop_overlap);
   source_offset_frames = std::min<uint32_t>(source_offset_frames, slot.playFrames() - 1);
@@ -4429,6 +4468,9 @@ static void play_sample_whole_loop(int pad)
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
+  espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
+                               beat_dance_bpm_x10(),
+                               beat_dance_flags(sample_voice_live[pad]));
   choke_other_sample_pads(pad);
   const auto view = sample_playback_view(slot);
   if (sampler_audio_t::play((uint8_t)pad, view.pcm,
@@ -11328,6 +11370,7 @@ static void begin_wifi_radio_request(wifi_radio_request_t request)
   using namespace kp::def::command;
   auto reg = kp::system_registry;
   if (reg == nullptr) { return; }
+  espnow::suspendForWiFi();
   suspend_performance_ui_arena();
   draw_wifi_compact_status(request);
   // A new Wi-Fi request supersedes any pending end-of-session UI restore.
@@ -18486,6 +18529,7 @@ static void loop_reset_recording_state(void)
             synth_live_release_pending_mask + (uint8_t)performance_page_t::max, 0);
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
   invalidate_loop_timeline_cache();
@@ -18851,6 +18895,7 @@ static bool begin_recording_standby(void)
   // direct-recording path: silence every voice before touching either input.
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   recording_standby_output_guarded = true;
@@ -18997,6 +19042,7 @@ static bool commit_recording_standby(int pad)
   release_recording_standby_ring();
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   if (recording_source == recording_source_t::external_input) {
@@ -19045,6 +19091,7 @@ static void start_pad_recording(int pad)
 
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   sampler_audio_t::setOutputMuted(true);
   recording_source = recording_source_t::internal_mic;
@@ -24775,6 +24822,9 @@ static void trigger_beat_pad(uint8_t pad, bool live_performance, uint8_t velocit
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
+  espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
+                            beat_dance_bpm_x10(),
+                            beat_dance_flags(live_performance));
 }
 
 static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_flags,
@@ -26535,6 +26585,7 @@ static void loop_finish_length_capture(uint32_t now)
   loop_record_enabled = true;
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
 }
 
@@ -27127,6 +27178,7 @@ static void stop_all_audio(void)
   std::fill(pitch_bend_record_layer,
             pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   apply_synth_tones(true);
   loop_reset_recording_state_if_empty();
@@ -30745,6 +30797,16 @@ static void service_loop(uint32_t now)
   service_soft_snap_live(now, loop_prev_pos_ms, pos);
   if (loop_wrapped && audio_beat.isValid()) {
     resync_audio_beat_at_cycle_head(pos);
+  }
+  if (loop_length_fixed && loop_length_msec > 0) {
+    static uint8_t prev_beat_quarter = 0xFF;
+    const uint8_t step64 = (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+    const uint8_t quarter = step64 >> 4;  // 0..3 (quarter-note / beat boundaries)
+    if (loop_wrapped || quarter != prev_beat_quarter) {
+      prev_beat_quarter = quarter;
+      espnow::enqueueTick(step64, beat_dance_bpm_x10(), beat_dance_key_mood(),
+                          beat_dance_flags(false));
+    }
   }
   bool repeating = service_loop_repeat(now, pos);
   for (auto page : pattern_parts) {
@@ -35092,6 +35154,7 @@ static void clear_kit(bool redraw)
   invalidate_all_sample_pad_grid_cache();
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   clear_audio_beat();
   stop_beat_voices();
@@ -37747,6 +37810,7 @@ static bool save_resume_kit(void)
 {
   clear_synth_runtime();
   sampler_audio_t::stopAll();
+  espnow::enqueueStop(beat_dance_flags(false));
   clear_sample_grid_loops();
   clear_menu_preview();
 #if defined(KANPLAY_AMY_INTEGRATION) && !defined(M5UNIFIED_PC_BUILD)
@@ -39108,6 +39172,14 @@ static void init(void)
       kp::def::system::task_cpu_i2s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (loop_task_result != pdPASS) { loop_clock_task_handle = nullptr; }
+  printf("[KP:BOOT] fw=%s ver=%u.%u.%u role=sender\n",
+         def::app::app_name,
+         (unsigned)def::app::app_version_major,
+         (unsigned)def::app::app_version_minor,
+         (unsigned)def::app::app_version_patch);
+  if (external_input_mode != external_input_mode_t::ble_midi) {
+    espnow::init(1);
+  }
 #endif
 }
 
@@ -39633,6 +39705,22 @@ static void update(void)
   // Performance notices sit above wave/timeline/cursor layers. Their backing
   // image is the retained Wave Canvas, restored once when the notice expires.
   service_performance_status_overlay(msec);
+  {
+    auto reg = kp::system_registry;
+    const bool wifi_idle = (reg != nullptr)
+      && (reg->wifi_control.getOperation() == kp::def::command::wifi_operation_t::wfop_disable)
+      && (reg->wifi_control.getWifiMode() == kp::def::command::wifi_mode_t::wifi_disable)
+      && (reg->runtime_info.getWiFiSTAInfo() == kp::def::command::wifi_sta_info_t::wsi_off)
+      && (reg->runtime_info.getWiFiAPInfo() == kp::def::command::wifi_ap_info_t::wai_off)
+      && !wifi_setup_active && !wifi_file_server_qr_active && !startup_update_check_active
+      && (wifi_radio_request == wifi_radio_request_t::none);
+    const bool ble_active = (external_input_mode == external_input_mode_t::ble_midi)
+      || (reg != nullptr
+          && reg->runtime_info.getMidiPortStateBLE() != kp::def::command::midiport_info_t::mp_off);
+    espnow::service(msec, wifi_idle, ble_active,
+                    beat_dance_bpm_x10(), beat_dance_key_mood(),
+                    beat_dance_step_phase(msec), beat_dance_flags(false));
+  }
 }
 
 //-------------------------------------------------------------------------
