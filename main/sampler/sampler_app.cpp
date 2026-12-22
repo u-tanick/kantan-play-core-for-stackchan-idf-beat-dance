@@ -820,17 +820,18 @@ static constexpr uint32_t performance_page_header_backgrounds[] = {
 };
 static constexpr int live_wave_info_bottom_y = 40;
 // Keep enum values stable for saved loop data. This is only the physical/page
-// navigation order: Drum -> TR-909 -> Sample -> Bass -> TB-303 -> Melody -> Chord -> Music.
-// Music is omitted until a track has been selected.
+// navigation order: all stock default pages grouped first in exact original order
+// (Drum -> Sample -> Bass -> Melody -> Chord [-> Music when track loaded]),
+// with custom 90s pages (TR-909 -> TB-303) placed cleanly at the very end.
 static constexpr performance_page_t performance_page_order[] = {
   performance_page_t::drum,
-  performance_page_t::tr909,
   performance_page_t::sample,
   performance_page_t::bass,
-  performance_page_t::tb303,
   performance_page_t::melody,
   performance_page_t::chord,
   performance_page_t::music,
+  performance_page_t::tr909,
+  performance_page_t::tb303,
 };
 
 static uint8_t performance_page_count(void)
@@ -838,6 +839,19 @@ static uint8_t performance_page_count(void)
   return sampler_music_player_t::hasTrack()
     ? (uint8_t)std::size(performance_page_order)
     : (uint8_t)std::size(performance_page_order) - 1u;
+}
+
+static performance_page_t performance_page_at(uint8_t visible_index)
+{
+  const bool include_music = sampler_music_player_t::hasTrack();
+  uint8_t seen = 0;
+  for (uint8_t i = 0; i < (uint8_t)std::size(performance_page_order); ++i) {
+    const auto page = performance_page_order[i];
+    if (!include_music && page == performance_page_t::music) { continue; }
+    if (seen == visible_index) { return page; }
+    ++seen;
+  }
+  return performance_page_order[0];
 }
 
 static uint8_t fx_target_bits_for_pad_number(uint8_t number)
@@ -863,10 +877,15 @@ static bool fx_target_group_enabled(uint8_t mask, uint8_t bits)
   return bits != 0u && (mask & bits) == bits;
 }
 
-static constexpr uint8_t performance_page_order_index(performance_page_t page)
+static uint8_t performance_page_order_index(performance_page_t page)
 {
+  const bool include_music = sampler_music_player_t::hasTrack();
+  uint8_t seen = 0;
   for (uint8_t i = 0; i < (uint8_t)std::size(performance_page_order); ++i) {
-    if (performance_page_order[i] == page) { return i; }
+    const auto candidate = performance_page_order[i];
+    if (!include_music && candidate == performance_page_t::music) { continue; }
+    if (candidate == page) { return seen; }
+    ++seen;
   }
   return 0;
 }
@@ -3953,6 +3972,7 @@ static void draw_header(bool force = false) {
     bool performance_record = false;
     uint8_t update_status = 255;
     uint8_t page = 255;
+    uint8_t page_count = 255;
     uint8_t marker_page = 255;
     uint8_t mode = 255;
     uint8_t loop_section = 255;
@@ -3969,8 +3989,9 @@ static void draw_header(bool force = false) {
   auto wifi_sta = kp::system_registry->runtime_info.getWiFiSTAInfo();
   const bool performance_record = performance_record_armed || performance_record_active;
   uint8_t update_status = kp::system_registry->runtime_info.getWiFiOtaProgress();
+  const uint8_t page_count = performance_page_count();
   const performance_page_t marker_page = page_selector_visible
-    ? performance_page_order[page_selector_index] : current_page;
+    ? performance_page_at(page_selector_index) : current_page;
   const uint8_t marker_page_value = (uint8_t)marker_page;
 
   static constexpr const int32_t battery_icon_w = 56;
@@ -3993,6 +4014,7 @@ static void draw_header(bool force = false) {
     || (show_status_icon != (cache.wifi_sta != (uint8_t)kp::def::command::wifi_sta_info_t::wsi_off
                           || cache.performance_record));
   const bool static_changed = layout_changed || cache.page != (uint8_t)current_page
+                           || cache.page_count != page_count
                            || cache.mode != (uint8_t)current_mode
                            || cache.loop_section != current_loop_section
                            || cache.loop_section_count != loop_section_count
@@ -4097,6 +4119,7 @@ static void draw_header(bool force = false) {
   cache.performance_record = performance_record;
   cache.update_status = update_status;
   cache.page = (uint8_t)current_page;
+  cache.page_count = page_count;
   cache.marker_page = marker_page_value;
   cache.mode = (uint8_t)current_mode;
   cache.loop_section = current_loop_section;
@@ -30314,7 +30337,7 @@ static void move_performance_page(int direction)
   int page = (int)performance_page_order_index(current_page) + direction;
   const int count = (int)performance_page_count();
   page = std::clamp<int>(page, 0, count - 1);
-  set_performance_page(performance_page_order[page]);
+  set_performance_page(performance_page_at((uint8_t)page));
 }
 
 static void begin_master_scratch_motion(int8_t direction,
@@ -31718,7 +31741,7 @@ static void render_page_selector(void)
   for (uint8_t index = 0; index < count; ++index) {
     const bool selected = index == page_selector_index;
     const int row_h = selected ? selected_h : normal_h;
-    const auto page = performance_page_order[index];
+    const auto page = performance_page_at(index);
     const uint32_t color = performance_page_colors[(uint8_t)page];
     if (selected) {
       d.fillRect(6, y, page_selector_w - 12, row_h, color);
@@ -31833,7 +31856,7 @@ static bool page_selector_confirm(bool defer_visual_restore)
   page_selector_visible = false;
   page_selector_dirty = false;
   page_selector_restore_pending = false;
-  const performance_page_t target = performance_page_order[page_selector_index];
+  const performance_page_t target = performance_page_at(page_selector_index);
   const bool page_changed = target != current_page;
   set_performance_page(target);
   dirty_tabs = true;
