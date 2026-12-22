@@ -1,0 +1,19 @@
+{
+  "name": "TB303 Accent",
+  "layers": [
+    {
+      "wav": "TB303_04_Accent.wav",
+      "startFrame": 0,
+      "endFrame": 9600,
+      "sustainMode": "off",
+      "rootNote": 48,
+      "tuneCents": 0,
+      "attackMs": 0,
+      "holdMs": 0,
+      "decayMs": 240,
+      "sustainLevelQ15": 0,
+      "releaseMs": 40,
+      "defaultGainQ8": 215
+    }
+  ]
+}

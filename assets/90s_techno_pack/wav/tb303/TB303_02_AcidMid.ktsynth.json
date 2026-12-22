@@ -1,0 +1,22 @@
+{
+  "name": "TB303 AcidMid",
+  "layers": [
+    {
+      "wav": "TB303_02_AcidMid.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 48,
+      "tuneCents": 0,
+      "attackMs": 1,
+      "holdMs": 0,
+      "decayMs": 850,
+      "sustainLevelQ15": 17500,
+      "releaseMs": 75,
+      "defaultGainQ8": 112,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128
+    }
+  ]
+}

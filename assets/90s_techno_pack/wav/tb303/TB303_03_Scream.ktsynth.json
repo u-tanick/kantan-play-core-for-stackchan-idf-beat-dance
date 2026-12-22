@@ -1,0 +1,22 @@
+{
+  "name": "TB303 Scream",
+  "layers": [
+    {
+      "wav": "TB303_03_Scream.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 48,
+      "tuneCents": 0,
+      "attackMs": 1,
+      "holdMs": 0,
+      "decayMs": 1200,
+      "sustainLevelQ15": 24500,
+      "releaseMs": 100,
+      "defaultGainQ8": 92,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128
+    }
+  ]
+}

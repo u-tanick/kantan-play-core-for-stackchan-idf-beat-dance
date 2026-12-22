@@ -1,0 +1,22 @@
+{
+  "name": "TB303 Normal",
+  "layers": [
+    {
+      "wav": "TB303_01_Normal.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 48,
+      "tuneCents": 0,
+      "attackMs": 1,
+      "holdMs": 0,
+      "decayMs": 950,
+      "sustainLevelQ15": 19000,
+      "releaseMs": 85,
+      "defaultGainQ8": 128,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128
+    }
+  ]
+}
