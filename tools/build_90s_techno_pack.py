@@ -210,12 +210,12 @@ def synth_909_snare(sr: int = 48000) -> bytes:
         snappy_env = math.exp(-t / 0.095)
         snappy = (0.72 * noise_hp[i] + 0.45 * noise_air[i]) * snappy_env
         crack = rng.uniform(-1.0, 1.0) * math.exp(-t / 0.0014) * 0.45
-        out[i] = math.tanh(1.75 * (0.95 * tone + 0.90 * snappy + crack))
+        out[i] = math.tanh(1.35 * (0.95 * tone + 0.85 * snappy + crack))
 
     out = remove_dc(out)
     out = trim_leading_silence(out, 0.01)
     out = apply_tail_fade(out, int(sr * 0.012))
-    return normalize_to_pcm16(out, 0.95)
+    return normalize_to_pcm16(out, 0.92)
 
 
 def synth_909_clap(sr: int = 48000) -> bytes:
@@ -238,13 +238,13 @@ def synth_909_clap(sr: int = 48000) -> bytes:
                     env = max(env, math.exp(-dt / 0.0036))
         if t >= 0.0310:
             env = max(env, 0.82 * math.exp(-(t - 0.0310) / 0.075))
-        sig = (1.25 * bp_mid[i] + 0.65 * bp_hi[i]) * env
-        out[i] = math.tanh(2.25 * sig)
+        sig = (1.15 * bp_mid[i] + 0.55 * bp_hi[i]) * env
+        out[i] = math.tanh(1.45 * sig)
 
     out = remove_dc(out)
     out = trim_leading_silence(out, 0.01)
     out = apply_tail_fade(out, int(sr * 0.015))
-    return normalize_to_pcm16(out, 0.95)
+    return normalize_to_pcm16(out, 0.92)
 
 
 def synth_909_hihat(sr: int = 48000, is_open: bool = False) -> bytes:
@@ -276,12 +276,12 @@ def synth_909_hihat(sr: int = 48000, is_open: bool = False) -> bytes:
         if not is_open:
             # Extra snap on closed hat transient
             env = 0.78 * env + 0.22 * math.exp(-t / 0.004)
-        out[i] = math.tanh(1.95 * (0.78 * bright[i] + 0.58 * shimmer[i]) * env)
+        out[i] = math.tanh(1.25 * (0.72 * bright[i] + 0.52 * shimmer[i]) * env)
 
     out = remove_dc(out)
     out = trim_leading_silence(out, 0.008)
     out = apply_tail_fade(out, int(sr * (0.028 if is_open else 0.008)))
-    return normalize_to_pcm16(out, 0.94)
+    return normalize_to_pcm16(out, 0.90)
 
 
 def synth_909_ride(sr: int = 48000) -> bytes:
@@ -307,12 +307,12 @@ def synth_909_ride(sr: int = 48000) -> bytes:
             bell += amp * math.sin(TWO_PI * f * t) * math.exp(-t / tau)
         stick = ping[i] * math.exp(-t / 0.007) * 0.75
         tail = wash[i] * math.exp(-t / 0.26) * 0.55
-        out[i] = math.tanh(1.70 * (bell + stick + tail))
+        out[i] = math.tanh(1.2 * (bell + stick + tail))
 
     out = remove_dc(out)
     out = trim_leading_silence(out, 0.008)
     out = apply_tail_fade(out, int(sr * 0.040))
-    return normalize_to_pcm16(out, 0.94)
+    return normalize_to_pcm16(out, 0.90)
 
 
 def synth_909_rim(sr: int = 48000) -> bytes:
@@ -326,12 +326,12 @@ def synth_909_rim(sr: int = 48000) -> bytes:
         k2 = math.sin(TWO_PI * 1685.0 * t) * math.exp(-t / 0.011)
         k3 = math.sin(TWO_PI * 3180.0 * t) * math.exp(-t / 0.005)
         click = rng.uniform(-1.0, 1.0) * math.exp(-t / 0.0012) * 0.45
-        out[i] = math.tanh(2.05 * (0.72 * k1 + 0.65 * k2 + 0.35 * k3 + click))
+        out[i] = math.tanh(1.6 * (0.72 * k1 + 0.65 * k2 + 0.35 * k3 + click))
 
     out = remove_dc(out)
     out = trim_leading_silence(out, 0.01)
     out = apply_tail_fade(out, int(sr * 0.008))
-    return normalize_to_pcm16(out, 0.95)
+    return normalize_to_pcm16(out, 0.92)
 
 
 # ---------------------------------------------------------------------------
@@ -561,14 +561,14 @@ def build_pack(out_dir: Path, verify: bool = True) -> dict:
     #    Display Pad = order + 1; internalPad = display_order_to_pad(order)
     tr909_specs = [
         # (asset_id, order, pad_label, file_stem, volume_q8, choke, synth_fn)
-        (1, 0,  "909 Kick",     "01_909_Kick",     320, False, lambda: synth_909_kick(48000, False)),
-        (2, 4,  "909 KickDist", "02_909_KickDist", 330, False, lambda: synth_909_kick(48000, True)),
-        (3, 1,  "909 Snare",    "03_909_Snare",    305, False, lambda: synth_909_snare(48000)),
-        (4, 3,  "909 Clap",     "04_909_Clap",     305, False, lambda: synth_909_clap(48000)),
-        (5, 7,  "909 CHH",      "05_909_CHH",      250, True,  lambda: synth_909_hihat(48000, False)),
-        (6, 11, "909 OHH",      "06_909_OHH",      260, True,  lambda: synth_909_hihat(48000, True)),
-        (7, 10, "909 Ride",     "07_909_Ride",     240, False, lambda: synth_909_ride(48000)),
-        (8, 2,  "909 Rim",      "08_909_Rim",      275, False, lambda: synth_909_rim(48000)),
+        (1, 0,  "909 Kick",     "01_909_Kick",     310, False, lambda: synth_909_kick(48000, False)),
+        (2, 4,  "909 KickDist", "02_909_KickDist", 320, False, lambda: synth_909_kick(48000, True)),
+        (3, 1,  "909 Snare",    "03_909_Snare",    285, False, lambda: synth_909_snare(48000)),
+        (4, 3,  "909 Clap",     "04_909_Clap",     275, False, lambda: synth_909_clap(48000)),
+        (5, 7,  "909 CHH",      "05_909_CHH",      215, True,  lambda: synth_909_hihat(48000, False)),
+        (6, 11, "909 OHH",      "06_909_OHH",      225, True,  lambda: synth_909_hihat(48000, True)),
+        (7, 10, "909 Ride",     "07_909_Ride",     210, False, lambda: synth_909_ride(48000)),
+        (8, 2,  "909 Rim",      "08_909_Rim",      250, False, lambda: synth_909_rim(48000)),
     ]
 
     beat_pads_manifest = []
@@ -640,35 +640,35 @@ def build_pack(out_dir: Path, verify: bool = True) -> dict:
             "name": "TB303 Normal",
             "synth": dict(base_cutoff_hz=240.0, env_cutoff_hz=920.0, env_decay_s=0.110,
                           resonance_k=1.65, drive=1.35, square_mix=0.0, dist_mode=False, staccato=False),
-            "env": dict(attackMs=1, holdMs=0, decayMs=950, sustainLevelQ15=19000, releaseMs=85, defaultGainQ8=195),
+            "env": dict(attackMs=1, holdMs=0, decayMs=950, sustainLevelQ15=19000, releaseMs=85, defaultGainQ8=128),
         },
         {
             "stem": "TB303_02_AcidMid",
             "name": "TB303 AcidMid",
             "synth": dict(base_cutoff_hz=310.0, env_cutoff_hz=3400.0, env_decay_s=0.135,
                           resonance_k=3.15, drive=2.00, square_mix=0.12, dist_mode=False, staccato=False),
-            "env": dict(attackMs=1, holdMs=0, decayMs=850, sustainLevelQ15=17500, releaseMs=75, defaultGainQ8=165),
+            "env": dict(attackMs=1, holdMs=0, decayMs=850, sustainLevelQ15=17500, releaseMs=75, defaultGainQ8=112),
         },
         {
             "stem": "TB303_03_Scream",
             "name": "TB303 Scream",
             "synth": dict(base_cutoff_hz=880.0, env_cutoff_hz=5600.0, env_decay_s=0.170,
                           resonance_k=3.55, drive=2.40, square_mix=0.28, dist_mode=False, staccato=False),
-            "env": dict(attackMs=1, holdMs=0, decayMs=1200, sustainLevelQ15=24500, releaseMs=100, defaultGainQ8=145),
+            "env": dict(attackMs=1, holdMs=0, decayMs=1200, sustainLevelQ15=24500, releaseMs=100, defaultGainQ8=92),
         },
         {
             "stem": "TB303_04_Accent",
             "name": "TB303 Accent",
             "synth": dict(base_cutoff_hz=200.0, env_cutoff_hz=5200.0, env_decay_s=0.048,
                           resonance_k=3.25, drive=2.30, square_mix=0.15, dist_mode=False, staccato=True),
-            "env": dict(attackMs=0, holdMs=0, decayMs=240, sustainLevelQ15=0, releaseMs=40, defaultGainQ8=256),
+            "env": dict(attackMs=0, holdMs=0, decayMs=240, sustainLevelQ15=0, releaseMs=40, defaultGainQ8=215),
         },
         {
             "stem": "TB303_05_Dist",
             "name": "TB303 Dist",
             "synth": dict(base_cutoff_hz=360.0, env_cutoff_hz=4200.0, env_decay_s=0.140,
                           resonance_k=3.30, drive=4.60, square_mix=0.22, dist_mode=True, staccato=False),
-            "env": dict(attackMs=1, holdMs=0, decayMs=950, sustainLevelQ15=21000, releaseMs=70, defaultGainQ8=145),
+            "env": dict(attackMs=1, holdMs=0, decayMs=950, sustainLevelQ15=21000, releaseMs=70, defaultGainQ8=88),
         },
     ]
 

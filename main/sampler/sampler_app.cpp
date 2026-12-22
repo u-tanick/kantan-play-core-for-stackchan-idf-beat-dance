@@ -1552,20 +1552,23 @@ static uint32_t music_loop_sync_last_pos_ms = 0;
 static uint32_t loop_capture_zero_until_msec = 0;
 static uint16_t loop_layer_seq = 1;
 static bool loop_record_enabled = true;
-static bool bass_free = true, melody_free = true, chord_free = true, tb303_free = false;
+static bool bass_free = true, melody_free = true, chord_free = true, tb303_free = false, tr909_free = true;
 static constexpr performance_page_t pattern_parts[] = {
-  performance_page_t::bass, performance_page_t::melody, performance_page_t::chord, performance_page_t::tb303
+  performance_page_t::bass, performance_page_t::melody, performance_page_t::chord,
+  performance_page_t::tb303, performance_page_t::tr909
 };
 static bool has_pattern_play(performance_page_t page)
 {
   return page == performance_page_t::bass || page == performance_page_t::melody
-      || page == performance_page_t::chord || page == performance_page_t::tb303;
+      || page == performance_page_t::chord || page == performance_page_t::tb303
+      || page == performance_page_t::tr909;
 }
 static bool& free_play_for(performance_page_t page)
 {
   if (page == performance_page_t::melody) { return melody_free; }
   if (page == performance_page_t::chord) { return chord_free; }
   if (page == performance_page_t::tb303) { return tb303_free; }
+  if (page == performance_page_t::tr909) { return tr909_free; }
   return bass_free;
 }
 
@@ -1655,9 +1658,21 @@ struct acid_rhythm_state_t {
   uint16_t rec_layer = 0;
 };
 static acid_rhythm_state_t acid_rhythm;
+
+// Built-in 16th-note 90s Techno drum auto-rhythm when TR-909 FREE is OFF (supports multi-pad hold)
+struct tr909_rhythm_state_t {
+  uint16_t held_mask = 0;
+  uint8_t pad_vel[def::pad::pad_count] = {};
+  uint32_t start_msec = 0;
+  int32_t last_step = -1;
+};
+static tr909_rhythm_state_t tr909_rhythm;
+
 static void load_90s_techno_banks(bool force = false);
 static void stop_acid_rhythm_state(bool force_release = true);
+static void stop_tr909_rhythm_state(void);
 static void service_acid_rhythm(uint32_t now);
+static void service_tr909_rhythm(uint32_t now);
 static constexpr uint8_t bass_root_flag = 0x80;
 static constexpr uint8_t bass_fill_flag = 0x40;
 // This fill is the audible part of a recorded root gesture (same layer).
@@ -7102,7 +7117,8 @@ static bool section_has_part_pattern(performance_page_t page)
 
 static bool has_builtin_acid_fallback(performance_page_t page)
 {
-  return (page == performance_page_t::tb303 || page == performance_page_t::bass)
+  return (page == performance_page_t::tb303 || page == performance_page_t::bass
+       || page == performance_page_t::tr909)
       && !section_has_part_pattern(page);
 }
 
@@ -7594,10 +7610,11 @@ static void draw_wave(void) {
       title = "TR-909";
       snprintf(lines[line_count++], sizeof(lines[0]), "Kit    : %s",
         tr909_loaded_count > 0 ? "90s TR-909 (SD)" : "No 90s_TR909.ktkit");
-      snprintf(lines[line_count++], sizeof(lines[0]), "Pads   : %u / 8 Ready",
-        (unsigned)tr909_loaded_count);
-      snprintf(lines[line_count++], sizeof(lines[0]), "Volume : %u%% (Punch)",
-        (unsigned)beat_volume);
+      snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : %s",
+        part_in_free_play(performance_page_t::tr909) ? "FREE ON (Manual)" : "FREE OFF (909 BEAT)");
+      snprintf(lines[line_count++], sizeof(lines[0]), "Volume : %u%%   (%u/8 Pads)",
+        (unsigned)beat_volume, (unsigned)tr909_loaded_count);
+      snprintf(lines[line_count++], sizeof(lines[0]), "Fn3:FREE (Hold Pad=Beat)");
     } else if (current_page == performance_page_t::tb303) {
       title = "TB-303";
       snprintf(lines[line_count++], sizeof(lines[0]), "Key    : %s  %s",
@@ -27249,6 +27266,7 @@ static void trigger_loop_event(const loop_event_t& event, bool live_input = fals
 static void loop_toggle_play(void)
 {
   stop_acid_rhythm_state(true);
+  stop_tr909_rhythm_state();
   close_pattern_pads_now();
   reset_part_pattern_inputs();
   uint32_t now = M5.millis();
@@ -29057,6 +29075,25 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       started_pattern_loop = loop_playing;
     }
   }
+  if (current_page == performance_page_t::tr909 && !tr909_free) {
+    if (!tr909_slot((uint8_t)pad).isValid()) {
+      request_pad_state_draw(pad);
+      return;
+    }
+    const uint32_t now = performance_event_time();
+    if (!loop_playing && loop_length_fixed && current_mode == sampler_mode_t::mode_rec) {
+      loop_toggle_play();
+    }
+    if (tr909_rhythm.held_mask == 0) {
+      tr909_rhythm.start_msec = now;
+      tr909_rhythm.last_step = -1;
+    }
+    tr909_rhythm.held_mask |= (uint16_t)(1u << pad);
+    tr909_rhythm.pad_vel[pad] = velocity;
+    service_tr909_rhythm(now);
+    request_pad_state_draw(pad);
+    return;
+  }
   if (has_builtin_acid_fallback(current_page) && !free_play_for(current_page)) {
     const uint32_t now = performance_event_time();
     if (!loop_playing && loop_length_fixed && current_mode == sampler_mode_t::mode_rec) {
@@ -29181,6 +29218,14 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
 
 static void performance_pad_release(int pad)
 {
+  if (current_page == performance_page_t::tr909 && (tr909_rhythm.held_mask & (1u << pad))) {
+    tr909_rhythm.held_mask &= (uint16_t)~(1u << pad);
+    if (tr909_rhythm.held_mask == 0) {
+      tr909_rhythm.last_step = -1;
+    }
+    request_pad_state_draw(pad);
+    return;
+  }
   if (acid_rhythm.active && acid_rhythm.page == current_page) {
     if (acid_rhythm.held_pad == pad) {
       stop_acid_rhythm_state(true);
@@ -30218,6 +30263,7 @@ static void set_performance_page(performance_page_t page)
     set_mode(sampler_mode_t::mode_play);
   }
   stop_acid_rhythm_state(true);
+  stop_tr909_rhythm_state();
   close_pattern_pads_now();
   const performance_page_t previous_page = current_page;
   stop_shared_sample_page_preview(previous_page);
@@ -31455,6 +31501,87 @@ static void service_acid_rhythm(uint32_t now)
   }
 }
 
+static void stop_tr909_rhythm_state(void)
+{
+  tr909_rhythm.held_mask = 0;
+  tr909_rhythm.last_step = -1;
+}
+
+static uint8_t tr909_pattern_step_velocity(uint8_t pad, uint8_t step16)
+{
+  // Display order: P1=0(Kick), P2=1(Snare), P3=2(Rim), P4=3(Clap), P5=4(KickDist),
+  //                P8=7(CHH), P11=10(Ride), P12=11(OHH)
+  const uint8_t order = pad_display_number(pad) - 1u;
+  const uint8_t s = step16 & 15u;
+  switch (order) {
+  case 0:   // Kick: 4-on-the-floor quarter notes (0, 4, 8, 12)
+  case 4: { // Kick Dist: 4-on-the-floor quarter notes (0, 4, 8, 12)
+    return (s & 3u) == 0u ? 126u : 0u;
+  }
+  case 1:   // Snare: backbeat 2 & 4 (4, 12)
+  case 3: { // Hand Clap: backbeat 2 & 4 (4, 12)
+    return (s == 4u || s == 12u) ? 124u : 0u;
+  }
+  case 11: { // Open Hi-Hat: driving offbeat 8ths (2, 6, 10, 14)
+    return (s & 3u) == 2u ? 118u : 0u;
+  }
+  case 7: { // Closed Hi-Hat: crisp 16th-note techno drive
+    static constexpr uint8_t chh_vel[4] = { 118, 78, 106, 82 };
+    return chh_vel[s & 3u];
+  }
+  case 10: { // Ride Cymbal: driving 8th-note techno ride (0, 2, 4, 6, 8, 10, 12, 14)
+    if (s & 1u) { return 0u; }
+    return (s & 2u) ? 122u : 108u;
+  }
+  case 2: { // Rimshot / Tom: funky syncopated techno accent (3, 10, 14)
+    if (s == 3u)  { return 116u; }
+    if (s == 10u) { return 112u; }
+    if (s == 14u) { return 120u; }
+    return 0u;
+  }
+  default:
+    return (s & 3u) == 0u ? 116u : 0u;
+  }
+}
+
+static void service_tr909_rhythm(uint32_t now)
+{
+  if (tr909_rhythm.held_mask == 0 || tr909_free
+   || current_page != performance_page_t::tr909) { return; }
+
+  const uint32_t bpm_x100 = std::max<uint32_t>(transport_bpm_x100(), 3000u);
+  const uint32_t step_ms = std::max<uint32_t>(45u, 1500000u / bpm_x100);
+  int32_t step_index = 0;
+  if (loop_playing && loop_length_fixed && loop_length_msec > 0) {
+    const uint32_t total_steps = std::max<uint32_t>(16u, bass_grid_steps());
+    step_index = (int32_t)(((uint64_t)loop_pos_ms(now) * total_steps) / loop_length_msec);
+  } else {
+    step_index = (int32_t)((now - tr909_rhythm.start_msec) / step_ms);
+  }
+  if (step_index == tr909_rhythm.last_step) { return; }
+  tr909_rhythm.last_step = step_index;
+
+  const uint8_t step16 = (uint8_t)(step_index & 15);
+  const bool record_hits = (current_mode == sampler_mode_t::mode_rec)
+    && loop_record_enabled && loop_playing && loop_length_fixed;
+
+  for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
+    if ((tr909_rhythm.held_mask & (1u << pad)) == 0) { continue; }
+    const uint8_t pat_vel = tr909_pattern_step_velocity(pad, step16);
+    if (pat_vel == 0) { continue; }
+    const uint8_t scaled_vel = (uint8_t)std::clamp<int>(
+      ((int)pat_vel * sanitize_beat_velocity(tr909_rhythm.pad_vel[pad])) / 127, 48, 127);
+    trigger_tr909_pad(pad, true, scaled_vel);
+    if (record_hits && !loop_is_muted(performance_page_t::tr909, pad)) {
+      if (!loop_layer_seq) { ++loop_layer_seq; }
+      const uint16_t layer = loop_layer_seq++;
+      const uint32_t on_pos = quantize_loop_pos_ms(loop_record_pos_ms(now), loop_length_msec);
+      push_loop_event(performance_page_t::tr909, pad, loop_event_type_t::note_on,
+                      on_pos, layer, 0, scaled_vel);
+    }
+  }
+}
+
 static void service_loop(uint32_t now)
 {
   service_master_speed_loop(now);
@@ -31463,6 +31590,7 @@ static void service_loop(uint32_t now)
   service_pad_repeat(now);
   service_sample_grid_loops(now);
   service_acid_rhythm(now);
+  service_tr909_rhythm(now);
   if (!loop_playing) {
     // Standalone Music Repeat starts immediately instead of waiting for a Rec
     // grid, but still uses the same held-button fail-safe release check.
@@ -32152,6 +32280,7 @@ static void handle_fn_button(int fn, bool press)
       show_status_message(sampler_menu_is_japanese() ? "パターンなし" : "No pattern", 1000, false);
     } else if (press) {
       stop_acid_rhythm_state(true);
+      stop_tr909_rhythm_state();
       release_other_mono_notes(current_page, UINT8_MAX);
       close_pattern_pads_now();
       part_pattern[(int)current_page] = {};
@@ -32160,7 +32289,9 @@ static void handle_fn_button(int fn, bool press)
       advance_loop_events_revision();
       if (loop_playing) { session_state_save_pending = true; }
       else { save_resume_kit(); }
-      show_status_message(free ? "FREE ON" : (acid_fallback ? "FREE OFF (16th ACID)" : "FREE OFF"),
+      const char* free_off_msg = !acid_fallback ? "FREE OFF"
+        : (current_page == performance_page_t::tr909 ? "FREE OFF (909 BEAT)" : "FREE OFF (16th ACID)");
+      show_status_message(free ? "FREE ON" : free_off_msg,
                           1000, false);
       request_grid_draw();
       request_wave_draw();
@@ -37765,9 +37896,9 @@ static void load_tr909_kit_from_sd(void)
   }
   tr909_loaded_count = 0;
 
-  static constexpr float tr909_target_peak = 14800.0f;  // ~1.81x (+5.1 dB) over beat_pool_t 8192 norm
-  static constexpr float tr909_drive = 1.25f;
-  const float inv_tanh_drive = 1.0f / tanhf(tr909_drive);
+  // Match native beat_pool_t::loadPcmOwned linear -12 dBFS (8192 peak) normalization
+  // with zero soft-clipping or extra runtime gain boost.
+  static constexpr uint32_t tr909_native_peak = 8192u;
 
   for (JsonObjectConst item : doc["pads"].as<JsonArrayConst>()) {
     const uint8_t pad = item["internalPad"] | 255u;
@@ -37781,17 +37912,21 @@ static void load_tr909_kit_from_sd(void)
       free(pcm);
       continue;
     }
-    int32_t peak = 1;
+    uint32_t peak = 0;
     for (uint32_t i = 0; i < asset->frames; ++i) {
-      const int32_t v = std::abs((int32_t)pcm[i]);
-      if (v > peak) { peak = v; }
+      const int32_t v = pcm[i];
+      const uint32_t mag = v < 0 ? (uint32_t)(-v) : (uint32_t)v;
+      if (mag > peak) { peak = mag; }
     }
-    const float inv_peak = 1.0f / (float)peak;
-    for (uint32_t i = 0; i < asset->frames; ++i) {
-      const float x = (float)pcm[i] * inv_peak;
-      const float shaped = tanhf(tr909_drive * x) * inv_tanh_drive;
-      const int32_t out = (int32_t)lroundf(shaped * tr909_target_peak);
-      pcm[i] = (int16_t)std::clamp<int32_t>(out, -32767, 32767);
+    if (peak >= 256u) {
+      uint32_t gain_q16 = (uint32_t)(((uint64_t)tr909_native_peak << 16) / peak);
+      if (gain_q16 > (8u << 16)) { gain_q16 = 8u << 16; }
+      if (gain_q16 != (1u << 16)) {
+        for (uint32_t i = 0; i < asset->frames; ++i) {
+          const int32_t scaled = (int32_t)(((int64_t)pcm[i] * (int64_t)gain_q16) >> 16);
+          pcm[i] = (int16_t)std::clamp<int32_t>(scaled, -32767, 32767);
+        }
+      }
     }
 
     auto& slot = tr909_slot(pad);
@@ -37852,19 +37987,7 @@ static void load_tb303_bank_from_sd(void)
     }
     free(raw);
 
-    // Measure PCM RMS and compute an idempotent loudness-matched volume_q8 (~11200 eff RMS,
-    // matching stock Pick_Bass / Slap_Bass_1 / Polysynth regardless of old vs new SD files).
-    uint64_t sum_sq = 0;
     const uint32_t frames = layer.frame_count;
-    for (uint32_t i = 0; i < frames; ++i) {
-      const int32_t s = pcm[i];
-      sum_sq += (uint64_t)(s * s);
-    }
-    const uint32_t rms = frames ? (uint32_t)sqrt((double)sum_sq / (double)frames) : 1u;
-    const uint32_t target_q8 = (11200u * 256u) / std::max<uint32_t>(rms, 1u);
-    const uint16_t boosted_q8 = (uint16_t)std::clamp<uint32_t>(
-      std::max<uint32_t>(layer.default_gain_q8, target_q8), 145u, 268u);
-
     auto& slot = tb303_slot(v);
     slot.pcm = pcm;
     slot.frames = frames;
@@ -37874,7 +37997,8 @@ static void load_tb303_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    slot.volume_q8 = boosted_q8;
+    // Honor each .ktsynth file's original defaultGainQ8 cleanly (no extra runtime RMS boost).
+    slot.volume_q8 = layer.default_gain_q8;
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
