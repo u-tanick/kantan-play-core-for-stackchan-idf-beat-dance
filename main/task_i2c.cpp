@@ -74,7 +74,8 @@ void task_i2c_t::task_func(task_i2c_t* me)
 #if !defined ( M5UNIFIED_PC_BUILD )
   internal_kanplay->setupInterrupt();
 #endif
-  uint8_t bat_check_counter = -1;
+  bool bat_polled = false;
+  uint32_t last_bat_poll_msec = 0;
   for (;;) {
 #if !defined (M5UNIFIED_PC_BUILD)
     // A codec restore resets the ADC selector to INPUT1. Restore first so a
@@ -102,7 +103,10 @@ void task_i2c_t::task_func(task_i2c_t* me)
 #endif
 
     {
-      if (++bat_check_counter == 0) {
+      const uint32_t now_msec = M5.millis();
+      if (!bat_polled || (uint32_t)(now_msec - last_bat_poll_msec) >= 750u) {
+        bat_polled = true;
+        last_bat_poll_msec = now_msec;
 #if defined ( M5UNIFIED_PC_BUILD )
         bool is_charging = M5.Power.isCharging();
         system_registry->runtime_info.getBatteryCharging();
@@ -112,9 +116,12 @@ void task_i2c_t::task_func(task_i2c_t* me)
         system_registry->runtime_info.setBatteryLevel(bat_level);
         system_registry->runtime_info.setBatteryCharging(is_charging);
 #else
-        auto bat_level = M5.Power.getBatteryLevel();
-        system_registry->runtime_info.setBatteryLevel(bat_level);
-        auto is_charging = M5.Power.isCharging();
+        int32_t raw_bat = M5.Power.getBatteryLevel();
+        if (raw_bat >= 0) {
+          if (raw_bat > 100) { raw_bat = 100; }
+          system_registry->runtime_info.setBatteryLevel((uint8_t)raw_bat);
+        }
+        bool is_charging = M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging;
         system_registry->runtime_info.setBatteryCharging(is_charging);
 #endif
       } else {

@@ -3744,30 +3744,88 @@ static void request_surface_sync(void)
   surface_sync_deadline_msec = M5.millis() + 420;
 }
 
-static void draw_battery_icon(int x, int y, int w, int h, uint8_t battery, bool charging)
+static void draw_battery_icon(int x, int y, int w, int h, uint8_t battery,
+                              bool charging, bool low_pulse = false)
 {
   auto& d = M5.Display;
-  y += 2;
-  h -= 4;
-  d.fillRect(x, y - 2, w, 2, 0x000000u);
-  d.fillRect(x + (w >> 2), y, w - (w >> 1), -2, TFT_WHITE);
-  d.drawRect(x, y, w, h, TFT_WHITE);
+  if (battery > 100) { battery = 100; }
+  const bool low_bat = !charging && battery <= 20;
+  const uint32_t fill_color = battery > 50 ? 0x38E060u
+                            : battery >= 21 ? 0xF8D030u
+                                            : 0xFF3838u;
+  const uint32_t pill_bg = (low_bat && low_pulse) ? 0x360C10u : 0x10121Au;
+  const uint32_t border_color = charging ? 0x38E060u
+                              : low_bat ? (low_pulse ? 0xFF6060u : 0xB82828u)
+                                        : 0x586274u;
 
-  x += 2;
-  w -= 4;
-  y += 2;
-  h -= 4;
-  int level_h = h * battery / 100;
-  d.fillRect(x, y, w, h, 0x000000u);
-  d.fillRect(x, y + h - level_h, w, level_h, charging ? TFT_GREEN : TFT_WHITE);
+  // Compact rounded HUD badge (56x20 centered in 24px header)
+  const int py = y + 2;
+  const int ph = h - 4;
+  d.fillRoundRect(x, py, w, ph, 4, pill_bg);
+  d.drawRoundRect(x, py, w, ph, 4, border_color);
+
+  // Horizontal battery graphic on left side of badge
+  const int bx = x + 3;
+  const int by = py + 4;
+  const int bw = 17;
+  const int bh = 12;
+  const uint32_t shell_color = low_bat ? 0xFF8080u : 0xE8EEF8u;
+  d.drawRect(bx, by, bw, bh, shell_color);
+  d.fillRect(bx + bw, by + 3, 2, bh - 6, shell_color);
+
+  const int inner_w = bw - 4;
+  const int inner_h = bh - 4;
+  d.fillRect(bx + 2, by + 2, inner_w, inner_h, 0x080A10u);
+  const int fill_w = (battery == 0) ? 0
+    : std::clamp<int>((inner_w * (int)battery + 50) / 100, 1, inner_w);
+  if (fill_w > 0) {
+    d.fillRect(bx + 2, by + 2, fill_w, inner_h, fill_color);
+  }
+
+  // High-contrast charging lightning bolt over the battery body
+  if (charging) {
+    const int lx = bx + 9;
+    const int ly = by + 1;
+    // Subtle dark backing for crisp readability over green fill
+    d.drawLine(lx + 1, ly,     lx - 3, ly + 5, 0x081008u);
+    d.drawLine(lx - 3, ly + 5, lx + 2, ly + 5, 0x081008u);
+    d.drawLine(lx + 2, ly + 5, lx - 2, ly + 9, 0x081008u);
+    // Bright yellow-white bolt
+    d.drawLine(lx,     ly,     lx - 3, ly + 5, 0xFFEE40u);
+    d.drawLine(lx + 1, ly,     lx - 2, ly + 5, 0xFFEE40u);
+    d.drawLine(lx - 3, ly + 5, lx + 2, ly + 5, 0xFFEE40u);
+    d.drawLine(lx + 1, ly + 5, lx - 2, ly + 9, 0xFFEE40u);
+    d.drawLine(lx + 2, ly + 5, lx - 1, ly + 9, 0xFFEE40u);
+  }
+
+  // Exact percentage + CHG readout on right side of badge
+  char pct[8];
+  snprintf(pct, sizeof(pct), "%u%%", (unsigned)battery);
+  const int text_cx = x + 39;
+  d.setTextSize(1);
+  d.setTextDatum(m5gfx::textdatum_t::middle_center);
+  if (charging) {
+    d.setFont(&fonts::Font0);
+    d.setTextColor(0x58FF88u, pill_bg);
+    d.drawString("CHG", text_cx, py + 6);
+    d.setTextColor(0xFFFFFFu, pill_bg);
+    d.drawString(pct, text_cx, py + 14);
+  } else {
+    const uint32_t text_color = battery > 50 ? 0xFFFFFFu
+                              : battery >= 21 ? 0xFFE060u
+                                              : 0xFF7070u;
+    d.setFont(&fonts::efontJA_10_b);
+    d.setTextColor(text_color, pill_bg);
+    d.drawString(pct, text_cx, py + ph / 2);
+  }
 }
 
 static void draw_volume_icon(int x, int y, int w, int h, uint8_t volume)
 {
   auto& d = M5.Display;
-  int r = 10;
-  int cx = x + w - 12;
-  int cy = y + 11;
+  int r = 9;
+  int cx = x + w - 11;
+  int cy = y + h / 2;
   int arc = volume * 36 / 10;
   d.fillCircle(cx, cy, r, 0x303030u);
   d.drawCircle(cx, cy, r, TFT_LIGHTGRAY);
@@ -3829,6 +3887,7 @@ static void draw_header(bool force = false) {
     bool valid = false;
     uint8_t battery = 255;
     bool charging = false;
+    bool low_pulse = false;
     uint8_t volume = 255;
     uint8_t wifi_sta = 255;
     bool performance_record = false;
@@ -3844,8 +3903,8 @@ static void draw_header(bool force = false) {
 
   uint8_t battery = kp::system_registry->runtime_info.getBatteryLevel();
   if (battery > 100) { battery = 100; }
-  battery = (battery + 2) / 5 * 5;  // 細かな揺れでアイコンが点滅しないように丸める
   bool charging = kp::system_registry->runtime_info.getBatteryCharging();
+  const bool low_pulse = (!charging && battery <= 20) && (((M5.millis() / 1000u) & 1u) != 0);
   uint8_t volume = kp::system_registry->user_setting.getMasterVolume();
   auto wifi_sta = kp::system_registry->runtime_info.getWiFiSTAInfo();
   const bool performance_record = performance_record_armed || performance_record_active;
@@ -3854,10 +3913,12 @@ static void draw_header(bool force = false) {
     ? performance_page_order[page_selector_index] : current_page;
   const uint8_t marker_page_value = (uint8_t)marker_page;
 
-  static constexpr const int32_t battery_icon_w = 14;
+  static constexpr const int32_t battery_icon_w = 56;
   static constexpr const int32_t icon_gap = 2;
-  static constexpr const int32_t wifi_icon_w = 23;
-  static constexpr const int32_t volume_icon_w = header_h;
+  static constexpr const int32_t wifi_icon_w = 21;
+  static constexpr const int32_t volume_icon_w = 22;
+  static constexpr const int page_mark_x = 70;
+  static constexpr const int page_mark_pitch = 6;
   bool show_wifi = wifi_sta != kp::def::command::wifi_sta_info_t::wsi_off;
   const bool show_status_icon = show_wifi || performance_record;
   int32_t right_w = battery_icon_w + icon_gap + volume_icon_w;
@@ -3882,6 +3943,7 @@ static void draw_header(bool force = false) {
   if (!force && cache.valid && !static_changed
    && !marker_changed
    && cache.battery == battery && cache.charging == charging
+   && cache.low_pulse == low_pulse
    && cache.volume == volume && cache.wifi_sta == (uint8_t)wifi_sta
    && cache.performance_record == performance_record) {
     return;
@@ -3899,37 +3961,37 @@ static void draw_header(bool force = false) {
     d.setTextSize(1);
     d.setTextDatum(m5gfx::textdatum_t::middle_left);
     d.setTextColor(0xFFFFFFu, header_background);
-    d.drawString(performance_page_names[(uint8_t)current_page], 7, header_h / 2);
+    d.drawString(performance_page_names[(uint8_t)current_page], 5, header_h / 2);
     // Compact markers make the side-button/jog page cycle visible without
     // consuming the pad or mode areas.
-    const int page_mark_x = 73;
     const uint8_t page_index = performance_page_order_index(marker_page);
     for (uint8_t i = 0; i < performance_page_count(); ++i) {
-      d.fillCircle(page_mark_x + i * 8, header_h / 2, i == page_index ? 3 : 2,
+      d.fillCircle(page_mark_x + i * page_mark_pitch, header_h / 2, i == page_index ? 3 : 2,
                    i == page_index ? 0xFFFFFFu : 0x000000u);
     }
     if (loop_section_count > 1) {
       char section_label[16];
       if (pending_loop_section >= 0
        && pending_loop_section != (int8_t)current_loop_section) {
-        snprintf(section_label, sizeof(section_label), "S%u > S%u",
+        snprintf(section_label, sizeof(section_label), "S%u>%u",
                  (unsigned)current_loop_section + 1u,
                  (unsigned)pending_loop_section + 1u);
       } else {
         snprintf(section_label, sizeof(section_label), "S%u",
                  (unsigned)current_loop_section + 1u);
       }
+      d.setFont(&fonts::efontJA_10_b);
       d.setTextDatum(m5gfx::textdatum_t::middle_left);
       d.setTextColor(0xD8E8FFu, header_background);
-      d.drawString(section_label, 121, header_h / 2);
-    }
-    if (update_status == (uint8_t)kp::def::command::wifi_ota_state_t::ota_update_available) {
+      d.drawString(section_label, 117, header_h / 2);
+    } else if (update_status == (uint8_t)kp::def::command::wifi_ota_state_t::ota_update_available) {
+      d.setFont(&fonts::efontJA_10_b);
       d.setTextColor(0xFFD040u, header_background);
-      d.drawString("UP!", loop_section_count > 1 ? 159 : 128, header_h / 2);
+      d.drawString("UP!", 117, header_h / 2);
     }
     if (performance_record) { draw_performance_record_icon(status_x, 0, wifi_icon_w, header_h, performance_record_active); }
     else if (show_wifi) { draw_wifi_icon(status_x, 0, wifi_icon_w, header_h, wifi_sta); }
-    draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging);
+    draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging, low_pulse);
     draw_volume_icon(volume_x, 0, volume_icon_w, header_h, volume);
   } else {
     // 通常更新は変化したアイコンの矩形だけ。黒塗りでヘッダー全体を消さない。
@@ -3937,29 +3999,19 @@ static void draw_header(bool force = false) {
     if (marker_changed) {
       // The jog selector is only a pending choice, so leave the page title
       // and all status icons untouched. Repaint just the old and new dots.
-      const int page_mark_x = 73;
       if (cache.marker_page < (uint8_t)performance_page_t::max) {
         const uint8_t old_index = performance_page_order_index(
           (performance_page_t)cache.marker_page);
-        const int old_x = page_mark_x + old_index * 8;
+        const int old_x = page_mark_x + old_index * page_mark_pitch;
         d.fillCircle(old_x, header_h / 2, 3, header_background);
         d.fillCircle(old_x, header_h / 2, 2, 0x000000u);
       }
       const uint8_t next_index = performance_page_order_index(marker_page);
-      d.fillCircle(page_mark_x + next_index * 8, header_h / 2, 3, 0xFFFFFFu);
-      // UP! shares the far-right edge of the marker strip. Preserve the
-      // established foreground order when that uncommon indicator is shown.
-      if (update_status == (uint8_t)kp::def::command::wifi_ota_state_t::ota_update_available) {
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::middle_left);
-        d.setTextColor(0xFFD040u, header_background);
-        d.drawString("UP!", 128, header_h / 2);
-      }
+      d.fillCircle(page_mark_x + next_index * page_mark_pitch, header_h / 2, 3, 0xFFFFFFu);
     }
-    if (cache.battery != battery || cache.charging != charging) {
+    if (cache.battery != battery || cache.charging != charging || cache.low_pulse != low_pulse) {
       d.fillRect(battery_x, 0, battery_icon_w, header_h, header_background);
-      draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging);
+      draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging, low_pulse);
     }
     if (cache.volume != volume) {
       d.fillRect(volume_x, 0, volume_icon_w, header_h, header_background);
@@ -3970,7 +4022,7 @@ static void draw_header(bool force = false) {
       d.fillRect(status_x, 0, d.width() - status_x, header_h, header_background);
       if (performance_record) { draw_performance_record_icon(status_x, 0, wifi_icon_w, header_h, performance_record_active); }
       else if (show_wifi) { draw_wifi_icon(status_x, 0, wifi_icon_w, header_h, wifi_sta); }
-      draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging);
+      draw_battery_icon(battery_x, 0, battery_icon_w, header_h, battery, charging, low_pulse);
       draw_volume_icon(volume_x, 0, volume_icon_w, header_h, volume);
     }
   }
@@ -3979,6 +4031,7 @@ static void draw_header(bool force = false) {
   cache.valid = true;
   cache.battery = battery;
   cache.charging = charging;
+  cache.low_pulse = low_pulse;
   cache.volume = volume;
   cache.wifi_sta = (uint8_t)wifi_sta;
   cache.performance_record = performance_record;
@@ -40465,9 +40518,9 @@ static void update(void)
     }
   }
 
-  // バッテリー残量/充電状態はI2Cタスクで更新されるため、ヘッダーも定期更新する。
+  // バッテリー残量/充電状態はI2Cタスクで~1.3Hz更新されるため、ヘッダーも定期更新する。
   static uint32_t prev_header_msec = 0;
-  if (msec - prev_header_msec >= 1000) {
+  if (msec - prev_header_msec >= 750) {
     prev_header_msec = msec;
     if (!sound_priority_active(msec) && !ui_async_display_busy()) { draw_header(); }
     else { request_header_draw(); }
