@@ -1846,8 +1846,10 @@ static bool master_speed_espnow_active = false;
 enum class master_scratch_phase_t : uint8_t { idle, outward, returning, neutral };
 static master_scratch_phase_t master_scratch_phase = master_scratch_phase_t::idle;
 static uint32_t master_scratch_neutral_until_msec = 0;
+static uint32_t master_scratch_jog_last_msec = 0;
 static int8_t master_scratch_outward_direction = 0;
 static constexpr const uint32_t master_scratch_neutral_hold_msec = 60;
+static constexpr const uint32_t master_scratch_jog_release_msec = 140;
 static bool loop_repeat_armed = false;
 static bool loop_repeat_running = false;
 static uint32_t loop_repeat_release_confirm_msec = 0;
@@ -2539,7 +2541,8 @@ static void set_performance_page(performance_page_t page);
 static bool page_selector_confirm(bool defer_visual_restore = false);
 static void move_performance_page(int direction);
 static uint32_t fx_delay_frames(void);
-static void set_master_scratch_lever(int8_t direction, bool pressed);
+static void sync_deck_buffer_enabled(void);
+static void trigger_master_scratch_jog(int8_t delta, uint32_t now);
 static void service_master_scratch(uint32_t now);
 static void service_master_speed_loop(uint32_t now);
 static void service_master_speed_ui(uint32_t now);
@@ -29931,6 +29934,20 @@ static void begin_master_scratch_motion(int8_t direction,
                     beat_dance_flags(true));
 }
 
+static void sync_deck_buffer_enabled(void)
+{
+  const bool need = (current_mode == sampler_mode_t::mode_fx)
+                 || (loop_section_count <= 1 && sampler_audio_t::masterScratchAvailable());
+  sampler_audio_t::setDeckBufferEnabled(need);
+}
+
+static bool master_scratch_context_allowed(void)
+{
+  return !loop_repeat_armed && !loop_repeat_running
+      && !menu_visible && edit_pad < 0 && !touch_play_active
+      && ((current_mode == sampler_mode_t::mode_fx) || (loop_section_count <= 1));
+}
+
 static void reset_master_scratch_control(bool release_audio)
 {
   const bool was_active = master_scratch_active;
@@ -29939,6 +29956,7 @@ static void reset_master_scratch_control(bool release_audio)
   master_scratch_active = false;
   master_scratch_phase = master_scratch_phase_t::idle;
   master_scratch_neutral_until_msec = 0;
+  master_scratch_jog_last_msec = 0;
   master_scratch_outward_direction = 0;
   if (was_active) {
     espnow::enqueueFx(BEAT_FX_SCRATCH, false, 128u, beat_dance_bpm_x10(),
@@ -29953,47 +29971,52 @@ static void begin_master_scratch_outward(int8_t direction)
                               master_scratch_phase_t::outward);
 }
 
-static void set_master_scratch_lever(int8_t direction, bool pressed)
+static void trigger_master_scratch_jog(int8_t delta, uint32_t now)
 {
-  if (!sampler_audio_t::masterScratchAvailable()
-   || loop_repeat_armed || loop_repeat_running) { return; }
-  direction = direction < 0 ? -1 : 1;
-  if (pressed) {
-    sampler_audio_t::setTapeStop(false);
-    if (fx_pad_active >= 0 && pad_display_number((uint8_t)fx_pad_active) == 12) {
-      request_urgent_pad_draw(fx_pad_active);
-      fx_pad_active = -1;
-    }
-    if (!master_scratch_active) {
-      // Capture one symmetric window and start at its centre. The audio task
-      // then freezes that exact PCM until this Scratch session rejoins live.
-      master_scratch_active = true;
-      begin_master_scratch_outward(direction);
-      sampler_audio_t::setMasterScratch(true);
-      return;
-    }
-    // Follow the hand immediately. The audio task starts a new S-curve from
-    // the exact current cursor, rather than finishing a queued old stroke.
+  if (delta == 0 || !sampler_audio_t::masterScratchAvailable()
+   || !master_scratch_context_allowed()) { return; }
+  sync_deck_buffer_enabled();
+  const int8_t direction = delta < 0 ? -1 : 1;
+  sampler_audio_t::setTapeStop(false);
+  if (fx_pad_active >= 0 && pad_display_number((uint8_t)fx_pad_active) == 12) {
+    request_urgent_pad_draw(fx_pad_active);
+    fx_pad_active = -1;
+  }
+  master_scratch_jog_last_msec = now;
+  if (!master_scratch_active) {
+    // Capture one symmetric window and start at its centre. The audio task
+    // then freezes that exact PCM until this Scratch session rejoins live.
+    master_scratch_active = true;
     begin_master_scratch_outward(direction);
+    sampler_audio_t::setMasterScratch(true);
     return;
   }
-
-  namespace bb = kp::def::button_bitmask;
-  if ((prev_bitmask | assigned_local_control_mask) & (bb::KNOB_L | bb::KNOB_R)) { return; }
-  if (!master_scratch_active) { return; }
-  if (master_scratch_phase == master_scratch_phase_t::outward) {
-    begin_master_scratch_motion(-master_scratch_outward_direction,
-                                master_scratch_phase_t::returning);
+  // Immediately follow wheel reversals or resume from returning/neutral.
+  if (direction != master_scratch_outward_direction
+   || master_scratch_phase != master_scratch_phase_t::outward) {
+    begin_master_scratch_outward(direction);
+  } else if (sampler_audio_t::masterScratchTargetReached()) {
+    // Keep Stack-chan's scratch animation alive while nudging at window edge.
+    const uint8_t enc = (uint8_t)(128 + (int)direction * 100);
+    espnow::enqueueFx(BEAT_FX_SCRATCH, true, enc, beat_dance_bpm_x10(),
+                      beat_dance_flags(true));
   }
 }
 
 static void service_master_scratch(uint32_t now)
 {
+  sync_deck_buffer_enabled();
   if (!master_scratch_active) { return; }
-  if (current_mode != sampler_mode_t::mode_fx
-   || loop_repeat_armed || loop_repeat_running) {
+  if (!master_scratch_context_allowed()) {
     reset_master_scratch_control(true);
     return;
+  }
+
+  // Smooth release when the ENC3 jog wheel stops turning.
+  if (master_scratch_phase == master_scratch_phase_t::outward
+   && (uint32_t)(now - master_scratch_jog_last_msec) >= master_scratch_jog_release_msec) {
+    begin_master_scratch_motion(-master_scratch_outward_direction,
+                                master_scratch_phase_t::returning);
   }
 
   const bool reached = sampler_audio_t::masterScratchTargetReached();
@@ -30169,8 +30192,8 @@ static void set_mode(sampler_mode_t mode) {
     stop_shared_sample_page_preview(current_page);
   }
   if (mode == sampler_mode_t::mode_fx) {
-    // FX owns the lever for Scratch. Do not leave a Repeat scheduler or a
-    // Melody/Bass bend target running after the player changes mode.
+    // Do not leave a Repeat scheduler or a Melody/Bass bend target running
+    // after entering FX mode; Master Speed/Pitch stays active across all modes.
     set_pad_repeat_mode(pad_repeat_mode_t::none);
     cancel_live_pitch_bend_levers();
     sampler_audio_t::setDeckBufferEnabled(true);
@@ -30198,7 +30221,6 @@ static void set_mode(sampler_mode_t mode) {
     sampler_audio_t::setMasterDelay(false);
     reset_master_scratch_control(true);
     sampler_audio_t::setTapeStop(false);
-    sampler_audio_t::setDeckBufferEnabled(false);
     fx_pad_active = -1;
     fx_touch_screen_pressed = false;
     if (fx_target_pending_mask != 0) {
@@ -30212,6 +30234,7 @@ static void set_mode(sampler_mode_t mode) {
     }
   }
   current_mode = mode;
+  sync_deck_buffer_enabled();
   // Pad/Fn tiles created for the previous mode can carry the normal Sample
   // palette into FX after a busy AMY frame. Invalidate every queued transfer
   // at the same boundary used by a Part change before composing the new mode.
@@ -31363,12 +31386,20 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
         fx_param_add(delta);
       }
     } else if (encoder == 2 && !any_performance_pad_pressed()) {
-      // Keep ENC2 idle after release so a trailing turn cannot switch parts.
-      request_loop_section(delta);
+      // Left jog dial (ENC3) owns Master DJ Scratch in FX mode when no FX/mixer pad is held.
+      trigger_master_scratch_jog(delta, M5.millis());
     }
   } else {
-    if (encoder == 2) { request_loop_section(delta); }
-    else { page_selector_move(delta); }
+    if (encoder == 2) {
+      if (loop_section_count > 1) {
+        request_loop_section(delta);
+      } else {
+        // Single-section performance default: left jog dial (ENC3) drives Master DJ Scratch.
+        trigger_master_scratch_jog(delta, M5.millis());
+      }
+    } else {
+      page_selector_move(delta);
+    }
   }
 }
 
@@ -31777,16 +31808,8 @@ static void handle_performance_lever_control(uint32_t mask, bool pressed)
     return;
   }
 
-  const bool master_scratch_context = current_mode == sampler_mode_t::mode_fx
-                                && sampler_audio_t::masterScratchAvailable()
-                                && !loop_repeat_armed && !loop_repeat_running;
-  if (current_mode == sampler_mode_t::mode_fx) {
-    // FX owns both lever directions even if the scratch cache is unavailable.
-    if (master_scratch_context) {
-      set_master_scratch_lever(down ? 1 : -1, pressed);
-    }
-    return;
-  }
+  // Unify Top-Right Spring Lever (KNOB_L / KNOB_R) as Master Turntable Speed/Pitch
+  // across ALL performance modes including FX mode (Master DJ Scratch lives on ENC3).
   if (lever_master_speed_enabled) {
     if (down) { lever_speed_down_held = pressed; }
     else { lever_speed_up_held = pressed; }
@@ -31816,6 +31839,7 @@ static void handle_performance_lever_control(uint32_t mask, bool pressed)
     }
     return;
   }
+  if (current_mode == sampler_mode_t::mode_fx) { return; }
   if (current_page == performance_page_t::melody
    || current_page == performance_page_t::bass) {
     set_page_pitch_bend_lever(down, pressed);
