@@ -13,7 +13,7 @@
       "decayMs": 950,
       "sustainLevelQ15": 21000,
       "releaseMs": 70,
-      "defaultGainQ8": 88,
+      "defaultGainQ8": 145,
       "loopStartFrame": 18523,
       "loopEndFrame": 20480,
       "loopCrossfadeFrames": 128

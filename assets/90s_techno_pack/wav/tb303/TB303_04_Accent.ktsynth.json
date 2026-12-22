@@ -13,7 +13,7 @@
       "decayMs": 240,
       "sustainLevelQ15": 0,
       "releaseMs": 40,
-      "defaultGainQ8": 215
+      "defaultGainQ8": 256
     }
   ]
 }
