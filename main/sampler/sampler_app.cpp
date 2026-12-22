@@ -1663,6 +1663,51 @@ static sample_slot_t& tb303_slot(uint8_t variant)
   return (tb303_slots_buf && variant < tb303_variant_count) ? tb303_slots_buf[variant] : tb303_empty_slot;
 }
 
+// Built-in 16th-note acid rhythm patterns (8 switchable 90s techno/acid grooves in Flash, zero DRAM)
+struct acid_pattern_def_t {
+  const char* name;
+  uint8_t vel[16];    // 0 = rest, 1..127 = accent velocity
+  int8_t  semi[16];   // semitone offset from held pad root
+  uint8_t gate_pct;   // gate length % of 16th step
+};
+static constexpr acid_pattern_def_t tb303_acid_patterns[] = {
+  // 1. ACID ROLL (Underworld rolling 16th)
+  { "ACID ROLL",
+    { 126, 0, 94, 118,  0, 102, 124, 0,  126, 0, 96, 118,  106, 0, 116, 90 },
+    {   0, 0,  0,  12,  0,   7,   0, 0,    0, 0,  0,  10,   12, 0,   7,  0 }, 58 },
+  // 2. OCTAVE PUMP (Denki Groove bouncy root/+12 octave)
+  { "OCTAVE PUMP",
+    { 126, 0, 118, 0,  122, 0, 120, 92,  126, 0, 118, 0,  124, 96, 122, 0 },
+    {   0, 0,  12, 0,    0, 0,  12, 10,    0, 0,  12, 0,    0,  7,  12, 0 }, 60 },
+  // 3. BIG BEAT (Chemical Brothers heavy syncopated riff)
+  { "BIG BEAT",
+    { 127, 0, 0, 120,  0, 0, 124, 0,  112, 0, 126, 0,  0, 118, 124, 0 },
+    {   0, 0, 0,   0,  0, 0,  10, 0,   12, 0,   7, 0,  0,   3,   0, 0 }, 68 },
+  // 4. SHANGRI-LA (bright melodic acid bounce)
+  { "SHANGRI-LA",
+    { 124, 0, 108, 120,  0, 112, 0, 116,  126, 0, 110, 122,  0, 114, 120, 0 },
+    {   0, 0,   7,  12,  0,  10, 0,   7,    0, 0,  12,  10,  0,   7,  12, 0 }, 62 },
+  // 5. RAVE STAB (offbeat warehouse trance)
+  { "RAVE STAB",
+    { 118, 0, 127, 0,  0, 0, 127, 94,  0, 0, 127, 0,  0, 0, 127, 108 },
+    {   0, 0,   0, 0,  0, 0,  12,  7,  0, 0,   0, 0,  0, 0,  12,  10 }, 55 },
+  // 6. FUNK DADDY (Marc Rebillet funky syncopation)
+  { "FUNK DADDY",
+    { 126, 0, 0, 96,  122, 0, 108, 124,  0, 92, 120, 0,  116, 0, 126, 90 },
+    {   0, 0, 0,  0,   12, 0,  10,  12,  0,  7,   0, 0,   10, 0,  12,  7 }, 52 },
+  // 7. HYPNO 303 (3-against-4 hypnotic minimal)
+  { "HYPNO 303",
+    { 126, 0, 0, 122,  0, 0, 124, 0,  0, 120, 0, 0,  126, 0, 98, 118 },
+    {   0, 0, 0,  12,  0, 0,   7, 0,  0,   0, 0, 0,   12, 0, 10,   7 }, 56 },
+  // 8. DROP CLIMAX (high-energy 16th rush)
+  { "DROP CLIMAX",
+    { 127, 92, 114, 122,  126, 96, 120, 104,  127, 94, 118, 124,  126, 108, 124, 118 },
+    {   0,  0,  12,   0,    0,  7,  12,   0,    0,  0,  10,  12,    0,   7,  12,  10 }, 54 },
+};
+static constexpr uint8_t tb303_acid_pattern_count = (uint8_t)std::size(tb303_acid_patterns);
+static uint8_t tb303_acid_pattern = 0;
+static uint8_t active_beat_catalog_index = 4; // DISCO FEVER default in beat_catalog[]
+
 // Built-in 16th-note acid rhythm fallback when FREE is OFF and no MIDI pattern is present
 struct acid_rhythm_state_t {
   bool active = false;
@@ -1692,6 +1737,9 @@ static void stop_acid_rhythm_state(bool force_release = true);
 static void stop_tr909_rhythm_state(void);
 static void service_acid_rhythm(uint32_t now);
 static void service_tr909_rhythm(uint32_t now);
+static void cycle_tb303_acid_pattern(int direction);
+static void cycle_builtin_beat_pattern(int direction);
+static void handle_side_pattern_button(int direction);
 static constexpr uint8_t bass_root_flag = 0x80;
 static constexpr uint8_t bass_fill_flag = 0x40;
 // This fill is the audible part of a recorded root gesture (same layer).
@@ -2439,7 +2487,8 @@ static void save_sampler_folder_settings(void);
 static void load_sampler_groove_resume(void);
 static void save_sampler_groove_resume(void);
 static void load_builtin_samples(void);
-static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events = 0);
+static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events = 0,
+                                      bool keep_loaded_kit = false);
 static bool select_builtin_beat_kit(beat_drum_kit_t kit);
 static bool start_new_pattern_beat(void);
 static void answer_loop_clear(bool confirm);
@@ -2672,7 +2721,7 @@ static void pad_release(int pad);
 static void set_mode(sampler_mode_t mode);
 static void set_performance_page(performance_page_t page);
 static bool page_selector_confirm(bool defer_visual_restore = false);
-static void move_performance_page(int direction);
+[[maybe_unused]] static void move_performance_page(int direction);
 static uint32_t fx_delay_frames(void);
 static void sync_deck_buffer_enabled(void);
 static void trigger_master_scratch_jog(int8_t delta, uint32_t now);
@@ -7640,15 +7689,15 @@ static void draw_wave(void) {
       snprintf(lines[line_count++], sizeof(lines[0]), "Fn3:FREE (Hold Pad=Beat)");
     } else if (current_page == performance_page_t::tb303) {
       title = "TB-303";
-      snprintf(lines[line_count++], sizeof(lines[0]), "Key    : %s  %s",
-        key_names[harmony_key()],
-        sampler_scale_names[std::min<uint8_t>(harmony_scale, sampler_scale_count - 1)]);
       snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %u/5 %s",
         (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant]);
-      snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : %s",
-        part_in_free_play(performance_page_t::tb303) ? "FREE ON (Manual)" : "FREE OFF (16th ACID)");
-      snprintf(lines[line_count++], sizeof(lines[0]), "Fn2:Tone  Fn3:FREE  (%u/5)",
-        (unsigned)tb303_loaded_count);
+      snprintf(lines[line_count++], sizeof(lines[0]), "Pat    : %u/8 %s",
+        (unsigned)(tb303_acid_pattern + 1u),
+        tb303_acid_patterns[tb303_acid_pattern % tb303_acid_pattern_count].name);
+      snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : %s  (%s)",
+        part_in_free_play(performance_page_t::tb303) ? "FREE ON" : "FREE OFF",
+        key_names[harmony_key()]);
+      snprintf(lines[line_count++], sizeof(lines[0]), "SIDE:Pat  Fn2:Tone  Fn3:FREE");
     } else {
       title = "BEAT";
       snprintf(lines[line_count++], sizeof(lines[0]), "Type   : %s",
@@ -18021,7 +18070,7 @@ static void process_assigned_input(int16_t target, bool pressed,
     namespace bb = kp::def::button_bitmask;
     switch ((midi_assign_target_t)target) {
     case midi_assign_target_t::side_left:
-      if (!pressed && !menu_visible) { move_performance_page(-1); }
+      if (!pressed && !menu_visible) { handle_side_pattern_button(-1); }
       return;
     case midi_assign_target_t::side_right:
       if (pressed && menu_visible) {
@@ -18031,7 +18080,7 @@ static void process_assigned_input(int16_t target, bool pressed,
       } else if (!pressed) {
         const bool consumed = (assigned_menu_consumed_release_mask & bb::SIDE_2) != 0;
         assigned_menu_consumed_release_mask &= ~bb::SIDE_2;
-        if (!consumed && !menu_visible) { move_performance_page(1); }
+        if (!consumed && !menu_visible) { handle_side_pattern_button(1); }
       }
       return;
     case midi_assign_target_t::lever_down:
@@ -25217,9 +25266,10 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   synth_sounding_layer[(uint8_t)page][pad] = 0;
   uint8_t notes[4] = {};
   uint8_t note_count = performance_notes(page, pad, notes, 4, chord_flags);
-  const bool imported_bass = page == performance_page_t::bass && midi_note < 128;
-  use_velocity |= imported_bass;
-  if (imported_bass) { notes[0] = midi_note; note_count = 1; }
+  const bool explicit_mono_note =
+    (page == performance_page_t::bass || page == performance_page_t::tb303) && midi_note < 128;
+  use_velocity |= explicit_mono_note;
+  if (explicit_mono_note) { notes[0] = midi_note; note_count = 1; }
   if (note_count == 0) { return; }
 
   uint32_t next_epoch = synth_trigger_epoch[(uint8_t)page][pad] + 1u;
@@ -30332,7 +30382,7 @@ static void set_performance_page(performance_page_t page)
   update_all_leds();
 }
 
-static void move_performance_page(int direction)
+[[maybe_unused]] static void move_performance_page(int direction)
 {
   int page = (int)performance_page_order_index(current_page) + direction;
   const int count = (int)performance_page_count();
@@ -31449,11 +31499,7 @@ static void stop_acid_rhythm_state(bool force_release)
 static void service_acid_rhythm(uint32_t now)
 {
   if (!acid_rhythm.active || acid_rhythm.held_pad < 0) { return; }
-  // Classic 16-step 90s Techno / Acid groove (Underworld / Chemical Brothers rolling 16ths)
-  // Step 0 is accented so free-running start hits immediately on press.
-  static constexpr uint8_t acid_pattern_vel[16] = {
-    126, 0, 96, 118,  0, 102, 122, 0,  126, 0, 96, 118,  106, 0, 114, 88
-  };
+  const auto& pat = tb303_acid_patterns[tb303_acid_pattern % tb303_acid_pattern_count];
 
   if (acid_rhythm.sounding_pad >= 0 && acid_rhythm.gate_off_msec != 0
    && (int32_t)(now - acid_rhythm.gate_off_msec) >= 0) {
@@ -31482,7 +31528,8 @@ static void service_acid_rhythm(uint32_t now)
   const bool first_trigger = acid_rhythm.last_step < 0;
   acid_rhythm.last_step = step_index;
 
-  const uint8_t pat_vel = acid_pattern_vel[step_index & 15];
+  const uint8_t step16 = (uint8_t)(step_index & 15);
+  const uint8_t pat_vel = pat.vel[step16];
   if (pat_vel == 0 && !first_trigger) { return; }
   const uint8_t step_vel = pat_vel ? pat_vel : 112u;
   const uint8_t scaled_vel = (uint8_t)std::clamp<int>(
@@ -31504,11 +31551,20 @@ static void service_acid_rhythm(uint32_t now)
     ? (tb303_variant & 0x07u) : 0u;
   acid_rhythm.variant_flags = variant_flags;
 
+  uint8_t target_midi_note = 0xFF;
+  const int8_t semi_offset = pat.semi[step16];
+  if (semi_offset != 0) {
+    uint8_t base_notes[4] = {};
+    if (performance_notes(acid_rhythm.page, pad, base_notes, 4, variant_flags) > 0) {
+      target_midi_note = (uint8_t)std::clamp<int>((int)base_notes[0] + (int)semi_offset, 24, 96);
+    }
+  }
+
   trigger_synth_pad(acid_rhythm.page, pad,
                     acid_rhythm.page == performance_page_t::tb303 ? (int)variant_flags : -1,
-                    true, scaled_vel, 0xFF, true);
+                    true, scaled_vel, target_midi_note, true);
   acid_rhythm.sounding_pad = (int8_t)pad;
-  const uint32_t gate_ms = std::max<uint32_t>(38u, (step_ms * 58u) / 100u);
+  const uint32_t gate_ms = std::max<uint32_t>(38u, (step_ms * (uint32_t)pat.gate_pct) / 100u);
   acid_rhythm.gate_off_msec = now + gate_ms;
 
   if (current_mode == sampler_mode_t::mode_rec && loop_record_enabled
@@ -32637,11 +32693,11 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
   }
 
   if (released_edge & bb::SIDE_1) {
-    move_performance_page(-1);
+    handle_side_pattern_button(-1);
     return;
   }
   if (released_edge & bb::SIDE_2) {
-    move_performance_page(1);
+    handle_side_pattern_button(1);
     return;
   }
 
@@ -34242,7 +34298,8 @@ static void append_synth_pattern_notes(const parsed_beat_pattern_t& pattern, uin
   append(performance_page_t::chord, pattern.chord_notes);
 }
 
-static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events)
+static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events,
+                                      bool keep_loaded_kit)
 {
   const auto* entry = beat_catalog_lookup(preset);
   if (!entry) { return false; }
@@ -34255,16 +34312,20 @@ static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events)
   if (retained_events + pattern.event_count() * section_repeats
       > loop_event_max) { return false; }
   const uint16_t next_layer = loop_layer_seq;
+  const bool reuse_kit = keep_loaded_kit
+                      && beat_format == beat_format_t::pattern
+                      && beat_pool_t::slot[display_order_to_pad(0)].isValid();
   clear_audio_beat();
   audio_beat.loop_repeats = section_repeats;
   loop_reset_recording_state();
-  if (!load_builtin_beat_sounds()) {
+  if (!reuse_kit && !load_builtin_beat_sounds()) {
     beat_pool_t::clear();
     beat_format = beat_format_t::none;
     beat_name[0] = 0;
     return false;
   }
   beat_format = beat_format_t::pattern;
+  active_beat_catalog_index = (uint8_t)(entry - beat_catalog);
   snprintf(beat_name, sizeof(beat_name), "%s", entry->midi || strcmp(entry->name, builtin_beat_patterns[preset].token)
     ? entry->name : builtin_beat_patterns[preset].display_name);
   beat_pattern_base_length_msec = pattern.length_ms;
@@ -34302,6 +34363,91 @@ static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events)
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(loop_length_msec));
   store_active_loop_section_pattern_metadata();
   return true;
+}
+
+static void cycle_tb303_acid_pattern(int direction)
+{
+  const int count = (int)tb303_acid_pattern_count;
+  if (count <= 0) { return; }
+  int next = ((int)tb303_acid_pattern + direction) % count;
+  if (next < 0) { next += count; }
+  tb303_acid_pattern = (uint8_t)next;
+  char msg[40];
+  snprintf(msg, sizeof(msg), "303 %u/%u %s",
+           (unsigned)(tb303_acid_pattern + 1u),
+           (unsigned)tb303_acid_pattern_count,
+           tb303_acid_patterns[tb303_acid_pattern].name);
+  show_status_message(msg, 1600, false);
+  request_wave_draw();
+}
+
+static void cycle_builtin_beat_pattern(int direction)
+{
+  const int count = (int)std::size(beat_catalog);
+  if (count <= 0) { return; }
+  const int step = direction >= 0 ? 1 : -1;
+  int next = ((int)active_beat_catalog_index + step) % count;
+  if (next < 0) { next += count; }
+  for (int tries = 0; tries < count; ++tries) {
+    if (beat_catalog[next].available()) { break; }
+    next = (next + step + count) % count;
+  }
+  const auto& entry = beat_catalog[next];
+  if (!entry.available()) { return; }
+  const uint8_t preset_id = beat_catalog_id(entry);
+
+  const bool was_playing = loop_playing;
+  if (was_playing) { loop_playing = false; }
+#if !defined(M5UNIFIED_PC_BUILD)
+  while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) { vTaskDelay(1); }
+#endif
+  if (was_playing) {
+    clear_synth_runtime();
+    reset_page_pitch_bend(performance_page_t::melody, true);
+    reset_page_pitch_bend(performance_page_t::bass, true);
+    sampler_audio_t::stopAll();
+    clear_sample_grid_loops();
+  }
+
+  const bool ok = load_builtin_beat_pattern(preset_id, 0, true);
+
+#if !defined(M5UNIFIED_PC_BUILD)
+  __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+#endif
+
+  if (ok) {
+    if (was_playing) {
+      loop_prev_pos_ms = loop_length_msec ? (loop_length_msec - 1u) : 0u;
+      loop_start_msec = M5.millis();
+      loop_playing = true;
+      apply_synth_tones(true);
+      refresh_loop_playback_events();
+    }
+    char msg[40];
+    snprintf(msg, sizeof(msg), "%u/%u %s",
+             (unsigned)(next + 1), (unsigned)count, entry.name);
+    show_status_message(msg, 1800, false);
+    request_wave_draw();
+    request_fn_draw(0);
+    request_fn_draw(2);
+    update_all_leds();
+    session_state_save_pending = true;
+  } else if (was_playing) {
+    loop_start_msec = M5.millis() - loop_prev_pos_ms;
+    loop_playing = true;
+    apply_synth_tones(true);
+    refresh_loop_playback_events();
+  }
+}
+
+static void handle_side_pattern_button(int direction)
+{
+  if (edit_pad >= 0) { return; }
+  if (current_page == performance_page_t::tb303) {
+    cycle_tb303_acid_pattern(direction);
+  } else {
+    cycle_builtin_beat_pattern(direction);
+  }
 }
 
 static bool start_new_pattern_beat(void)
