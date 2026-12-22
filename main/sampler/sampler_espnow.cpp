@@ -136,6 +136,7 @@ static void enqueue_raw(const beat_dance_packet_t& pkt_in)
 static bool start_radio_locked(void)
 {
   if (s_ready) return true;
+  sampler_audio_t::releaseUnusedSynthSustainCacheMemory();
   if (!kanplay_ns::task_wifi_t::acquireEspNowRadio(s_channel)) {
     return false;
   }

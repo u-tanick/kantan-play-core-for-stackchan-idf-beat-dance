@@ -1569,8 +1569,9 @@ static bool& free_play_for(performance_page_t page)
   return bass_free;
 }
 
-// Isolated 90s Techno Pack banks (PSRAM-resident, never overwrite stock BEAT/BASS/MELODY)
-static sample_slot_t tr909_slots[def::pad::pad_count];
+// Isolated 90s Techno Pack banks (metadata + PCM in PSRAM to keep internal DRAM free for Wi-Fi/ESP-NOW)
+static sample_slot_t* tr909_slots_buf = nullptr;
+static sample_slot_t tr909_empty_slot;
 static bool tr909_pad_overlap[def::pad::pad_count] = {
   true, true, true, true, true, true, true, true, true, true, true, true
 };
@@ -1588,13 +1589,57 @@ static constexpr const char* tb303_variant_paths[tb303_variant_count] = {
 static constexpr const char* tb303_variant_labels[tb303_variant_count] = {
   "NORMAL", "ACID MID", "SCREAM", "ACCENT", "DIST"
 };
-static sample_slot_t tb303_slots[tb303_variant_count];
+static sample_slot_t* tb303_slots_buf = nullptr;
+static sample_slot_t tb303_empty_slot;
 static uint8_t tb303_variant = 0;
 static uint8_t tb303_loaded_count = 0;
 static bool tb303_load_attempted = false;
 static pitched_page_settings_t tb303_settings = {
   synth_tone_source_t::kantan_synth, 0, 0, 0, 0, 0, 100, pitch_bend_range_t::semitone
 };
+
+static bool ensure_90s_slot_storage(void)
+{
+  if (!tr909_slots_buf) {
+#if !defined(M5UNIFIED_PC_BUILD)
+    void* mem = heap_caps_malloc(sizeof(sample_slot_t) * def::pad::pad_count,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    void* mem = malloc(sizeof(sample_slot_t) * def::pad::pad_count);
+#endif
+    if (mem) {
+      tr909_slots_buf = static_cast<sample_slot_t*>(mem);
+      for (uint8_t i = 0; i < def::pad::pad_count; ++i) {
+        new (&tr909_slots_buf[i]) sample_slot_t{};
+      }
+    }
+  }
+  if (!tb303_slots_buf) {
+#if !defined(M5UNIFIED_PC_BUILD)
+    void* mem = heap_caps_malloc(sizeof(sample_slot_t) * tb303_variant_count,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    void* mem = malloc(sizeof(sample_slot_t) * tb303_variant_count);
+#endif
+    if (mem) {
+      tb303_slots_buf = static_cast<sample_slot_t*>(mem);
+      for (uint8_t i = 0; i < tb303_variant_count; ++i) {
+        new (&tb303_slots_buf[i]) sample_slot_t{};
+      }
+    }
+  }
+  return tr909_slots_buf != nullptr && tb303_slots_buf != nullptr;
+}
+
+static sample_slot_t& tr909_slot(uint8_t pad)
+{
+  return (tr909_slots_buf && pad < def::pad::pad_count) ? tr909_slots_buf[pad] : tr909_empty_slot;
+}
+
+static sample_slot_t& tb303_slot(uint8_t variant)
+{
+  return (tb303_slots_buf && variant < tb303_variant_count) ? tb303_slots_buf[variant] : tb303_empty_slot;
+}
 
 // Built-in 16th-note acid rhythm fallback when FREE is OFF and no MIDI pattern is present
 struct acid_rhythm_state_t {
@@ -2977,7 +3022,7 @@ static const pad_color_t& pad_colors(int pad) {
     return pitched_pad_colors[(uint8_t)current_page][pad];
   }
   if (current_page == performance_page_t::tr909) {
-    if (!tr909_slots[pad].isValid()) { return empty_color; }
+    if (!tr909_slot((uint8_t)pad).isValid()) { return empty_color; }
     return sample_colors[(pad_display_number((uint8_t)pad) - 1) % 6];
   }
   if (current_mode == sampler_mode_t::mode_sound) {
@@ -2996,7 +3041,7 @@ static const pad_color_t& pad_colors(int pad) {
 
 static sample_slot_t& sample_surface_slot(uint8_t pad)
 {
-  if (current_page == performance_page_t::tr909) { return tr909_slots[pad]; }
+  if (current_page == performance_page_t::tr909) { return tr909_slot(pad); }
   return current_page == performance_page_t::drum
       ? beat_pool_t::slot[pad] : sampler_pool_t::slot[pad];
 }
@@ -24737,7 +24782,7 @@ static bool performance_pad_has_sound(performance_page_t page, uint8_t pad)
         && beat_pool_t::slot[pad].isValid();
   }
   if (page == performance_page_t::tr909) {
-    return pad < def::pad::pad_count && tr909_slots[pad].isValid();
+    return pad < def::pad::pad_count && tr909_slot(pad).isValid();
   }
   if (page == performance_page_t::tb303) {
     return tb303_loaded_count > 0 && pad < def::pad::pad_count;
@@ -25005,7 +25050,7 @@ static void stop_beat_sample_page_audition(void)
 static void trigger_tr909_pad(uint8_t pad, bool live_performance, uint8_t velocity)
 {
   if (pad >= def::pad::pad_count) { return; }
-  auto& slot = tr909_slots[pad];
+  auto& slot = tr909_slot(pad);
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
 
   if (!tr909_pad_overlap[pad]) {
@@ -25176,11 +25221,11 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   if (page == performance_page_t::tb303) {
     uint8_t variant = (chord_flags >= 0 && ((uint8_t)chord_flags & 0x07u) < tb303_variant_count)
       ? ((uint8_t)chord_flags & 0x07u) : tb303_variant;
-    if (tb303_slots[variant].isValid()) {
-      selected_slot = &tb303_slots[variant];
+    if (tb303_slot(variant).isValid()) {
+      selected_slot = &tb303_slot(variant);
     } else {
       for (uint8_t v = 0; v < tb303_variant_count; ++v) {
-        if (tb303_slots[v].isValid()) { selected_slot = &tb303_slots[v]; break; }
+        if (tb303_slot(v).isValid()) { selected_slot = &tb303_slot(v); break; }
       }
     }
   } else {
@@ -37704,7 +37749,7 @@ static bool load_beat_ktkit(const char* path, bool create_rollback)
 static void load_tr909_kit_from_sd(void)
 {
   static constexpr const char* tr909_kit_path = "/sampler/kits/90s_TR909.ktkit";
-  if (!kp::storage_sd.beginStorage()) { return; }
+  if (!ensure_90s_slot_storage() || !kp::storage_sd.beginStorage()) { return; }
   ktkit_package_t package;
   if (!ktkit_open_validate(tr909_kit_path, ktkit_kind_t::beat,
                            beat_pool_t::pool_budget_bytes, package)) {
@@ -37714,8 +37759,8 @@ static void load_tr909_kit_from_sd(void)
   if (!validate_ktkit_manifest(package, doc)) { return; }
 
   for (uint8_t p = 0; p < def::pad::pad_count; ++p) {
-    if (tr909_slots[p].pcm) { free(tr909_slots[p].pcm); }
-    tr909_slots[p] = sample_slot_t{};
+    if (tr909_slot(p).pcm) { free(tr909_slot(p).pcm); }
+    tr909_slot(p) = sample_slot_t{};
     tr909_pad_overlap[p] = true;
   }
   tr909_loaded_count = 0;
@@ -37749,7 +37794,7 @@ static void load_tr909_kit_from_sd(void)
       pcm[i] = (int16_t)std::clamp<int32_t>(out, -32767, 32767);
     }
 
-    auto& slot = tr909_slots[pad];
+    auto& slot = tr909_slot(pad);
     slot.pcm = pcm;
     slot.frames = asset->frames;
     slot.sample_rate = asset->sample_rate;
@@ -37771,11 +37816,11 @@ static void load_tr909_kit_from_sd(void)
 static void load_tb303_bank_from_sd(void)
 {
   static constexpr size_t max_ktsynth_bytes = 512u * 1024u;
-  if (!kp::storage_sd.beginStorage()) { return; }
+  if (!ensure_90s_slot_storage() || !kp::storage_sd.beginStorage()) { return; }
 
   for (uint8_t v = 0; v < tb303_variant_count; ++v) {
-    if (tb303_slots[v].pcm) { free(tb303_slots[v].pcm); }
-    tb303_slots[v] = sample_slot_t{};
+    if (tb303_slot(v).pcm) { free(tb303_slot(v).pcm); }
+    tb303_slot(v) = sample_slot_t{};
   }
   tb303_loaded_count = 0;
 
@@ -37820,7 +37865,7 @@ static void load_tb303_bank_from_sd(void)
     const uint16_t boosted_q8 = (uint16_t)std::clamp<uint32_t>(
       std::max<uint32_t>(layer.default_gain_q8, target_q8), 145u, 268u);
 
-    auto& slot = tb303_slots[v];
+    auto& slot = tb303_slot(v);
     slot.pcm = pcm;
     slot.frames = frames;
     slot.sample_rate = layer.sample_rate;
@@ -39987,6 +40032,14 @@ static void init(void)
   }
   startup_loading_active = false;
   load_90s_techno_banks(true);
+#if !defined(M5UNIFIED_PC_BUILD)
+  // Initialize ESP-NOW Wi-Fi driver BEFORE priming internal-RAM synth sustain caches
+  // and creating late tasks so esp_wifi_init() gets a clean contiguous DRAM block.
+  if (external_input_mode != external_input_mode_t::ble_midi) {
+    sampler_audio_t::releaseUnusedSynthSustainCacheMemory();
+    espnow::init(1);
+  }
+#endif
   apply_external_input_mode();
   // Input routing is the final startup stage that can touch MIDI state.
   // Reassert every performance tone only after the Kit and route are stable.
@@ -40072,14 +40125,15 @@ static void init(void)
       kp::def::system::task_cpu_i2s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (loop_task_result != pdPASS) { loop_clock_task_handle = nullptr; }
-  printf("[KP:BOOT] fw=%s ver=%u.%u.%u role=sender\n",
+  printf("[KP:BOOT] fw=%s ver=%u.%u.%u role=sender bat=%u%% chg=%u dram_free=%u psram_free=%u\n",
          def::app::app_name,
          (unsigned)def::app::app_version_major,
          (unsigned)def::app::app_version_minor,
-         (unsigned)def::app::app_version_patch);
-  if (external_input_mode != external_input_mode_t::ble_midi) {
-    espnow::init(1);
-  }
+         (unsigned)def::app::app_version_patch,
+         (unsigned)kp::system_registry->runtime_info.getBatteryLevel(),
+         (unsigned)(kp::system_registry->runtime_info.getBatteryCharging() ? 1u : 0u),
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 #endif
 }
 
