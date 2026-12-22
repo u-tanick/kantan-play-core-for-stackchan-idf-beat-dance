@@ -428,8 +428,10 @@ static output_stream_capture_t output_stream_capture;
 
 static inline uint32_t pitch_step_fp(uint32_t base_step, uint8_t voice_target)
 {
-  if (!fx[0].active || fx_speed_ratio_q8 == 256
-   || (active_fx_target_mask & voice_target) == 0) { return base_step; }
+  (void)voice_target;
+  // Master turntable speed scales every active PCM voice (Beat + Parts)
+  // uniformly so drums, Audio Beat, Sampler pads and PCM synths stay phase-locked.
+  if (!fx[0].active || fx_speed_ratio_q8 == 256) { return base_step; }
   return (uint32_t)(((uint64_t)base_step * fx_speed_ratio_q8) >> 8);
 }
 

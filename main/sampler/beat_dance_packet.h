@@ -70,7 +70,7 @@ typedef enum {
     BEAT_LED_BREATH           = 4, // Gentle breath
 } beat_led_pattern_t;
 
-// Phase 2 reserved FX kinds (carried in part_id when event_type == BEAT_EVENT_FX)
+// Phase 2+ FX kinds (carried in part_id when event_type == BEAT_EVENT_FX)
 typedef enum {
     BEAT_FX_NONE              = 0,
     BEAT_FX_SCRATCH           = 1, // Right-side lever DJ scratch
@@ -78,6 +78,7 @@ typedef enum {
     BEAT_FX_FILTER            = 3,
     BEAT_FX_CRUSHER           = 4,
     BEAT_FX_REPEAT            = 5,
+    BEAT_FX_SPEED             = 6, // Step 2: Master turntable speed/pitch (vel: 128=1.00x, >128=up, <128=down)
 } beat_fx_kind_t;
 
 // Bitfield helpers for key_mood byte:

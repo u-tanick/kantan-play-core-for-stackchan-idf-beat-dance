@@ -39,6 +39,10 @@ void enqueueDrumPadHit(uint8_t pad, uint8_t velocity, uint16_t bpm_x10,
 void enqueueSamplerPadHit(uint8_t pad, const char* slot_name, uint8_t velocity,
                           uint16_t bpm_x10, uint8_t flags, uint8_t target_id = 0);
 
+// Step 0: Chord / Bass / Melody pad hit hook (GM and PCM/.ktsynth paths)
+void enqueueSynthPadHit(uint8_t part_id, uint8_t pad, uint8_t note, uint8_t velocity,
+                        uint16_t bpm_x10, uint8_t flags, uint8_t target_id = 0);
+
 void enqueueTick(uint8_t step_phase, uint16_t bpm_x10, uint8_t key_mood,
                  uint8_t flags, uint8_t target_id = 0);
 

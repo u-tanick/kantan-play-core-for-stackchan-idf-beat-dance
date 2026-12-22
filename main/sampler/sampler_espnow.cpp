@@ -39,6 +39,9 @@ static bool s_last_scratch_active = false;
 static uint8_t s_last_scratch_val = 128;
 static uint32_t s_last_gater_param_tx_ms = 0;
 static bool s_last_gater_active = false;
+static uint32_t s_last_speed_tx_ms = 0;
+static bool s_last_speed_active = false;
+static uint8_t s_last_speed_val = 128;
 static uint32_t s_tx_ok_count = 0;
 static uint32_t s_tx_fail_count = 0;
 
@@ -383,6 +386,27 @@ void enqueueSamplerPadHit(uint8_t pad, const char* slot_name, uint8_t velocity,
   enqueue_raw(pkt);
 }
 
+void enqueueSynthPadHit(uint8_t part_id, uint8_t pad, uint8_t note, uint8_t velocity,
+                        uint16_t bpm_x10, uint8_t flags, uint8_t target_id)
+{
+  if (!s_ready) return;
+  beat_dance_packet_t pkt = {};
+  pkt.target_id = target_id;
+  pkt.event_type = BEAT_EVENT_PAD_HIT;
+  pkt.part_id = part_id;
+  pkt.note_number = note;
+  pkt.velocity = velocity > 127 ? 127 : (velocity == 0 ? 100 : velocity);
+  pkt.motion_id = (part_id == BEAT_PART_BASS)  ? BEAT_MOTION_BOUNCE
+                : (part_id == BEAT_PART_CHORD) ? BEAT_MOTION_SWING
+                                               : BEAT_MOTION_NOD;
+  pkt.bpm_x10 = bpm_x10;
+  pkt.led_pattern = BEAT_LED_FLASH_COLOR;
+  pkt.led_color_idx = pad % 6;
+  pkt.flags = flags;
+  pkt.extra = pad;
+  enqueue_raw(pkt);
+}
+
 void enqueueTick(uint8_t step_phase, uint16_t bpm_x10, uint8_t key_mood,
                  uint8_t flags, uint8_t target_id)
 {
@@ -434,6 +458,17 @@ void enqueueFx(uint8_t fx_kind, bool active, uint8_t value,
     }
     s_last_gater_param_tx_ms = now;
     s_last_gater_active = active;
+  } else if (fx_kind == BEAT_FX_SPEED) {
+    const bool state_edge = (active != s_last_speed_active);
+    const bool dir_flip = active && s_last_speed_active &&
+                          ((value >= 128) != (s_last_speed_val >= 128));
+    // Rate-limit smooth speed ramps to ~22 Hz (45ms), always passing edges & 1.00x return
+    if (!state_edge && !dir_flip && (uint32_t)(now - s_last_speed_tx_ms) < 45u) {
+      return;
+    }
+    s_last_speed_tx_ms = now;
+    s_last_speed_active = active;
+    s_last_speed_val = value;
   }
 #endif
   beat_dance_packet_t pkt = {};

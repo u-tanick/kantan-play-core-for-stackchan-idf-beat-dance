@@ -1820,6 +1820,29 @@ static constexpr uint32_t background_resync_tolerance_ms = 8;
 // voice keeps advancing underneath, so release can crossfade straight home.
 static volatile bool master_scratch_active = false;
 static bool espnow_gater_active = false;
+// Step 2: Master Turntable Speed/Pitch control on top-right lever (KNOB_L/KNOB_R/KNOB_K)
+static constexpr uint16_t master_speed_min_q8 = 160;        // ~0.625x safe floor
+static constexpr uint16_t master_speed_max_q8 = 360;        // ~1.406x safe ceiling
+static constexpr uint16_t master_speed_momentary_up_q8 = 333;   // ~1.30x
+static constexpr uint16_t master_speed_momentary_down_q8 = 179; // ~0.70x
+static constexpr uint16_t master_speed_latched_min_q8 = 179;    // ~0.70x
+static constexpr uint16_t master_speed_latched_max_q8 = 346;    // ~1.35x
+static constexpr int32_t  master_speed_latched_step_q8 = 13;    // ~5% per click
+static constexpr uint32_t knob_k_long_press_ms = 500;
+static volatile bool lever_master_speed_enabled = true;
+static volatile bool lever_speed_latched_mode = false;
+static bool lever_speed_up_held = false;
+static bool lever_speed_down_held = false;
+static bool knob_k_held = false;
+static bool knob_k_long_fired = false;
+static uint32_t knob_k_press_msec = 0;
+static volatile uint16_t master_speed_target_q8 = 256;
+static volatile uint16_t master_speed_current_q8 = 256;
+static uint32_t master_speed_last_tick_msec = 0;
+static int32_t master_speed_loop_frac_q8 = 0;
+static uint32_t master_speed_last_sam_msec = 0;
+static bool master_speed_sam_range_wide = false;
+static bool master_speed_espnow_active = false;
 enum class master_scratch_phase_t : uint8_t { idle, outward, returning, neutral };
 static master_scratch_phase_t master_scratch_phase = master_scratch_phase_t::idle;
 static uint32_t master_scratch_neutral_until_msec = 0;
@@ -2518,6 +2541,11 @@ static void move_performance_page(int direction);
 static uint32_t fx_delay_frames(void);
 static void set_master_scratch_lever(int8_t direction, bool pressed);
 static void service_master_scratch(uint32_t now);
+static void service_master_speed_loop(uint32_t now);
+static void service_master_speed_ui(uint32_t now);
+static void reset_master_speed(bool reset_latch = false);
+static uint16_t beat_dance_bpm_x10(void);
+static uint8_t beat_dance_flags(bool live_hit);
 static uint32_t background_expected_frame(uint32_t loop_pos_ms, uint32_t frames);
 static void fx_set_active(uint8_t index, bool active);
 static void fx_pad_press(int pad);
@@ -4392,19 +4420,27 @@ static bool play_sample_sustain_voice(int pad, bool auto_release)
   if (started) {
     sampler_audio_t::setVoicePitchScaleQ12((uint8_t)pad,
                                             sample_synth_pitch_scale_q12(slot));
+    espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
+                                 beat_dance_bpm_x10(),
+                                 beat_dance_flags(sample_voice_live[pad]));
   }
   return started;
 }
 
 static uint16_t beat_dance_bpm_x10(void)
 {
+  uint16_t base = 1200u;
   if (beat_tempo_bpm_x2 > 0) {
-    return (uint16_t)(beat_tempo_bpm_x2 * 5u);
+    base = (uint16_t)(beat_tempo_bpm_x2 * 5u);
+  } else if (loop_length_fixed && loop_length_msec > 0) {
+    base = (uint16_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
   }
-  if (loop_length_fixed && loop_length_msec > 0) {
-    return (uint16_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
+  const uint16_t spd = master_speed_current_q8;
+  if (spd != 256u) {
+    const uint32_t scaled = ((uint32_t)base * spd + 128u) >> 8;
+    return (uint16_t)std::clamp<uint32_t>(scaled, 400u, 2400u);
   }
-  return 1200u;
+  return base;
 }
 
 static uint8_t beat_dance_key_mood(void)
@@ -4437,10 +4473,10 @@ static void play_sample_once(int pad, uint32_t source_offset_frames = 0,
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   auto& slot = sampler_pool_t::slot[pad];
   if (!slot.isValid() || slot.playFrames() == 0) { return; }
+  if (source_offset_frames == 0 && play_sample_sustain_voice(pad, !slot.hold_enabled)) { return; }
   espnow::enqueueSamplerPadHit((uint8_t)pad, slot.name, 110,
                                beat_dance_bpm_x10(),
                                beat_dance_flags(sample_voice_live[pad]));
-  if (source_offset_frames == 0 && play_sample_sustain_voice(pad, !slot.hold_enabled)) { return; }
   choke_other_sample_pads(pad, allow_chop_overlap);
   source_offset_frames = std::min<uint32_t>(source_offset_frames, slot.playFrames() - 1);
   uint32_t edge_fade_in_end = 0;
@@ -24863,6 +24899,11 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   state.live = live_performance;
   state.note_count = note_count;
   const uint8_t volume = page_settings(page).volume;
+  const uint8_t bd_part = (page == performance_page_t::chord) ? BEAT_PART_CHORD
+                        : (page == performance_page_t::bass)  ? BEAT_PART_BASS
+                                                              : BEAT_PART_MELODY;
+  const uint8_t bd_vel = (uint8_t)std::clamp<int>(
+    (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 115)) / 100, 1, 127);
   if (page_settings(page).source == synth_tone_source_t::general_midi) {
     state.midi = true;
     uint8_t channel = page_midi_channel(page);
@@ -24873,6 +24914,9 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       state.voices[i] = 0xFF;
       send_sam_midi(kp::def::midi::note_on | channel, notes[i], output_velocity);
     }
+    espnow::enqueueSynthPadHit(bd_part, pad, notes[0], bd_vel,
+                               beat_dance_bpm_x10(),
+                               beat_dance_flags(live_performance));
     return;
   }
 
@@ -24958,6 +25002,9 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       sampler_audio_t::stop(synth_layer2_voice_base + voice);
     }
   }
+  espnow::enqueueSynthPadHit(bd_part, pad, notes[0], bd_vel,
+                             beat_dance_bpm_x10(),
+                             beat_dance_flags(live_performance));
 }
 
 static bool touch_play_supported_page(void)
@@ -27189,6 +27236,7 @@ static void stop_all_audio(void)
   }
   loop_live_release_pending_mask = 0;
   clear_synth_runtime();
+  reset_master_speed(true);
   reset_page_pitch_bend(performance_page_t::melody, true);
   reset_page_pitch_bend(performance_page_t::bass, true);
   std::fill(pitch_bend_record_layer,
@@ -29963,6 +30011,148 @@ static void service_master_scratch(uint32_t now)
   }
 }
 
+static void apply_master_speed_sam_pitch(uint16_t ratio_q8, bool force)
+{
+  const uint32_t now = M5.millis();
+  if (!force && (uint32_t)(now - master_speed_last_sam_msec) < 16u) { return; }
+  master_speed_last_sam_msec = now;
+
+  if (ratio_q8 == 256u) {
+    if (master_speed_sam_range_wide) {
+      master_speed_sam_range_wide = false;
+      apply_sam_pitch_bend_range(performance_page_t::melody);
+      apply_sam_pitch_bend_range(performance_page_t::bass);
+      send_sam_pitch_bend_range(page_midi_channel(performance_page_t::chord), 2);
+      apply_page_pitch_bend(performance_page_t::melody);
+      apply_page_pitch_bend(performance_page_t::bass);
+      if (page_settings(performance_page_t::chord).source == synth_tone_source_t::general_midi) {
+        send_sam_midi((uint8_t)kp::def::midi::pitch_bend | page_midi_channel(performance_page_t::chord), 0, 64);
+      }
+    }
+    return;
+  }
+
+  if (!master_speed_sam_range_wide) {
+    master_speed_sam_range_wide = true;
+    for (performance_page_t p : { performance_page_t::melody,
+                                  performance_page_t::chord,
+                                  performance_page_t::bass }) {
+      if (page_settings(p).source == synth_tone_source_t::general_midi) {
+        send_sam_pitch_bend_range(page_midi_channel(p), 12);
+      }
+    }
+  }
+
+  const float speed_semitones = 12.0f * log2f((float)ratio_q8 / 256.0f);
+  for (performance_page_t p : { performance_page_t::melody,
+                                performance_page_t::chord,
+                                performance_page_t::bass }) {
+    if (page_settings(p).source != synth_tone_source_t::general_midi) { continue; }
+    float extra_semitones = 0.0f;
+    if (p == performance_page_t::melody || p == performance_page_t::bass) {
+      const auto& bend = page_pitch_bend[(uint8_t)p];
+      const float page_range = page_settings(p).pitch_bend_range == pitch_bend_range_t::octave
+        ? 12.0f : 1.0f;
+      extra_semitones = ((float)bend.current_q12 / 4096.0f) * page_range;
+    }
+    const float total_st = std::clamp<float>(speed_semitones + extra_semitones, -12.0f, 12.0f);
+    const int32_t wheel = (int32_t)lroundf((total_st / 12.0f) * 8192.0f);
+    const uint16_t val = (uint16_t)std::clamp<int32_t>(8192 + wheel, 0, 16383);
+    send_sam_midi((uint8_t)kp::def::midi::pitch_bend | page_midi_channel(p),
+                  val & 0x7F, val >> 7);
+  }
+}
+
+static void reset_master_speed(bool reset_latch)
+{
+  lever_speed_up_held = false;
+  lever_speed_down_held = false;
+  if (reset_latch || !lever_speed_latched_mode) {
+    master_speed_target_q8 = 256u;
+  }
+  master_speed_current_q8 = 256u;
+  master_speed_loop_frac_q8 = 0;
+  sampler_audio_t::setFxSpeedRatioQ8(256u);
+  sampler_audio_t::setFxActive(0, false);
+  apply_master_speed_sam_pitch(256u, true);
+  if (master_speed_espnow_active) {
+    master_speed_espnow_active = false;
+    espnow::enqueueFx(BEAT_FX_SPEED, false, 128u, beat_dance_bpm_x10(),
+                      beat_dance_flags(false));
+  }
+}
+
+static void service_master_speed_loop(uint32_t now)
+{
+  uint32_t dt = master_speed_last_tick_msec ? (now - master_speed_last_tick_msec) : 0u;
+  master_speed_last_tick_msec = now;
+  if (dt > 25u) { dt = 25u; }
+
+  const uint16_t target = std::clamp<uint16_t>(
+    (uint16_t)master_speed_target_q8, master_speed_min_q8, master_speed_max_q8);
+  uint16_t cur = master_speed_current_q8;
+
+  if (cur != target && dt > 0u) {
+    // Turntable platter slew: ~140ms to bend out, snappier ~90ms snap-back to 1.00x
+    const bool returning = (target == 256u);
+    const uint16_t step = (uint16_t)std::max<uint32_t>(
+      1u, (dt * (returning ? 9u : 6u)) / 10u);
+    if (cur < target) {
+      cur = (uint16_t)std::min<uint32_t>(target, (uint32_t)cur + step);
+    } else {
+      cur = (uint16_t)((cur > step && cur - step > target) ? cur - step : target);
+    }
+    master_speed_current_q8 = cur;
+    sampler_audio_t::setFxActive(0, cur != 256u);
+    sampler_audio_t::setFxSpeedRatioQ8(cur);
+    apply_master_speed_sam_pitch(cur, cur == 256u);
+
+    const bool active = (cur != 256u);
+    const uint8_t enc = (uint8_t)std::clamp<int>(cur >> 1, 64, 255);
+    if (active || master_speed_espnow_active) {
+      master_speed_espnow_active = active;
+      espnow::enqueueFx(BEAT_FX_SPEED, active, enc, beat_dance_bpm_x10(),
+                        beat_dance_flags(active));
+    }
+  } else if (cur != 256u) {
+    // Keep periodic ~22 Hz refresh (rate-limited inside enqueueFx) so Stack-chan
+    // maintains SPEED UP! / SLOW... choreography during sustained holds/latches.
+    const uint8_t enc = (uint8_t)std::clamp<int>(cur >> 1, 64, 255);
+    espnow::enqueueFx(BEAT_FX_SPEED, true, enc, beat_dance_bpm_x10(),
+                      beat_dance_flags(true));
+  }
+
+  // Non-destructive 16.16/Q8 virtual clock scaling: shifts loop_start_msec by
+  // (real_dt - virtual_dt) without ever mutating loop_events or Undo history.
+  if (cur != 256u && dt > 0u && loop_playing && loop_length_fixed
+   && loop_length_msec > 0u && !music_loop_sync_active) {
+    master_speed_loop_frac_q8 += (int32_t)dt * (256 - (int32_t)cur);
+    const int32_t shift_ms = master_speed_loop_frac_q8 / 256;
+    if (shift_ms != 0) {
+      master_speed_loop_frac_q8 -= shift_ms * 256;
+      loop_start_msec += (uint32_t)shift_ms;
+    }
+  } else if (cur == 256u) {
+    master_speed_loop_frac_q8 = 0;
+  }
+}
+
+static void service_master_speed_ui(uint32_t now)
+{
+  if (knob_k_held && !knob_k_long_fired
+   && (uint32_t)(now - knob_k_press_msec) >= knob_k_long_press_ms) {
+    knob_k_long_fired = true;
+    const bool next_latched = !lever_speed_latched_mode;
+    lever_speed_latched_mode = next_latched;
+    lever_master_speed_enabled = true;
+    if (!next_latched && !lever_speed_up_held && !lever_speed_down_held) {
+      master_speed_target_q8 = 256u;
+    }
+    show_status_message(next_latched ? "SPEED: LATCHED" : "SPEED: MOMENTARY", 1200, false);
+    printf("[KP:SPEED] mode=%s\n", next_latched ? "LATCHED" : "MOMENTARY");
+  }
+}
+
 static void set_mode(sampler_mode_t mode) {
   if (current_page == performance_page_t::music
    && mode != sampler_mode_t::mode_play
@@ -30800,6 +30990,7 @@ static void service_part_pattern(performance_page_t page, uint32_t now, uint32_t
 
 static void service_loop(uint32_t now)
 {
+  service_master_speed_loop(now);
   service_live_min_gate_releases(now);
   service_page_pitch_bends(now);
   service_pad_repeat(now);
@@ -30838,7 +31029,8 @@ static void service_loop(uint32_t now)
   }
   refresh_loop_playback_events();
   service_soft_snap_live(now, loop_prev_pos_ms, pos);
-  if (loop_wrapped && audio_beat.isValid()) {
+  if (loop_wrapped && audio_beat.isValid()
+   && master_speed_current_q8 == master_speed_target_q8) {
     resync_audio_beat_at_cycle_head(pos);
   }
   if (loop_length_fixed && loop_length_msec > 0) {
@@ -31595,6 +31787,35 @@ static void handle_performance_lever_control(uint32_t mask, bool pressed)
     }
     return;
   }
+  if (lever_master_speed_enabled) {
+    if (down) { lever_speed_down_held = pressed; }
+    else { lever_speed_up_held = pressed; }
+    if (lever_speed_latched_mode) {
+      if (pressed) {
+        int32_t next = (int32_t)master_speed_target_q8
+                     + (down ? -master_speed_latched_step_q8 : master_speed_latched_step_q8);
+        if (std::abs(next - 256) <= (master_speed_latched_step_q8 / 2)) { next = 256; }
+        master_speed_target_q8 = (uint16_t)std::clamp<int32_t>(
+          next, master_speed_latched_min_q8, master_speed_latched_max_q8);
+        char msg[24];
+        snprintf(msg, sizeof(msg), "SPEED %u%%",
+                 (unsigned)(((uint32_t)master_speed_target_q8 * 100u + 128u) >> 8));
+        show_status_message(msg, 850, false);
+        printf("[KP:SPEED] latched=%u%% (q8=%u)\n",
+               (unsigned)(((uint32_t)master_speed_target_q8 * 100u + 128u) >> 8),
+               (unsigned)master_speed_target_q8);
+      }
+    } else {
+      if (lever_speed_up_held && !lever_speed_down_held) {
+        master_speed_target_q8 = master_speed_momentary_up_q8;
+      } else if (lever_speed_down_held && !lever_speed_up_held) {
+        master_speed_target_q8 = master_speed_momentary_down_q8;
+      } else {
+        master_speed_target_q8 = 256u;
+      }
+    }
+    return;
+  }
   if (current_page == performance_page_t::melody
    || current_page == performance_page_t::bass) {
     set_page_pitch_bend_lever(down, pressed);
@@ -31801,6 +32022,33 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
   }
   if ((released_edge & bb::KNOB_R) && !(assigned_local_control_mask & bb::KNOB_R)) {
     handle_performance_lever_control(bb::KNOB_R, false);
+  }
+  if ((pressed_edge & bb::KNOB_K) && !(assigned_local_control_mask & bb::KNOB_K)) {
+    knob_k_held = true;
+    knob_k_long_fired = false;
+    knob_k_press_msec = event_msec;
+  }
+  if ((released_edge & bb::KNOB_K) && !(assigned_local_control_mask & bb::KNOB_K)) {
+    const bool was_held = knob_k_held;
+    const bool was_long = knob_k_long_fired;
+    knob_k_held = false;
+    knob_k_long_fired = false;
+    if (was_held && !was_long) {
+      if (master_speed_target_q8 != 256u || master_speed_current_q8 != 256u) {
+        lever_speed_up_held = false;
+        lever_speed_down_held = false;
+        master_speed_target_q8 = 256u;
+        show_status_message("SPEED: 100%", 900, false);
+        printf("[KP:SPEED] reset -> 100%%\n");
+      } else {
+        const bool next_speed = !lever_master_speed_enabled;
+        lever_master_speed_enabled = next_speed;
+        lever_speed_up_held = false;
+        lever_speed_down_held = false;
+        show_status_message(next_speed ? "LEVER: SPEED" : "LEVER: ORIGINAL", 1200, false);
+        printf("[KP:SPEED] lever=%s\n", next_speed ? "SPEED" : "ORIGINAL");
+      }
+    }
   }
 
   // メイン15ボタン (Pad 4x3 + Fn列)
@@ -39516,6 +39764,7 @@ static void update(void)
   service_touch_play(msec);
   service_fx_mixer_motion(msec);
   service_master_scratch(msec);
+  service_master_speed_ui(msec);
   service_menu_feedback(msec);
   service_tap_tempo(msec);
   service_pending_synth_sound_swing(msec);
