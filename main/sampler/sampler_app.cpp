@@ -1794,13 +1794,13 @@ struct acid_rhythm_state_t {
 static acid_rhythm_state_t acid_rhythm;
 
 // Built-in 16th-note Pure TR-909 Live Groove Matrix state (FREE:OFF = Matrix, FREE:ON = 12-Pad One-Shot)
-//   Top Row    (pads 0..3): Instant one-shot 909 punches (Crash + Banzai, Ride, Clap, Dist Kick)
+//   Top Row    (pads 0..3): Hold-to-play 909 Builds/Rolls (Crash Hold, Ride Build, Clap Roll, D.Kick Roll)
 //   Middle Row (pads 4..7): Hold-to-play 909 Drum Fills (Snare Roll, Tom Fill, Ride Drive, Rim Break)
 //   Bottom Row (pads 8..11): 3 Groove Toggles (2&4 Snare/Clap, Offbeat OHH, 16th CHH) + Pad 11 ALL MUTE / RESTORE
 struct tr909_rhythm_state_t {
   uint8_t groove_mask = 0;   // bits 0..2: Bottom row pads 8..10 (2&4 Snare/Clap, Offbeat OHH, 16th CHH)
   uint8_t saved_mask = 0;    // bits 0..2: Bottom-right Pad 11 memory for ALL MUTE <-> RESTORE
-  uint8_t fill_mask = 0;     // bits 0..3: Middle row pads 4..7 (Snare Roll, Tom Fill, Ride Drive, Rim Break)
+  uint8_t fill_mask = 0;     // bits 0..3: Mid pads 4..7; bits 4..7: Top pads 0..3 (all hold-to-play fills/builds)
   uint32_t start_msec = 0;
   int32_t last_step = -1;
   uint8_t fill_step = 0;
@@ -3324,6 +3324,7 @@ static const sample_slot_t& edit_sample_slot_const(void)
 
 static bool pad_highlighted(int pad) {
   if (current_page == performance_page_t::tr909 && !tr909_free) {
+    if (pad >= 0 && pad < 4 && ((tr909_rhythm.fill_mask & (1u << (pad + 4))) != 0)) { return true; }
     if (pad >= 4 && pad < 8 && ((tr909_rhythm.fill_mask & (1u << (pad - 4))) != 0)) { return true; }
     if (pad >= 8 && pad < 11 && ((tr909_rhythm.groove_mask & (1u << (pad - 8))) != 0)) { return true; }
     if (pad == 11 && (tr909_rhythm.groove_mask != 0 || tr909_rhythm.saved_mask != 0)) { return true; }
@@ -7892,7 +7893,7 @@ static void draw_wave(void) {
       snprintf(lines[line_count++], sizeof(lines[0]),
         part_in_free_play(performance_page_t::tr909)
           ? "Fn3:LIVE MATRIX  SIDE:Beat"
-          : "Top:Hit Mid:Fill Bot:Tgl/Mt");
+          : "Top/Mid:HoldFill Bot:Tgl/Mt");
     } else if (current_page == performance_page_t::tb303) {
       title = "TB-303";
       snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %u/5 %s%s",
@@ -8489,9 +8490,10 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     if (pad == 11) {
       background = (tr909_rhythm.groove_mask != 0 || tr909_rhythm.saved_mask != 0) ? c.bg_hi : c.bg;
     } else {
+      const bool top_on = (pad < 4 && ((tr909_rhythm.fill_mask & (1u << (pad + 4))) != 0));
       const bool mid_on = (pad >= 4 && pad < 8 && ((tr909_rhythm.fill_mask & (1u << (pad - 4))) != 0));
       const bool bot_on = (pad >= 8 && pad < 11 && ((tr909_rhythm.groove_mask & (1u << (pad - 8))) != 0));
-      if (mid_on || bot_on) { background = c.bg_hi; }
+      if (top_on || mid_on || bot_on) { background = c.bg_hi; }
     }
   } else if (current_page == performance_page_t::tb303) {
     if (pad == 11) {
@@ -8924,11 +8926,12 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
           "2&4",   "OFF",   "16th",
         };
         static constexpr const char* line2[11] = {
-          "HIT",   "HIT",   "HIT",   "HIT",
+          "HOLD",  "BUILD", "ROLL",  "ROLL",
           "ROLL",  "FILL",  "DRIVE", "BREAK",
           "SNR/CLP","OHH",  "CHH",
         };
-        const bool lit = (pad >= 4 && pad < 8 && ((tr909_rhythm.fill_mask & (1u << (pad - 4))) != 0))
+        const bool lit = (pad < 4 && ((tr909_rhythm.fill_mask & (1u << (pad + 4))) != 0))
+                      || (pad >= 4 && pad < 8 && ((tr909_rhythm.fill_mask & (1u << (pad - 4))) != 0))
                       || (pad >= 8 && pad < 11 && ((tr909_rhythm.groove_mask & (1u << (pad - 8))) != 0));
         d.setTextColor(lit ? 0x08080Cu : 0xFFFFFFu, background);
         d.drawString(line1[pad], x + pad_w / 2, y + 14);
@@ -29666,25 +29669,13 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
   }
   if (current_page == performance_page_t::tr909 && !tr909_free) {
     // Pure TR-909 12-Button Live Groove Matrix:
-    //   Top Row    (pads 0..3): Instant one-shot 909 punches (Crash + Banzai, Ride, Clap, Dist Kick)
+    //   Top Row    (pads 0..3): Hold-to-play 909 Builds/Rolls (Crash Hold, Ride Build, Clap Roll, D.Kick Roll)
     //   Middle Row (pads 4..7): Hold-to-play 909 Drum Fills (Snare Roll, Tom Fill, Ride Drive, Rim Break)
     //   Bottom Row (pads 8..10): 3 shifted Groove Toggles (2&4 Snare/Clap, Offbeat OHH, 16th CHH)
     //   Bottom-Right (pad 11):  Memory-backed ALL MUTE <-> DROP! RESTORE (exact TB-303 style)
     const uint32_t now = performance_event_time();
-    if (pad < 4) {
-      static constexpr uint8_t top_sound_pad[4] = { 0, 2, 11, 4 }; // Crash, Ride, Clap, Dist Kick
-      const uint8_t snd = top_sound_pad[pad];
-      trigger_tr909_pad(snd, true, velocity);
-      if (pad == 0) {
-        // Crash impact: send Crash Banzai cue (note 9) to Stack-chan
-        espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
-                                   beat_dance_bpm_x10(), beat_dance_flags(true));
-      }
-      request_pad_draw(pad);
-      return;
-    }
     if (pad < 8) {
-      const uint8_t bit = (uint8_t)(1u << (pad - 4));
+      const uint8_t bit = (pad < 4) ? (uint8_t)(1u << (pad + 4)) : (uint8_t)(1u << (pad - 4));
       const bool was_any = any_90s_engine_running();
       if (tr909_rhythm.groove_mask == 0 && tr909_rhythm.fill_mask == 0) {
         tr909_rhythm.start_msec = now;
@@ -29696,6 +29687,11 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       }
       if (tr909_rhythm.fill_mask == 0) { tr909_rhythm.fill_step = 0; }
       tr909_rhythm.fill_mask |= bit;
+      if (pad == 0) {
+        // Crash Hold onset: immediate Crash impact + Stack-chan Crash Banzai cue (note 9)
+        espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
+                                   beat_dance_bpm_x10(), beat_dance_flags(true));
+      }
       service_tr909_rhythm(now);
       request_pad_draw(pad);
       update_all_leds();
@@ -30092,8 +30088,8 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
 static void performance_pad_release(int pad)
 {
   if (current_page == performance_page_t::tr909 && !tr909_free) {
-    if (pad >= 4 && pad < 8) {
-      const uint8_t bit = (uint8_t)(1u << (pad - 4));
+    if (pad >= 0 && pad < 8) {
+      const uint8_t bit = (pad < 4) ? (uint8_t)(1u << (pad + 4)) : (uint8_t)(1u << (pad - 4));
       if (tr909_rhythm.fill_mask & bit) {
         tr909_rhythm.fill_mask &= (uint8_t)~bit;
         if (tr909_rhythm.fill_mask == 0) { tr909_rhythm.fill_step = 0; }
@@ -32768,11 +32764,45 @@ static void service_tr909_rhythm(uint32_t now)
     }
   };
 
-  // Middle Row held 909 Drum Fills (auto-return to foundation groove immediately on release)
+  // Top & Middle Row held 909 Builds/Rolls/Fills (auto-return cleanly to Bottom Row toggles on release!)
   const uint8_t fmask = tr909_rhythm.fill_mask;
   if (fmask != 0) {
     const uint8_t fs = tr909_rhythm.fill_step & 15u;
     const bool first_fill_hit = (tr909_rhythm.fill_step == 0u);
+    // Top Row (pads 0..3 -> fill_mask bits 4..7):
+    if (fmask & 0x10u) {
+      // Pad 0: CRASH HOLD (immediate Crash on press + rhythmic 4th/8th Crash accents while held)
+      if ((fs & 3u) == 0u || fs == 14u) {
+        emit_909(0, first_fill_hit && fs == 0u, (fs == 0u || fs == 14u) ? 127u : 112u);
+      }
+    }
+    if (fmask & 0x20u) {
+      // Pad 1: RIDE BUILD (driving offbeat/8th -> accelerating 16th 909 Ride cymbal build while held)
+      if (fs < 8u) {
+        if ((fs & 1u) == 0u) { emit_909(2, first_fill_hit, (uint8_t)(98u + fs * 3u)); }
+      } else {
+        emit_909(2, false, (uint8_t)std::min<uint32_t>(127u, 100u + (fs - 8u) * 4u));
+      }
+    }
+    if (fmask & 0x40u) {
+      // Pad 2: CLAP ROLL (classic house/techno 8th -> 16th 909 Hand Clap buildup roll while held)
+      if (fs < 8u) {
+        if ((fs & 1u) == 0u) { emit_909(11, first_fill_hit, (uint8_t)(98u + fs * 3u)); }
+      } else {
+        emit_909(11, false, (uint8_t)std::min<uint32_t>(127u, 102u + (fs - 8u) * 4u));
+      }
+    }
+    if (fmask & 0x80u) {
+      // Pad 3: D.KICK ROLL (heavy Chemical Brothers 4th -> 8th -> 16th distorted 909 Kick pre-drop buildup)
+      if (fs < 4u) {
+        if (fs == 0u) { emit_909(4, first_fill_hit, 126u); }
+      } else if (fs < 8u) {
+        if ((fs & 1u) == 0u) { emit_909(4, false, 122u); }
+      } else {
+        emit_909(4, false, (uint8_t)std::min<uint32_t>(127u, 108u + (fs - 8u) * 3u));
+      }
+    }
+    // Middle Row (pads 4..7 -> fill_mask bits 0..3):
     if (fmask & 1u) {
       // Col 0: SNARE ROLL (8ths on steps 0..7 -> building 16ths on steps 8..15)
       if (fs < 8u) {
@@ -32813,10 +32843,11 @@ static void service_tr909_rhythm(uint32_t now)
   // Bottom Row shifted 3 Groove Toggles (pads 8..10; automated playback: live_hit = false for Stack-chan Play groove)
   const uint8_t gmask = tr909_rhythm.groove_mask;
   const bool suppress_snare = (fmask & (1u | 2u)) != 0;
+  const bool suppress_clap = (fmask & 0x40u) != 0;
   if ((gmask & 1u) && !suppress_snare && (step16 == 4u || step16 == 12u)) {
     // Col 0 (pad 8): 2&4 SNARE / CLAP
     emit_909(9, false, 124);
-    emit_909(11, false, 76);
+    if (!suppress_clap) { emit_909(11, false, 76); }
   }
   if ((gmask & 2u) && (step16 & 3u) == 2u) {
     // Col 1 (pad 9): OFFBEAT OHH
