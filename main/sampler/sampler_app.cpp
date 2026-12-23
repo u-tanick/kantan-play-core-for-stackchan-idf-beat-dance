@@ -39516,8 +39516,11 @@ static void load_tr808_kit_from_sd(void)
   }
   tr808_loaded_count = 0;
 
-  // Match native beat_pool_t linear -12 dBFS (8192 peak) normalization cleanly.
-  static constexpr uint32_t tr808_native_peak = 8192u;
+  // Gentle +3.7 dB (~1.55x) presence boost with smooth tanh soft-clip protection
+  // ONLY on EP/90s bottom-row TR-808 drum slots so 808 Kick/Snare/Clap/HH/Cowbell
+  // cut cleanly beneath layered Rhodes/M1/Juno/JD800 chords (TR-909/TB-303/EP untouched).
+  static constexpr float tr808_boosted_peak = 8192.0f * 1.58f;
+  static constexpr float tr808_soft_ceiling = 20000.0f;
   for (JsonObjectConst item : doc["pads"].as<JsonArrayConst>()) {
     const uint8_t pad = item["internalPad"] | 255u;
     const uint32_t asset_id = item["assetId"] | 0u;
@@ -39537,13 +39540,12 @@ static void load_tr808_kit_from_sd(void)
       if (mag > peak) { peak = mag; }
     }
     if (peak >= 256u) {
-      uint32_t gain_q16 = (uint32_t)(((uint64_t)tr808_native_peak << 16) / peak);
-      if (gain_q16 > (8u << 16)) { gain_q16 = 8u << 16; }
-      if (gain_q16 != (1u << 16)) {
-        for (uint32_t i = 0; i < asset->frames; ++i) {
-          const int32_t scaled = (int32_t)(((int64_t)pcm[i] * (int64_t)gain_q16) >> 16);
-          pcm[i] = (int16_t)std::clamp<int32_t>(scaled, -32767, 32767);
-        }
+      const float inv_peak = 1.0f / (float)peak;
+      const float drive = tr808_boosted_peak / tr808_soft_ceiling;
+      for (uint32_t i = 0; i < asset->frames; ++i) {
+        const float norm = (float)pcm[i] * inv_peak;
+        const float soft = tr808_soft_ceiling * tanhf(norm * drive);
+        pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(soft), -32767, 32767);
       }
     }
 
