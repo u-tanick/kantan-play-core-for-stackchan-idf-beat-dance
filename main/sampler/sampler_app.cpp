@@ -27827,8 +27827,8 @@ static void loop_toggle_play(void)
   const bool had_90s_toggles = any_90s_toggle_playing();
   if (loop_playing || had_90s_toggles) {
     // Fn1 Stop cleanly halts ALL active 90s toggled layers across pages (TR-909, TB-303, EP/90s).
-    stop_tr909_rhythm_state(true);
-    stop_tb303_looper_and_legato(true, false);
+    stop_tr909_rhythm_state(true, true);
+    stop_tb303_looper_and_legato(true, true);
     stop_ep90s_state(true);
     standalone_90s_clock_origin_msec = 0;
     standalone_90s_last_tick_step = -1;
@@ -28131,8 +28131,8 @@ static void stop_all_audio(void)
 {
   close_pattern_pads_now();
   reset_part_pattern_inputs();
-  stop_tr909_rhythm_state(true);
-  stop_tb303_looper_and_legato(true, false);
+  stop_tr909_rhythm_state(true, true);
+  stop_tb303_looper_and_legato(true, true);
   stop_ep90s_state(true);
   standalone_90s_clock_origin_msec = 0;
   standalone_90s_last_tick_step = -1;
@@ -29717,6 +29717,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       } else if (tr909_rhythm.saved_mask != 0) {
         const bool was_any = any_90s_engine_running();
         tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
+        tr909_rhythm.saved_mask = 0;
         if (!was_any && !loop_playing) {
           standalone_90s_clock_origin_msec = now;
           standalone_90s_last_tick_step = -1;
@@ -29740,13 +29741,10 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     const uint8_t bit = (uint8_t)(1u << (pad - 8));
     const bool was_any = any_90s_engine_running();
     const bool turning_on = (tr909_rhythm.groove_mask & bit) == 0;
-    const bool was_empty = (tr909_rhythm.groove_mask == 0);
     const bool was_idle = (tr909_rhythm.groove_mask == 0 && tr909_rhythm.fill_mask == 0);
     tr909_rhythm.groove_mask ^= bit;
+    tr909_rhythm.saved_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
     if (turning_on) {
-      if (was_empty && tr909_rhythm.saved_mask != 0) {
-        tr909_rhythm.saved_mask = 0; // Fresh live toggle transitions cleanly like TB-303
-      }
       if (!was_any && !loop_playing) {
         standalone_90s_clock_origin_msec = now;
         standalone_90s_last_tick_step = -1;
@@ -29789,6 +29787,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
         } else if (tb303_looper.saved_mask != 0) {
           const bool was_any = any_90s_engine_running();
           tb303_looper.active_mask = tb303_looper.saved_mask;
+          tb303_looper.saved_mask = 0;
           if (!was_any && !loop_playing) {
             standalone_90s_clock_origin_msec = now;
             standalone_90s_last_tick_step = -1;
@@ -29820,13 +29819,11 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const bool turning_on = (tb303_looper.active_mask & bit) == 0;
       const bool was_empty = (tb303_looper.active_mask == 0);
       tb303_looper.active_mask ^= bit;
+      tb303_looper.saved_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
       if (turning_on) {
         if (!was_any && !loop_playing) {
           standalone_90s_clock_origin_msec = now;
           standalone_90s_last_tick_step = -1;
-        }
-        if (was_empty && tb303_looper.saved_mask != 0) {
-          tb303_looper.saved_mask = 0; // Fresh live toggle clears previous mute-memory cleanly
         }
         tb303_looper.pad_variant[pad] = tb303_variant;
         if (was_empty) {
@@ -33532,8 +33529,8 @@ static void handle_fn_button(int fn, bool press)
       show_status_message(sampler_menu_is_japanese() ? "パターンなし" : "No pattern", 1000, false);
     } else if (press) {
       stop_acid_rhythm_state(true);
-      if (current_page == performance_page_t::tr909) { stop_tr909_rhythm_state(true); }
-      if (current_page == performance_page_t::tb303) { stop_tb303_looper_and_legato(true, false); }
+      if (current_page == performance_page_t::tr909) { stop_tr909_rhythm_state(true, true); }
+      if (current_page == performance_page_t::tb303) { stop_tb303_looper_and_legato(true, true); }
       if (current_page == performance_page_t::ep90s) { stop_ep90s_state(true); }
       if (!any_90s_engine_running()) {
         standalone_90s_clock_origin_msec = 0;
