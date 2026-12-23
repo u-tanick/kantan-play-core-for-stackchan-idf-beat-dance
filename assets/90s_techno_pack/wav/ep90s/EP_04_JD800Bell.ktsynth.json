@@ -1,0 +1,22 @@
+{
+  "name": "JD800 Bell",
+  "layers": [
+    {
+      "wav": "EP_04_JD800Bell.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 60,
+      "tuneCents": 0,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128,
+      "attackMs": 2,
+      "holdMs": 0,
+      "decayMs": 1450,
+      "sustainLevelQ15": 20500,
+      "releaseMs": 240,
+      "defaultGainQ8": 150
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "EP Rhodes",
+  "layers": [
+    {
+      "wav": "EP_01_Rhodes.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 60,
+      "tuneCents": 0,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128,
+      "attackMs": 1,
+      "holdMs": 0,
+      "decayMs": 1100,
+      "sustainLevelQ15": 15000,
+      "releaseMs": 160,
+      "defaultGainQ8": 92
+    }
+  ]
+}

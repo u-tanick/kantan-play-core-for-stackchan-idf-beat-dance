@@ -1,0 +1,22 @@
+{
+  "name": "Juno Brass",
+  "layers": [
+    {
+      "wav": "EP_03_JunoBrass.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 60,
+      "tuneCents": 0,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128,
+      "attackMs": 6,
+      "holdMs": 0,
+      "decayMs": 1300,
+      "sustainLevelQ15": 22000,
+      "releaseMs": 180,
+      "defaultGainQ8": 156
+    }
+  ]
+}

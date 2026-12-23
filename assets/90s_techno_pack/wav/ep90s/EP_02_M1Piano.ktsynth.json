@@ -1,0 +1,22 @@
+{
+  "name": "M1 Piano",
+  "layers": [
+    {
+      "wav": "EP_02_M1Piano.wav",
+      "startFrame": 0,
+      "endFrame": 20480,
+      "sustainMode": "loop",
+      "rootNote": 60,
+      "tuneCents": 0,
+      "loopStartFrame": 18523,
+      "loopEndFrame": 20480,
+      "loopCrossfadeFrames": 128,
+      "attackMs": 0,
+      "holdMs": 0,
+      "decayMs": 780,
+      "sustainLevelQ15": 11500,
+      "releaseMs": 110,
+      "defaultGainQ8": 165
+    }
+  ]
+}
