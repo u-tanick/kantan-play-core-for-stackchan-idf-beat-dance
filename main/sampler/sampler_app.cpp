@@ -32489,7 +32489,7 @@ static void service_ep90s_rhythm(uint32_t now)
       if ((step16 & 3u) == 2u) {
         trigger_tr808_pad(3, false, 127u); // 808 OHH on offbeats
       } else {
-        static constexpr uint8_t hh_vel[4] = { 127, 108, 122, 112 };
+        static constexpr uint8_t hh_vel[4] = { 127, 118, 127, 120 };
         trigger_tr808_pad(7, false, hh_vel[step16 & 3u]); // 808 CHH
       }
     }
@@ -39546,29 +39546,37 @@ static void load_tr808_kit_from_sd(void)
         gain_mul = 1.58f;       // 808 Cowbell: keep exact current sweet spot
         soft_ceiling = 20000.0f;
       } else if (pad == 8) {
-        gain_mul = 3.25f;       // 808 Boom Kick: loud + warm upper-bass harmonics
-        soft_ceiling = 26000.0f;
+        gain_mul = 5.00f;       // 808 Boom Kick: loud + strong 120-250 Hz speaker punch
+        soft_ceiling = 27500.0f;
       } else if (pad == 9) {
-        gain_mul = 3.05f;       // 808 Snare
+        gain_mul = 3.05f;       // 808 Snare (untouched)
         soft_ceiling = 25000.0f;
       } else if (pad == 11) {
-        gain_mul = 3.20f;       // 808 Clap
+        gain_mul = 3.20f;       // 808 Clap (untouched)
         soft_ceiling = 25000.0f;
       } else if (pad == 7 || pad == 3) {
-        gain_mul = 3.35f;       // 808 Closed / Open Hi-Hat
-        soft_ceiling = 25500.0f;
+        gain_mul = 5.60f;       // 808 Closed / Open Hi-Hat: crisp sizzle above EP/90s
+        soft_ceiling = 27500.0f;
       }
       const float inv_peak = 1.0f / (float)peak;
       const float drive = (8192.0f * gain_mul) / soft_ceiling;
       if (pad == 8) {
-        // Subtle asymmetric harmonic warmth (2nd/3rd harmonics) + 30 Hz DC blocker
-        // so the 46 Hz 808 sub kick translates punchily on the small built-in speaker.
+        // Strong 120-250 Hz upper-bass harmonic punch + onset thump + 30 Hz DC blocker
+        // so the 46 Hz 808 sub kick thumps clearly through the small built-in speaker.
+        const float sr = asset->sample_rate > 0 ? (float)asset->sample_rate : 48000.0f;
         float hp_prev_x = 0.0f;
         float hp_prev_y = 0.0f;
+        float punch_phase = 0.0f;
         for (uint32_t i = 0; i < asset->frames; ++i) {
           const float norm = (float)pcm[i] * inv_peak;
-          const float warm = norm + 0.24f * (norm * norm);
-          const float sat = soft_ceiling * tanhf(warm * drive);
+          float sig = norm + 0.38f * (norm * norm) + 0.22f * (norm * norm * norm);
+          const float t = (float)i / sr;
+          if (t < 0.065f) {
+            const float f_punch = 95.0f + 135.0f * expf(-t / 0.016f);
+            punch_phase += 6.2831853f * f_punch / sr;
+            sig += 0.42f * sinf(punch_phase) * expf(-t / 0.022f);
+          }
+          const float sat = soft_ceiling * tanhf(sig * drive);
           const float hp = sat - hp_prev_x + 0.996f * hp_prev_y;
           hp_prev_x = sat;
           hp_prev_y = hp;
@@ -39590,8 +39598,10 @@ static void load_tr808_kit_from_sd(void)
     snprintf(slot.name, sizeof(slot.name), "%s", item["name"] | "808");
     snprintf(slot.file_path, sizeof(slot.file_path), "%s", tr808_kit_path);
     slot.volume_q8 = (uint16_t)std::clamp<uint32_t>(item["volume"] | 256u, 64u, 384u);
-    if ((pad == 7 || pad == 3) && slot.volume_q8 < 285u) {
-      slot.volume_q8 = 285u; // Match Cowbell/Snare headroom for crisp 808 Hi-Hats
+    if (pad == 8 && slot.volume_q8 < 400u) {
+      slot.volume_q8 = 400u; // Extra playback headroom for 808 Kick thump on small speaker
+    } else if ((pad == 7 || pad == 3) && slot.volume_q8 < 384u) {
+      slot.volume_q8 = 384u; // Extra playback headroom for crisp 808 CHH/OHH sizzle
     }
     slot.pitch_q8 = (uint16_t)std::clamp<uint32_t>(item["pitch"] | 256u, 64u, 512u);
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
