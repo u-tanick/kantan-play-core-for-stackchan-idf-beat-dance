@@ -25947,7 +25947,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       }
     }
     int raw_vel = (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100;
-    if (ep_gm_fallback) { raw_vel = (raw_vel * 19 + 50) / 100; }
+    if (ep_gm_fallback) { raw_vel = (raw_vel * 27 + 50) / 100; }
     const uint8_t output_velocity = std::max<int>(1, std::min<int>(127, raw_vel));
     for (uint8_t i = 0; i < note_count; ++i) {
       state.notes[i] = notes[i];
@@ -25990,10 +25990,10 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
     ((uint32_t)slot.volume_q8 * settings.volume) / 100);
   volume_q8 = mixer_scaled_volume_q8(mixer_part_for_page(page), volume_q8);
   if (use_velocity) { volume_q8 = volume_q8 * sanitize_beat_velocity(velocity) / 127; }
-  // TB-303 Rows 1-2 (pads 0..7) attenuated further by ~0.55x (~-5.3 dB from 37d7a94; 38% of Row 3)
-  // with low 4u floor so higher notes sit comfortably under the Baseline without floor clamping.
+  // TB-303 Rows 1-2 (pads 0..7) set to exact midpoint between 37d7a94 (70%) and ee0fb50 (38%):
+  // 54% of Row 3 (~0.54x, low 4u floor) so effective volume_q8 at vel=127 is 35/30/25/58/24.
   if (page == performance_page_t::tb303 && pad < 8) {
-    volume_q8 = (uint16_t)std::max<uint32_t>(4u, ((uint32_t)volume_q8 * 38u + 50u) / 100u);
+    volume_q8 = (uint16_t)std::max<uint32_t>(4u, ((uint32_t)volume_q8 * 54u + 50u) / 100u);
   }
   uint32_t sustain_start = 0;
   uint32_t sustain_end = 0;
@@ -30025,7 +30025,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const bool restoring_from_mute = (was_idle && tr909_any_toggle_saved());
       if (restoring_from_mute) {
         tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
-        tr909_rhythm.fill_mask = (uint8_t)(tr909_rhythm.saved_fill_mask ^ bit);
+        tr909_rhythm.fill_mask = (uint8_t)(tr909_rhythm.saved_fill_mask | bit);
       } else {
         tr909_rhythm.fill_mask ^= bit;
       }
@@ -30099,7 +30099,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     const bool was_idle = !tr909_any_toggle_active();
     const bool restoring_from_mute = (was_idle && tr909_any_toggle_saved());
     if (restoring_from_mute) {
-      tr909_rhythm.groove_mask = (uint8_t)(tr909_rhythm.saved_mask ^ bit);
+      tr909_rhythm.groove_mask = (uint8_t)(tr909_rhythm.saved_mask | bit);
       tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
     } else {
       tr909_rhythm.groove_mask ^= bit;
@@ -30187,13 +30187,14 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     }
     if (!tb303_free) {
       // FREE:OFF — 11-pad toggle auto-play looper (1st press ON, 2nd press OFF)
-      // When muted (active_mask == 0 && saved_mask != 0), pressing D restores saved_mask AND toggles D.
+      // When muted (active_mask == 0 && saved_mask != 0), pressing X restores saved_mask | X (OR).
       const uint16_t bit = (uint16_t)(1u << pad);
       const bool was_any = any_90s_engine_running();
       const bool was_empty = (tb303_looper.active_mask == 0);
-      const bool restoring_from_mute = (was_empty && tb303_looper.saved_mask != 0);
+      const uint16_t prev_saved = tb303_looper.saved_mask;
+      const bool restoring_from_mute = (was_empty && prev_saved != 0);
       if (restoring_from_mute) {
-        tb303_looper.active_mask = (uint16_t)(tb303_looper.saved_mask ^ bit);
+        tb303_looper.active_mask = (uint16_t)(prev_saved | bit);
       } else {
         tb303_looper.active_mask ^= bit;
       }
@@ -30213,9 +30214,11 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           tb303_looper.last_step = sync_90s_entry_last_step(now);
         }
         if (pad_now_on) {
-          tb303_looper.pad_variant[pad] = tb303_variant;
+          if (!restoring_from_mute || (prev_saved & bit) == 0) {
+            tb303_looper.pad_variant[pad] = tb303_variant;
+          }
           // Immediate 0ms tactile response + manual live hit cue for Stack-chan
-          trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_variant,
+          trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_looper.pad_variant[pad],
                             true, velocity, tb303_acid_note_for_pad((uint8_t)pad), true);
           tb303_looper.pad_gate_off[pad] = now + 110u;
         } else {
@@ -30376,7 +30379,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const bool restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
       if (restoring_from_mute) {
         ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
-        ep90s_state.drum_mask = (uint8_t)(ep90s_state.saved_drum_mask ^ bit);
+        ep90s_state.drum_mask = (uint8_t)(ep90s_state.saved_drum_mask | bit);
       } else {
         ep90s_state.drum_mask ^= bit;
       }
@@ -30424,14 +30427,15 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       return;
     }
     // FREE:OFF / FREE:1-2A — Layered EP/Synth toggle mode (synced to shared 16th-note beat clock)
-    // When muted (active == 0 && saved != 0), pressing D restores saved_synth/drum AND toggles D.
+    // When muted (active == 0 && saved != 0), pressing X restores saved_synth/drum | X (OR).
     const uint8_t bit = (uint8_t)(1u << pad);
     const bool was_any = any_90s_engine_running();
     const bool ep_was_idle = (!ep90s_any_toggle_active()
                            && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
+    const uint8_t prev_saved_synth = ep90s_state.saved_synth_mask;
     const bool restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
     if (restoring_from_mute) {
-      ep90s_state.synth_mask = (uint8_t)(ep90s_state.saved_synth_mask ^ bit);
+      ep90s_state.synth_mask = (uint8_t)(prev_saved_synth | bit);
       ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
     } else {
       ep90s_state.synth_mask ^= bit;
@@ -30452,9 +30456,11 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
         ep90s_state.last_step = sync_90s_entry_last_step(now);
       }
       if (pad_now_on) {
-        ep90s_state.pad_variant[pad] = ep90s_variant;
+        if (!restoring_from_mute || (prev_saved_synth & bit) == 0) {
+          ep90s_state.pad_variant[pad] = ep90s_variant;
+        }
         // Immediate 0ms tactile response + manual live hit cue for Stack-chan
-        trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_variant,
+        trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_state.pad_variant[pad],
                           true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
         ep90s_state.pad_gate_off[pad] = now + 180u;
       } else {
@@ -40680,9 +40686,9 @@ static void load_ep90s_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // TR-808 EP/Synth volume balance (Rows 1-2, pads 0..7): further ~0.55x (~-5.3 dB) below 37d7a94
-    // (19% of pre-1b17cbc, low 8u floor) so synth pads sit comfortably under Baseline and 808 drums.
-    slot.volume_q8 = (uint16_t)std::max<uint32_t>(8u, ((uint32_t)layer.default_gain_q8 * 19u + 50u) / 100u);
+    // TR-808 EP/Synth volume balance (Rows 1-2, pads 0..7): exact midpoint between 37d7a94 (35%) and ee0fb50 (19%):
+    // 27% of pre-1b17cbc (low 8u floor) -> effective volume_q8 25/45/42/41 across Rhodes/M1/Juno/JD800.
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(8u, ((uint32_t)layer.default_gain_q8 * 27u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
