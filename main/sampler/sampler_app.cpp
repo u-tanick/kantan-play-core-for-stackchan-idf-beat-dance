@@ -1832,10 +1832,15 @@ struct tr909_rhythm_state_t {
   uint8_t saved_mask = 0;      // bits 0..2: Bottom-right Pad 11 memory for Row 3 groove_mask
   uint8_t fill_mask = 0;       // bits 0..3: Mid pads 4..7; bits 4..7: Top pads 0..3 (toggle AUTO in OFF & 1-2A)
   uint8_t saved_fill_mask = 0; // bits 0..7: Bottom-right Pad 11 memory for Rows 1-2 fill_mask
+  uint16_t hold_raw_mask = 0;  // bits 0..11: manual HIT pads currently held down
+  uint16_t hold_auto_mask = 0; // bits 0..11: manual HIT pads held >= manual_hold_auto_ms (auto while held)
   uint32_t start_msec = 0;
   int32_t last_step = -1;
   uint8_t fill_step = 0;
+  uint8_t hold_step = 0;
+  uint32_t hold_press_ms[def::pad::pad_count] = {};
 };
+static constexpr uint32_t manual_hold_auto_ms = 230u; // Natural hold threshold before manual HIT engages beat-synced auto
 static tr909_rhythm_state_t tr909_rhythm;
 static bool tr909_any_toggle_active(void)
 {
@@ -1850,7 +1855,7 @@ static bool tr909_any_toggle_saved(void)
 struct tb303_looper_state_t {
   uint16_t active_mask = 0;         // bits 0..10: toggled ON acid note pads (FREE:OFF)
   uint16_t saved_mask = 0;          // bits 0..10: memory for ALL MUTE <-> RESTORE (Pad 11)
-  uint8_t pad_variant[11] = {};     // captured TB-303 variant per toggled pad
+  uint8_t pad_variant[11] = {};     // captured TB-303 variant per toggled/held pad
   uint32_t pad_gate_off[11] = {};   // per-pad gate-off msec for layered playback
   uint32_t start_msec = 0;
   int32_t last_step = -1;
@@ -1862,6 +1867,8 @@ struct tb303_looper_state_t {
   bool fn2_long_fired = false;
   uint32_t fn2_press_ms = 0;
   uint16_t key_held_mask = 0;       // bits 0..10 held in FREE:ON keyboard mode
+  uint16_t hold_auto_mask = 0;      // bits 0..10: FREE:ON keys held >= manual_hold_auto_ms (auto acid while held)
+  uint32_t hold_press_ms[11] = {};  // press timestamp per key in FREE:ON mode
   int8_t legato_pad = -1;
   uint8_t legato_voice = 0xFF;
   uint8_t legato_root_note = 0;
@@ -1878,8 +1885,13 @@ static constexpr uint32_t tb303_fn2_long_press_ms = 450u;
 struct ep90s_jam_state_t {
   uint8_t synth_mask = 0;           // bits 0..7: toggled ON EP/Synth pads (0..7)
   uint8_t drum_mask = 0;            // bits 0..3: toggled ON Bottom-row 808 drum tracks (pads 8..11)
-  uint8_t pad_variant[8] = {};      // captured EP sound (0..3) per toggled synth pad
+  uint8_t hold_synth_mask = 0;      // bits 0..7: manual HIT synth pads currently held
+  uint8_t hold_auto_synth_mask = 0; // bits 0..7: manual HIT synth pads held >= manual_hold_auto_ms
+  uint8_t hold_drum_mask = 0;       // bits 0..3: manual HIT 808 drum pads currently held
+  uint8_t hold_auto_drum_mask = 0;  // bits 0..3: manual HIT 808 drum pads held >= manual_hold_auto_ms
+  uint8_t pad_variant[8] = {};      // captured EP sound (0..3) per toggled/held synth pad
   uint32_t pad_gate_off[8] = {};    // per-pad gate-off msec for polyphonic layered playback
+  uint32_t hold_press_ms[def::pad::pad_count] = {};
   int32_t last_step = -1;
 };
 static ep90s_jam_state_t ep90s_state;
@@ -1898,7 +1910,11 @@ static bool any_90s_toggle_playing(void)
 
 static bool any_90s_engine_running(void)
 {
-  return any_90s_toggle_playing();
+  return any_90s_toggle_playing()
+      || tr909_rhythm.hold_auto_mask != 0
+      || tb303_looper.hold_auto_mask != 0
+      || ep90s_state.hold_auto_synth_mask != 0
+      || ep90s_state.hold_auto_drum_mask != 0;
 }
 
 static void load_90s_techno_banks(bool force = false);
@@ -25829,7 +25845,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   part_pattern[(int)page].short_voice = -1;
   part_pattern[(int)page].gesture_gate = false;
   if (page == performance_page_t::bass || page == performance_page_t::melody
-   || (page == performance_page_t::tb303 && tb303_free)) { release_other_mono_notes(page, pad); }
+   || (page == performance_page_t::tb303 && tb303_free && tb303_looper.hold_auto_mask == 0)) { release_other_mono_notes(page, pad); }
   if (page == performance_page_t::chord && live_performance) { stop_active_chord_voices(); }
   release_synth_trigger(page, pad);
   synth_sounding_layer[(uint8_t)page][pad] = 0;
@@ -29776,15 +29792,33 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       started_pattern_loop = loop_playing;
     }
   }
+  if (current_page == performance_page_t::tr909 && tr909_free_mode == free_mode_t::all_hit) {
+    // FREE:ON — 12-Pad Direct Hit on press, seamless beat-synced 909 roll/groove if held >= 230ms
+    const uint32_t now = performance_event_time();
+    if (current_mode == sampler_mode_t::mode_rec) {
+      loop_record_synth_pad(current_page, pad, velocity);
+    } else {
+      trigger_tr909_pad((uint8_t)pad, true, velocity);
+      if (pad == 0) {
+        espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
+                                   beat_dance_bpm_x10(), beat_dance_flags(true));
+      }
+    }
+    tr909_rhythm.hold_raw_mask |= (uint16_t)(1u << pad);
+    tr909_rhythm.hold_press_ms[pad] = now;
+    request_pad_state_draw(pad);
+    return;
+  }
   if (current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit) {
     // Pure TR-909 12-Button Matrix with 4-mode FREE support (OFF / 1-2A / 3A / ON):
     //   Every AUTO row toggles ON on 1st press / OFF on 2nd press.
+    //   Every MANUAL HIT row fires 0ms one-shot on press and beat-synced auto while held >= 230ms.
     const uint32_t now = performance_event_time();
     const bool top_hit = free_top_is_hit(tr909_free_mode);
     const bool btm_hit = free_btm_is_hit(tr909_free_mode);
     if (pad < 8) {
       if (top_hit) {
-        // FREE:3A — Top & Middle Rows (pads 0..7) manual one-shot hits:
+        // FREE:3A — Top & Middle Rows (pads 0..7) manual one-shot hits + hold-to-auto roll:
         // Crash (+Banzai), Ride, Clap, D.Kick, Snare, Tom Lo, Tom Mid, Tom Hi
         static constexpr uint8_t tr909_top_hit_slot[8] = { 0, 2, 11, 4, 9, 5, 6, 1 };
         trigger_tr909_pad(tr909_top_hit_slot[pad], true, velocity);
@@ -29792,6 +29826,8 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
                                      beat_dance_bpm_x10(), beat_dance_flags(true));
         }
+        tr909_rhythm.hold_raw_mask |= (uint16_t)(1u << pad);
+        tr909_rhythm.hold_press_ms[pad] = now;
         request_pad_state_draw(pad);
         return;
       }
@@ -29838,13 +29874,15 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       return;
     }
     if (btm_hit) {
-      // FREE:1-2A — Bottom Row (pads 8..11) manual one-shot hits: Snare/Clap, OHH, CHH, 909 Kick
+      // FREE:1-2A — Bottom Row (pads 8..11) manual one-shot hits + hold-to-auto groove: Snare/Clap, OHH, CHH, 909 Kick
       static constexpr uint8_t tr909_btm_hit_slot[4] = { 9, 3, 7, 8 };
       const uint8_t col = (uint8_t)(pad - 8);
       trigger_tr909_pad(tr909_btm_hit_slot[col], true, velocity);
       if (col == 0) {
         trigger_tr909_pad(11, false, (uint8_t)((velocity * 3u) / 4u));
       }
+      tr909_rhythm.hold_raw_mask |= (uint16_t)(1u << pad);
+      tr909_rhythm.hold_press_ms[pad] = now;
       request_pad_state_draw(pad);
       return;
     }
@@ -30004,13 +30042,16 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       update_all_leds();
       return;
     }
-    // FREE:ON — Live Acid Keyboard + 303 Legato Slide (~65 ms portamento when overlapping holds)
+    // FREE:ON — Live Acid Keyboard + 303 Legato Slide (~65 ms portamento) + Hold-to-Auto Acid (>= 230 ms)
     const uint16_t bit = (uint16_t)(1u << pad);
     const uint8_t target_note = tb303_acid_note_for_pad((uint8_t)pad);
-    const bool can_slide = (tb303_looper.key_held_mask != 0)
+    const bool can_slide = (tb303_looper.hold_auto_mask == 0)
+                        && (tb303_looper.key_held_mask != 0)
                         && (tb303_looper.legato_voice < external_midi_voice_count)
                         && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice);
     tb303_looper.key_held_mask |= bit;
+    tb303_looper.pad_variant[pad] = tb303_variant;
+    tb303_looper.hold_press_ms[pad] = now;
     if (can_slide) {
       tb303_looper.slide_start_semi = tb303_looper.slide_cur_semi;
       tb303_looper.slide_target_semi = (float)((int)target_note - (int)tb303_looper.legato_root_note);
@@ -30021,14 +30062,16 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     } else {
       trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_variant,
                         true, velocity, target_note, true);
-      const auto& st = synth_trigger_state[(uint8_t)performance_page_t::tb303][pad];
-      tb303_looper.legato_pad = (int8_t)pad;
-      tb303_looper.legato_voice = (st.note_count > 0) ? st.voices[0] : 0xFF;
-      tb303_looper.legato_root_note = target_note;
-      tb303_looper.slide_cur_semi = 0.0f;
-      tb303_looper.slide_start_semi = 0.0f;
-      tb303_looper.slide_target_semi = 0.0f;
-      tb303_looper.slide_start_ms = now;
+      if (tb303_looper.hold_auto_mask == 0) {
+        const auto& st = synth_trigger_state[(uint8_t)performance_page_t::tb303][pad];
+        tb303_looper.legato_pad = (int8_t)pad;
+        tb303_looper.legato_voice = (st.note_count > 0) ? st.voices[0] : 0xFF;
+        tb303_looper.legato_root_note = target_note;
+        tb303_looper.slide_cur_semi = 0.0f;
+        tb303_looper.slide_start_semi = 0.0f;
+        tb303_looper.slide_target_semi = 0.0f;
+        tb303_looper.slide_start_ms = now;
+      }
     }
     request_pad_draw(pad);
     update_all_leds();
@@ -30045,6 +30088,8 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
         if (col == 1) {
           trigger_tr808_pad(11, false, (uint8_t)((velocity * 4u) / 5u));
         }
+        ep90s_state.hold_drum_mask |= (uint8_t)(1u << col);
+        ep90s_state.hold_press_ms[pad] = now;
         request_pad_draw(pad);
         update_all_leds();
         return;
@@ -30052,7 +30097,8 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const uint8_t bit = (uint8_t)(1u << col);
       const bool was_any = any_90s_engine_running();
       const bool turning_on = (ep90s_state.drum_mask & bit) == 0;
-      const bool ep_was_idle = (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0);
+      const bool ep_was_idle = (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+                             && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
       ep90s_state.drum_mask ^= bit;
       if (turning_on) {
         if (!was_any && !loop_playing) {
@@ -30063,7 +30109,8 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           ep90s_state.last_step = -1;
         }
         service_ep90s_rhythm(now);
-      } else if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0) {
+      } else if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+              && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
         ep90s_state.last_step = -1;
         if (!any_90s_engine_running()) {
           standalone_90s_clock_origin_msec = 0;
@@ -30077,9 +30124,13 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       return;
     }
     if (free_top_is_hit(ep90s_free_mode)) {
-      // FREE:3A or FREE:ON — Direct polyphonic live keyboard play (hold to play, release to stop)
+      // FREE:3A or FREE:ON — Direct polyphonic live keyboard play + hold-to-auto groove (>= 230ms)
       trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_variant,
                         true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
+      ep90s_state.hold_synth_mask |= (uint8_t)(1u << pad);
+      ep90s_state.pad_variant[pad] = ep90s_variant;
+      ep90s_state.hold_press_ms[pad] = now;
+      ep90s_state.pad_gate_off[pad] = 0;
       request_pad_draw(pad);
       update_all_leds();
       return;
@@ -30244,9 +30295,30 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
 
 static void performance_pad_release(int pad)
 {
-  if (current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit) {
-    // All TR-909 AUTO rows are toggle ON/OFF (not hold-to-play); release only refreshes pad visuals.
-    request_pad_draw(pad);
+  if (current_page == performance_page_t::tr909) {
+    // Stop any manual HIT hold-to-auto roll immediately on release (never latching toggles or touching saved_mask)
+    const uint16_t hbit = (uint16_t)(1u << pad);
+    if ((tr909_rhythm.hold_raw_mask & hbit) != 0 || (tr909_rhythm.hold_auto_mask & hbit) != 0) {
+      tr909_rhythm.hold_raw_mask &= (uint16_t)~hbit;
+      tr909_rhythm.hold_auto_mask &= (uint16_t)~hbit;
+      tr909_rhythm.hold_press_ms[pad] = 0;
+      if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.hold_step = 0; }
+      if (!tr909_any_toggle_active() && tr909_rhythm.hold_auto_mask == 0) {
+        tr909_rhythm.last_step = -1;
+        if (!any_90s_engine_running()) {
+          standalone_90s_clock_origin_msec = 0;
+          standalone_90s_last_tick_step = -1;
+        }
+      }
+    }
+    if (tr909_free_mode != free_mode_t::all_hit) {
+      request_pad_draw(pad);
+      return;
+    }
+    if (current_mode == sampler_mode_t::mode_rec) {
+      loop_record_synth_pad_release(current_page, pad);
+    }
+    request_pad_state_draw(pad);
     return;
   }
   if (current_page == performance_page_t::tb303) {
@@ -30254,9 +30326,17 @@ static void performance_pad_release(int pad)
       request_pad_draw(pad);
       return;
     }
-    // Live Keyboard + Legato release (glides back to still-held pad, or releases voice if none held)
+    // Live Keyboard + Legato + Hold-to-Auto release (immediately stops held auto-acid; never touches active/saved masks)
     const uint32_t now = performance_event_time();
-    tb303_looper.key_held_mask &= (uint16_t)~(1u << pad);
+    const uint16_t pbit = (uint16_t)(1u << pad);
+    const bool was_hold_auto = (tb303_looper.hold_auto_mask & pbit) != 0;
+    tb303_looper.key_held_mask &= (uint16_t)~pbit;
+    tb303_looper.hold_auto_mask &= (uint16_t)~pbit;
+    tb303_looper.hold_press_ms[pad] = 0;
+    if (was_hold_auto || tb303_looper.pad_gate_off[pad] != 0) {
+      release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 2);
+      tb303_looper.pad_gate_off[pad] = 0;
+    }
     if (tb303_looper.key_held_mask == 0) {
       if (tb303_looper.legato_voice < external_midi_voice_count) {
         release_pitched_audio_voice(tb303_looper.legato_voice, 0, 2);
@@ -30269,7 +30349,15 @@ static void performance_pad_release(int pad)
       tb303_looper.slide_cur_semi = 0.0f;
       tb303_looper.slide_start_semi = 0.0f;
       tb303_looper.slide_target_semi = 0.0f;
-    } else if (tb303_looper.legato_pad == pad
+      if (tb303_looper.active_mask == 0 && tb303_looper.hold_auto_mask == 0) {
+        tb303_looper.last_step = -1;
+        if (!any_90s_engine_running()) {
+          standalone_90s_clock_origin_msec = 0;
+          standalone_90s_last_tick_step = -1;
+        }
+      }
+    } else if (tb303_looper.hold_auto_mask == 0
+            && tb303_looper.legato_pad == pad
             && tb303_looper.legato_voice < external_midi_voice_count
             && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice)) {
       int8_t fallback = -1;
@@ -30289,11 +30377,43 @@ static void performance_pad_release(int pad)
     return;
   }
   if (current_page == performance_page_t::ep90s) {
-    if (!free_top_is_hit(ep90s_free_mode) || pad >= 8) {
+    if (pad >= 8) {
+      if (free_btm_is_hit(ep90s_free_mode)) {
+        const uint8_t cbit = (uint8_t)(1u << (pad - 8));
+        ep90s_state.hold_drum_mask &= (uint8_t)~cbit;
+        ep90s_state.hold_auto_drum_mask &= (uint8_t)~cbit;
+        ep90s_state.hold_press_ms[pad] = 0;
+        if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+         && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+          ep90s_state.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
+        }
+      }
+      request_pad_draw(pad);
+      update_all_leds();
+      return;
+    }
+    if (!free_top_is_hit(ep90s_free_mode)) {
       request_pad_draw(pad);
       return;
     }
+    const uint8_t sbit = (uint8_t)(1u << pad);
+    ep90s_state.hold_synth_mask &= (uint8_t)~sbit;
+    ep90s_state.hold_auto_synth_mask &= (uint8_t)~sbit;
+    ep90s_state.hold_press_ms[pad] = 0;
+    ep90s_state.pad_gate_off[pad] = 0;
     release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 2);
+    if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+     && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+      ep90s_state.last_step = -1;
+      if (!any_90s_engine_running()) {
+        standalone_90s_clock_origin_msec = 0;
+        standalone_90s_last_tick_step = -1;
+      }
+    }
     request_pad_draw(pad);
     update_all_leds();
     return;
@@ -32615,6 +32735,10 @@ static void service_90s_standalone_tick(int32_t step_index)
 
 static void stop_ep90s_state(bool stop_toggles)
 {
+  ep90s_state.hold_synth_mask = 0;
+  ep90s_state.hold_auto_synth_mask = 0;
+  ep90s_state.hold_drum_mask = 0;
+  ep90s_state.hold_auto_drum_mask = 0;
   if (stop_toggles) {
     ep90s_state.synth_mask = 0;
     ep90s_state.drum_mask = 0;
@@ -32625,19 +32749,60 @@ static void stop_ep90s_state(bool stop_toggles)
         ep90s_state.pad_gate_off[i] = 0;
       }
     }
-  } else if (free_top_is_hit(ep90s_free_mode)) {
-    // Switching away from EP/90s while top rows are in live keyboard mode releases any held live keys cleanly
+  } else {
+    // Switching away from EP/90s releases any live/hold-auto keys without touching toggled layers
     for (uint8_t i = 0; i < 8; ++i) {
-      if (ep90s_state.pad_gate_off[i] == 0) {
+      if ((ep90s_state.synth_mask & (1u << i)) == 0) {
         release_synth_trigger(performance_page_t::ep90s, i, 4);
+        ep90s_state.pad_gate_off[i] = 0;
       }
+    }
+    if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0) {
+      ep90s_state.last_step = -1;
     }
   }
 }
 
 static void service_ep90s_rhythm(uint32_t now)
 {
-  // 1. Per-pad gate releases for layered EP/90s synth pads (0..7)
+  // 0. Promote manual HIT pads held >= 230ms into beat-synced auto-play while held
+  if (ep90s_state.hold_synth_mask != 0) {
+    for (uint8_t p = 0; p < 8; ++p) {
+      const uint8_t bit = (uint8_t)(1u << p);
+      if ((ep90s_state.hold_synth_mask & bit) != 0 && (ep90s_state.hold_auto_synth_mask & bit) == 0
+       && (uint32_t)(now - ep90s_state.hold_press_ms[p]) >= manual_hold_auto_ms) {
+        const bool was_any = any_90s_engine_running();
+        const bool was_idle = (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+                            && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
+        ep90s_state.hold_auto_synth_mask |= bit;
+        if (ep90s_state.pad_gate_off[p] == 0) { ep90s_state.pad_gate_off[p] = now + 80u; }
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
+          standalone_90s_last_tick_step = -1;
+        }
+        if (was_idle) { ep90s_state.last_step = -1; }
+      }
+    }
+  }
+  if (ep90s_state.hold_drum_mask != 0) {
+    for (uint8_t col = 0; col < 4; ++col) {
+      const uint8_t bit = (uint8_t)(1u << col);
+      if ((ep90s_state.hold_drum_mask & bit) != 0 && (ep90s_state.hold_auto_drum_mask & bit) == 0
+       && (uint32_t)(now - ep90s_state.hold_press_ms[8 + col]) >= manual_hold_auto_ms) {
+        const bool was_any = any_90s_engine_running();
+        const bool was_idle = (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+                            && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
+        ep90s_state.hold_auto_drum_mask |= bit;
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
+          standalone_90s_last_tick_step = -1;
+        }
+        if (was_idle) { ep90s_state.last_step = -1; }
+      }
+    }
+  }
+
+  // 1. Per-pad gate releases for layered/held EP/90s synth pads (0..7)
   for (uint8_t p = 0; p < 8; ++p) {
     if (ep90s_state.pad_gate_off[p] != 0
      && (int32_t)(now - ep90s_state.pad_gate_off[p]) >= 0) {
@@ -32646,7 +32811,9 @@ static void service_ep90s_rhythm(uint32_t now)
     }
   }
 
-  if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0) { return; }
+  const uint8_t smask = ep90s_state.synth_mask | ep90s_state.hold_auto_synth_mask;
+  const uint8_t dmask = ep90s_state.drum_mask | ep90s_state.hold_auto_drum_mask;
+  if (smask == 0 && dmask == 0) { return; }
 
   uint32_t step_ms = 125u;
   const int32_t step_index = compute_90s_step_index(now, &step_ms);
@@ -32657,7 +32824,7 @@ static void service_ep90s_rhythm(uint32_t now)
   const uint8_t step16 = (uint8_t)(step_index & 15);
 
   // 2. Top & Middle Rows (pads 0..7): Funky 90s House / Marc Rebillet syncopated chord-stab groove
-  if (ep90s_state.synth_mask != 0) {
+  if (smask != 0) {
     // Classic 90s House/Funk syncopation: steps 0, 3, 6, 10, 14
     static constexpr uint8_t ep_vel[16] = {
       118, 0, 0, 108,  0, 0, 114, 0,  0, 0, 110, 0,  0, 0, 104, 0
@@ -32671,36 +32838,37 @@ static void service_ep90s_rhythm(uint32_t now)
         175u, // JD800: sparkling Fantasia bell pad
       };
       for (uint8_t p = 0; p < 8; ++p) {
-        if ((ep90s_state.synth_mask & (1u << p)) == 0) { continue; }
+        if ((smask & (1u << p)) == 0) { continue; }
         const uint8_t v = ep90s_state.pad_variant[p] % ep90s_variant_count;
         const uint32_t gate_ms = std::max<uint32_t>(55u, (step_ms * gate_pct_by_variant[v]) / 100u);
-        // Automated background toggle: live_performance = false (preserves Stack-chan manual spotlight)
+        const bool is_held = (ep90s_state.hold_auto_synth_mask & (1u << p)) != 0;
         trigger_synth_pad(performance_page_t::ep90s, p, (int)v,
-                          false, vel, ep90s_note_for_pad(p), true);
+                          is_held, vel, ep90s_note_for_pad(p), true);
         ep90s_state.pad_gate_off[p] = now + gate_ms;
       }
     }
   }
 
-  // 3. Bottom Row (pads 8..11): Instant TR-808 Drum Toggles (falls back gracefully to TR-909 if SD kit absent)
-  const uint8_t dmask = ep90s_state.drum_mask;
+  // 3. Bottom Row (pads 8..11): Instant TR-808 Drum Toggles + Hold-Auto (falls back gracefully to TR-909 if SD kit absent)
   if (dmask != 0) {
     if ((dmask & 1u) && ((step16 & 3u) == 0u || step16 == 10u)) {
       // Col 0: 808 BOOM KICK (4/4 + funky 808 electro pickup on step 10)
-      trigger_tr808_pad(8, false, step16 == 10u ? 118u : 127u);
+      trigger_tr808_pad(8, (ep90s_state.hold_auto_drum_mask & 1u) != 0, step16 == 10u ? 118u : 127u);
     }
     if ((dmask & 2u) && (step16 == 4u || step16 == 12u)) {
       // Col 1: 808 SNARE / CLAP (2 & 4 pocket)
-      trigger_tr808_pad(9, false, 127u);
+      const bool held_sn = (ep90s_state.hold_auto_drum_mask & 2u) != 0;
+      trigger_tr808_pad(9, held_sn, 127u);
       trigger_tr808_pad(11, false, 120u);
     }
     if (dmask & 4u) {
       // Col 2: 808 HI-HAT (driving 16th CHH + offbeat OHH bounce)
+      const bool held_hh = (ep90s_state.hold_auto_drum_mask & 4u) != 0;
       if ((step16 & 3u) == 2u) {
-        trigger_tr808_pad(3, false, 127u); // 808 OHH on offbeats
+        trigger_tr808_pad(3, held_hh, 127u); // 808 OHH on offbeats
       } else {
         static constexpr uint8_t hh_vel[4] = { 127, 118, 127, 120 };
-        trigger_tr808_pad(7, false, hh_vel[step16 & 3u]); // 808 CHH
+        trigger_tr808_pad(7, held_hh, hh_vel[step16 & 3u]); // 808 CHH
       }
     }
     if (dmask & 8u) {
@@ -32709,7 +32877,7 @@ static void service_ep90s_rhythm(uint32_t now)
         112, 0, 122, 0,  0, 0, 118, 0,  106, 0, 122, 0,  0, 0, 116, 0
       };
       if (cb_vel[step16] > 0) {
-        trigger_tr808_pad(4, false, cb_vel[step16]);
+        trigger_tr808_pad(4, (ep90s_state.hold_auto_drum_mask & 8u) != 0, cb_vel[step16]);
       }
     }
   }
@@ -32717,6 +32885,9 @@ static void service_ep90s_rhythm(uint32_t now)
 
 static void stop_tr909_rhythm_state(bool stop_grooves, bool clear_saved)
 {
+  tr909_rhythm.hold_raw_mask = 0;
+  tr909_rhythm.hold_auto_mask = 0;
+  tr909_rhythm.hold_step = 0;
   if (stop_grooves) {
     tr909_rhythm.fill_mask = 0;
     tr909_rhythm.fill_step = 0;
@@ -32736,7 +32907,9 @@ static void stop_tb303_looper_and_legato(bool stop_looper, bool clear_saved)
   if (tb303_looper.legato_voice < external_midi_voice_count) {
     release_pitched_audio_voice(tb303_looper.legato_voice, 0, 4);
   }
+  const uint16_t prev_hold = tb303_looper.hold_auto_mask;
   tb303_looper.key_held_mask = 0;
+  tb303_looper.hold_auto_mask = 0;
   tb303_looper.legato_pad = -1;
   tb303_looper.legato_voice = 0xFF;
   tb303_looper.slide_cur_semi = 0.0f;
@@ -32744,6 +32917,14 @@ static void stop_tb303_looper_and_legato(bool stop_looper, bool clear_saved)
   tb303_looper.slide_target_semi = 0.0f;
   tb303_looper.fn2_held = false;
   tb303_looper.fn2_long_fired = false;
+  if (prev_hold != 0) {
+    for (uint8_t i = 0; i < 11; ++i) {
+      if ((prev_hold & (1u << i)) != 0 && (tb303_looper.active_mask & (1u << i)) == 0) {
+        release_synth_trigger(performance_page_t::tb303, i, 4);
+        tb303_looper.pad_gate_off[i] = 0;
+      }
+    }
+  }
   if (stop_looper) {
     tb303_looper.active_mask = 0;
     tb303_looper.last_step = -1;
@@ -32754,6 +32935,8 @@ static void stop_tb303_looper_and_legato(bool stop_looper, bool clear_saved)
       }
     }
     if (clear_saved) { tb303_looper.saved_mask = 0; }
+  } else if (tb303_looper.active_mask == 0) {
+    tb303_looper.last_step = -1;
   }
 }
 
@@ -32831,7 +33014,36 @@ static void service_tb303_looper_and_fx(uint32_t now)
     }
   }
 
-  // 3. Per-pad gate releases for layered Marc Rebillet 11-toggle looper
+  // 2.5. Promote FREE:ON held keyboard keys >= 230ms into beat-synced acid auto-play while held
+  if (tb303_free && tb303_looper.key_held_mask != 0) {
+    for (uint8_t p = 0; p < 11; ++p) {
+      const uint16_t bit = (uint16_t)(1u << p);
+      if ((tb303_looper.key_held_mask & bit) != 0 && (tb303_looper.hold_auto_mask & bit) == 0
+       && (uint32_t)(now - tb303_looper.hold_press_ms[p]) >= manual_hold_auto_ms) {
+        const bool was_any = any_90s_engine_running();
+        const bool was_idle = (tb303_looper.active_mask == 0 && tb303_looper.hold_auto_mask == 0);
+        tb303_looper.hold_auto_mask |= bit;
+        if (tb303_looper.legato_voice < external_midi_voice_count) {
+          release_pitched_audio_voice(tb303_looper.legato_voice, 0, 4);
+          tb303_looper.legato_voice = 0xFF;
+          tb303_looper.legato_pad = -1;
+          tb303_looper.slide_cur_semi = 0.0f;
+          tb303_looper.slide_start_semi = 0.0f;
+          tb303_looper.slide_target_semi = 0.0f;
+        }
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
+          standalone_90s_last_tick_step = -1;
+        }
+        if (was_idle) {
+          tb303_looper.start_msec = now;
+          tb303_looper.last_step = -1;
+        }
+      }
+    }
+  }
+
+  // 3. Per-pad gate releases for layered Marc Rebillet 11-toggle looper + hold-auto keys
   for (uint8_t p = 0; p < 11; ++p) {
     if (tb303_looper.pad_gate_off[p] != 0
      && (int32_t)(now - tb303_looper.pad_gate_off[p]) >= 0) {
@@ -32840,7 +33052,8 @@ static void service_tb303_looper_and_fx(uint32_t now)
     }
   }
 
-  if (tb303_looper.active_mask == 0) { return; }
+  const uint16_t run_mask = tb303_looper.active_mask | tb303_looper.hold_auto_mask;
+  if (run_mask == 0) { return; }
 
   uint32_t step_ms = 125u;
   const int32_t step_index = compute_90s_step_index(now, &step_ms);
@@ -32857,14 +33070,14 @@ static void service_tb303_looper_and_fx(uint32_t now)
   uint8_t active_count = 0;
   int8_t first_pad = -1;
   for (uint8_t p = 0; p < 11; ++p) {
-    if (tb303_looper.active_mask & (1u << p)) {
+    if (run_mask & (1u << p)) {
       if (first_pad < 0) { first_pad = (int8_t)p; }
       ++active_count;
     }
   }
   const uint32_t gate_ms = std::max<uint32_t>(38u, (step_ms * (uint32_t)pat.gate_pct) / 100u);
   for (uint8_t p = 0; p < 11; ++p) {
-    if ((tb303_looper.active_mask & (1u << p)) == 0) { continue; }
+    if ((run_mask & (1u << p)) == 0) { continue; }
     const uint8_t base_note = tb303_acid_note_for_pad(p);
     // Single pad gets full pattern semitone riff; stacked layers keep clean harmony (+12 octave sparkle on accents)
     int8_t semi = 0;
@@ -32875,15 +33088,38 @@ static void service_tb303_looper_and_fx(uint32_t now)
     }
     const uint8_t target_note = (uint8_t)std::clamp<int>((int)base_note + (int)semi, 24, 96);
     const uint8_t v = tb303_looper.pad_variant[p] % tb303_variant_count;
+    const bool is_held = (tb303_looper.hold_auto_mask & (1u << p)) != 0;
     trigger_synth_pad(performance_page_t::tb303, p, (int)v,
-                      false, pat_vel, target_note, true);
+                      is_held, pat_vel, target_note, true);
     tb303_looper.pad_gate_off[p] = now + gate_ms;
   }
 }
 
 static void service_tr909_rhythm(uint32_t now)
 {
-  if (tr909_rhythm.groove_mask == 0 && tr909_rhythm.fill_mask == 0) { return; }
+  // Promote manual HIT pads held >= 230ms into beat-synced auto-play while held
+  if (tr909_rhythm.hold_raw_mask != 0) {
+    for (uint8_t p = 0; p < def::pad::pad_count; ++p) {
+      const uint16_t bit = (uint16_t)(1u << p);
+      if ((tr909_rhythm.hold_raw_mask & bit) != 0 && (tr909_rhythm.hold_auto_mask & bit) == 0
+       && (uint32_t)(now - tr909_rhythm.hold_press_ms[p]) >= manual_hold_auto_ms) {
+        const bool was_any = any_90s_engine_running();
+        const bool was_hold_empty = (tr909_rhythm.hold_auto_mask == 0);
+        tr909_rhythm.hold_auto_mask |= bit;
+        if (was_hold_empty) { tr909_rhythm.hold_step = 0; }
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
+          standalone_90s_last_tick_step = -1;
+        }
+        if (!tr909_any_toggle_active() && was_hold_empty) {
+          tr909_rhythm.start_msec = now;
+          tr909_rhythm.last_step = -1;
+        }
+      }
+    }
+  }
+
+  if (!tr909_any_toggle_active() && tr909_rhythm.hold_auto_mask == 0) { return; }
 
   uint32_t step_ms = 125u;
   const int32_t step_index = compute_90s_step_index(now, &step_ms);
@@ -33000,6 +33236,87 @@ static void service_tr909_rhythm(uint32_t now)
     // Col 2 (pad 10): 16th CHH
     static constexpr uint8_t chh_vel[4] = { 116, 78, 104, 84 };
     emit_909(7, false, chh_vel[step16 & 3u]);
+  }
+
+  // Manual HIT pads held >= 230ms: beat-synced rhythm/roll ONLY WHILE HELD (never latched!)
+  const uint16_t hmask = tr909_rhythm.hold_auto_mask;
+  if (hmask != 0) {
+    const uint8_t hs = tr909_rhythm.hold_step & 15u;
+    auto emit_roll8_16 = [&](uint8_t sound_pad, uint8_t base_v) {
+      if (hs < 8u) {
+        if ((hs & 1u) == 0u) { emit_909(sound_pad, true, (uint8_t)std::min<uint32_t>(127u, base_v + hs * 3u)); }
+      } else {
+        emit_909(sound_pad, true, (uint8_t)std::min<uint32_t>(127u, base_v + 4u + (hs - 8u) * 3u));
+      }
+    };
+    if (tr909_free_mode == free_mode_t::top_hit_btm_auto) {
+      // FREE:3A manual Rows 1-2 (pads 0..7): Crash, Ride, Clap, D.Kick, Snare, Tom Lo, Tom Mid, Tom Hi
+      if ((hmask & (1u << 0)) && ((hs & 3u) == 0u || hs == 14u)) {
+        emit_909(0, true, (hs == 0u || hs == 14u) ? 127u : 112u);
+      }
+      if (hmask & (1u << 1)) { emit_roll8_16(2, 98u); }
+      if (hmask & (1u << 2)) { emit_roll8_16(11, 98u); }
+      if (hmask & (1u << 3)) {
+        if (hs < 4u) { if (hs == 0u) { emit_909(4, true, 126u); } }
+        else if (hs < 8u) { if ((hs & 1u) == 0u) { emit_909(4, true, 122u); } }
+        else { emit_909(4, true, (uint8_t)std::min<uint32_t>(127u, 108u + (hs - 8u) * 3u)); }
+      }
+      if (hmask & (1u << 4)) { emit_roll8_16(9, 98u); }
+      if (hmask & (1u << 5)) { emit_roll8_16(5, 104u); }
+      if (hmask & (1u << 6)) { emit_roll8_16(6, 104u); }
+      if (hmask & (1u << 7)) { emit_roll8_16(1, 104u); }
+    } else if (tr909_free_mode == free_mode_t::top_auto_btm_hit) {
+      // FREE:1-2A manual Row 3 (pads 8..11): Snare/Clap, OHH, CHH, 909 Kick
+      if (hmask & (1u << 8)) {
+        if (hs < 8u) {
+          if ((hs & 1u) == 0u) {
+            emit_909(9, true, (uint8_t)(98u + hs * 3u));
+            emit_909(11, false, 78u);
+          }
+        } else {
+          emit_909(9, true, (uint8_t)std::min<uint32_t>(127u, 102u + (hs - 8u) * 4u));
+          if ((hs & 1u) == 0u) { emit_909(11, false, 84u); }
+        }
+      }
+      if ((hmask & (1u << 9)) && ((step16 & 3u) == 2u)) { emit_909(3, true, 118u); }
+      if (hmask & (1u << 10)) {
+        static constexpr uint8_t chh_v[4] = { 116, 78, 104, 84 };
+        emit_909(7, true, chh_v[step16 & 3u]);
+      }
+      if ((hmask & (1u << 11)) && ((step16 & 3u) == 0u)) { emit_909(8, true, 127u); }
+    } else if (tr909_free_mode == free_mode_t::all_hit) {
+      // FREE:ON manual 12-Pad Kit (0=Crash, 1=TomHi, 2=Ride, 3=OHH, 4=KickDist, 5=TomLo, 6=TomMid, 7=CHH, 8=Kick, 9=Snare, 10=Rim, 11=Clap)
+      if ((hmask & (1u << 0)) && ((hs & 3u) == 0u || hs == 14u)) {
+        emit_909(0, true, (hs == 0u || hs == 14u) ? 127u : 112u);
+      }
+      if (hmask & (1u << 1)) { emit_roll8_16(1, 104u); }
+      if (hmask & (1u << 2)) {
+        static constexpr uint8_t ride_v[4] = { 124, 72, 118, 78 };
+        emit_909(2, true, ride_v[hs & 3u]);
+      }
+      if ((hmask & (1u << 3)) && ((step16 & 3u) == 2u)) { emit_909(3, true, 118u); }
+      if (hmask & (1u << 4)) {
+        if (hs < 4u) { if (hs == 0u) { emit_909(4, true, 126u); } }
+        else if (hs < 8u) { if ((hs & 1u) == 0u) { emit_909(4, true, 122u); } }
+        else { emit_909(4, true, (uint8_t)std::min<uint32_t>(127u, 108u + (hs - 8u) * 3u)); }
+      }
+      if (hmask & (1u << 5)) { emit_roll8_16(5, 104u); }
+      if (hmask & (1u << 6)) { emit_roll8_16(6, 104u); }
+      if (hmask & (1u << 7)) {
+        static constexpr uint8_t chh_v[4] = { 116, 78, 104, 84 };
+        emit_909(7, true, chh_v[step16 & 3u]);
+      }
+      if ((hmask & (1u << 8)) && ((step16 & 3u) == 0u)) { emit_909(8, true, 127u); }
+      if (hmask & (1u << 9)) { emit_roll8_16(9, 98u); }
+      if (hmask & (1u << 10)) {
+        static constexpr uint8_t rim_v[16] = {
+          124, 0, 114, 106,  0, 0, 118, 0,  122, 0, 0, 116,  0, 110, 120, 114
+        };
+        if (rim_v[hs] > 0) { emit_909(10, true, rim_v[hs]); }
+      }
+      if (hmask & (1u << 11)) { emit_roll8_16(11, 98u); }
+    }
+    tr909_rhythm.hold_step = (uint8_t)((tr909_rhythm.hold_step + 1u) & 15u);
   }
 }
 
