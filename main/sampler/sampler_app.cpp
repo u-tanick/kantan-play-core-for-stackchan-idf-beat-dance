@@ -1992,7 +1992,7 @@ struct voice_looper_state_t {
 };
 static voice_looper_state_t voice_looper;
 static constexpr uint32_t voice_loop_clear_hold_ms = 550u;
-static constexpr uint16_t voice_loop_volume_q8 = 232u; // Tuned headroom alongside 303/808/909 + Baseline (< 24,576 limiter)
+static constexpr uint16_t voice_loop_volume_q8 = 162u; // 0.70x (-3.1 dB from 232u) to sit cleanly alongside 303/808/909 + Baseline
 static constexpr uint32_t voice_loop_max_sec = 5u;     // Hard ceiling 5s (1 bar + trim margin, ~136 KB @ 32 kHz mono PSRAM)
 
 static bool voice_loop_is_audible(void)
