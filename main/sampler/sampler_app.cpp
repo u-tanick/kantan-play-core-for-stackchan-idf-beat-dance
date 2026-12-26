@@ -2374,29 +2374,26 @@ static constexpr uint32_t background_resync_tolerance_ms = 8;
 // voice keeps advancing underneath, so release can crossfade straight home.
 static volatile bool master_scratch_active = false;
 static bool espnow_gater_active = false;
-// Step 2: Master Turntable Speed/Pitch control on top-right lever (KNOB_L/KNOB_R/KNOB_K)
-static constexpr uint16_t master_speed_min_q8 = 160;        // ~0.625x safe floor
-static constexpr uint16_t master_speed_max_q8 = 360;        // ~1.406x safe ceiling
-static constexpr uint16_t master_speed_momentary_up_q8 = 333;   // ~1.30x
-static constexpr uint16_t master_speed_momentary_down_q8 = 179; // ~0.70x
-static constexpr uint16_t master_speed_latched_min_q8 = 179;    // ~0.70x
-static constexpr uint16_t master_speed_latched_max_q8 = 346;    // ~1.35x
-static constexpr int32_t  master_speed_latched_step_q8 = 13;    // ~5% per click
-static constexpr uint32_t knob_k_long_press_ms = 500;
-static volatile bool lever_master_speed_enabled = true;
-static volatile bool lever_speed_latched_mode = false;
-static bool lever_speed_up_held = false;
-static bool lever_speed_down_held = false;
-static bool knob_k_held = false;
-static bool knob_k_long_fired = false;
-static uint32_t knob_k_press_msec = 0;
+// Performance-Mode Swap: Top-Right Spring Trigger (KNOB_L/R=Page, KNOB_K=Reset 1.00x) <-> Bottom Dial (ENC2=Master Speed/Pitch)
+static constexpr uint16_t master_speed_min_q8 = 154;        // 0.60x safe floor
+static constexpr uint16_t master_speed_max_q8 = 384;        // 1.50x safe ceiling
+static constexpr uint16_t master_speed_pct_min = 60;        // 0.60x
+static constexpr uint16_t master_speed_pct_max = 150;       // 1.50x
+static constexpr int32_t  master_speed_pct_step = 2;        // 0.02x per ENC2 click (snaps cleanly to 1.00x)
+static constexpr uint32_t knob_page_debounce_ms = 110;      // Prevents spring-rebound double-jump on KNOB_L/R
+static uint32_t knob_page_debounce_until_ms = 0;
+static volatile uint16_t master_speed_target_pct = 100;     // 60..150 (100 = exact 1.00x)
 static volatile uint16_t master_speed_target_q8 = 256;
 static volatile uint16_t master_speed_current_q8 = 256;
 static uint32_t master_speed_last_tick_msec = 0;
 static int32_t master_speed_loop_frac_q8 = 0;
+static int32_t master_speed_90s_frac_q8 = 0;
 static uint32_t master_speed_last_sam_msec = 0;
 static bool master_speed_sam_range_wide = false;
 static bool master_speed_espnow_active = false;
+static bool performance_knob_enc2_swap_active(void);
+static void adjust_master_speed_dial(int8_t delta);
+static void reset_master_speed_to_unity(bool show_toast);
 enum class master_scratch_phase_t : uint8_t { idle, outward, returning, neutral };
 static master_scratch_phase_t master_scratch_phase = master_scratch_phase_t::idle;
 static uint32_t master_scratch_neutral_until_msec = 0;
@@ -4499,6 +4496,7 @@ static void draw_header(bool force = false) {
     uint8_t loop_section = 255;
     uint8_t loop_section_count = 255;
     int8_t pending_loop_section = -2;
+    uint16_t speed_pct = 100;
   };
   static header_cache_t cache;
 
@@ -4510,6 +4508,7 @@ static void draw_header(bool force = false) {
   auto wifi_sta = kp::system_registry->runtime_info.getWiFiSTAInfo();
   const bool performance_record = performance_record_armed || performance_record_active;
   uint8_t update_status = kp::system_registry->runtime_info.getWiFiOtaProgress();
+  const uint16_t speed_pct = master_speed_target_pct;
   const uint8_t page_count = performance_page_count();
   const performance_page_t marker_page = page_selector_visible
     ? performance_page_at(page_selector_index) : current_page;
@@ -4541,7 +4540,8 @@ static void draw_header(bool force = false) {
                            || cache.loop_section_count != loop_section_count
                            || cache.pending_loop_section != pending_loop_section
                            || cache.update_status != update_status
-                           || cache.performance_record != performance_record;
+                           || cache.performance_record != performance_record
+                           || cache.speed_pct != speed_pct;
   const bool marker_changed = cache.marker_page != marker_page_value;
   if (!force && cache.valid && !static_changed
    && !marker_changed
@@ -4591,6 +4591,18 @@ static void draw_header(bool force = false) {
       d.setFont(&fonts::efontJA_10_b);
       d.setTextColor(0xFFD040u, header_background);
       d.drawString("UP!", 117, header_h / 2);
+    }
+    if (speed_pct != 100u) {
+      char spd_label[12];
+      snprintf(spd_label, sizeof(spd_label), "x%u.%02u",
+               (unsigned)(speed_pct / 100u), (unsigned)(speed_pct % 100u));
+      const int spd_x = (loop_section_count > 1) ? 148 : 122;
+      d.fillRoundRect(spd_x, 3, 40, header_h - 6, 3, 0x201808u);
+      d.drawRoundRect(spd_x, 3, 40, header_h - 6, 3, 0xFFD040u);
+      d.setFont(&fonts::efontJA_10_b);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(0xFFE060u, 0x201808u);
+      d.drawString(spd_label, spd_x + 20, header_h / 2);
     }
     if (performance_record) { draw_performance_record_icon(status_x, 0, wifi_icon_w, header_h, performance_record_active); }
     else if (show_wifi) { draw_wifi_icon(status_x, 0, wifi_icon_w, header_h, wifi_sta); }
@@ -4646,6 +4658,7 @@ static void draw_header(bool force = false) {
   cache.loop_section = current_loop_section;
   cache.loop_section_count = loop_section_count;
   cache.pending_loop_section = pending_loop_section;
+  cache.speed_pct = speed_pct;
   rendered_header_page = current_page;
   rendered_header_mode = current_mode;
 }
@@ -33567,13 +33580,14 @@ static void apply_master_speed_sam_pitch(uint16_t ratio_q8, bool force)
 
 static void reset_master_speed(bool reset_latch)
 {
-  lever_speed_up_held = false;
-  lever_speed_down_held = false;
-  if (reset_latch || !lever_speed_latched_mode) {
+  if (reset_latch) {
+    master_speed_target_pct = 100u;
     master_speed_target_q8 = 256u;
+    request_header_draw();
   }
   master_speed_current_q8 = 256u;
   master_speed_loop_frac_q8 = 0;
+  master_speed_90s_frac_q8 = 0;
   sampler_audio_t::setFxSpeedRatioQ8(256u);
   sampler_audio_t::setFxActive(0, false);
   apply_master_speed_sam_pitch(256u, true);
@@ -33582,6 +33596,52 @@ static void reset_master_speed(bool reset_latch)
     espnow::enqueueFx(BEAT_FX_SPEED, false, 128u, beat_dance_bpm_x10(),
                       beat_dance_flags(false));
   }
+}
+
+static bool performance_knob_enc2_swap_active(void)
+{
+  return !menu_visible
+      && edit_pad < 0
+      && !touch_play_active
+      && !synth_sound_surface_active()
+      && current_mode != sampler_mode_t::mode_sound;
+}
+
+static void adjust_master_speed_dial(int8_t delta)
+{
+  if (delta == 0) { return; }
+  const int32_t prev = (int32_t)master_speed_target_pct;
+  int32_t next = prev + (int32_t)delta * master_speed_pct_step;
+  // Clean center snap to exact 1.00x whenever crossing 100 from either side
+  if ((prev < 100 && next > 100) || (prev > 100 && next < 100)) {
+    next = 100;
+  }
+  next = std::clamp<int32_t>(next, (int32_t)master_speed_pct_min, (int32_t)master_speed_pct_max);
+  if (next == prev) { return; }
+  master_speed_target_pct = (uint16_t)next;
+  master_speed_target_q8 = (next == 100)
+    ? 256u
+    : (uint16_t)std::clamp<int32_t>((next * 256 + 50) / 100,
+                                    (int32_t)master_speed_min_q8, (int32_t)master_speed_max_q8);
+  char msg[24];
+  snprintf(msg, sizeof(msg), "SPD %u.%02ux",
+           (unsigned)(next / 100), (unsigned)(next % 100));
+  show_status_message(msg, 900, false);
+  request_header_draw();
+  printf("[KP:SPEED] enc2=%u.%02ux (q8=%u)\n",
+         (unsigned)(next / 100), (unsigned)(next % 100),
+         (unsigned)master_speed_target_q8);
+}
+
+static void reset_master_speed_to_unity(bool show_toast)
+{
+  master_speed_target_pct = 100u;
+  master_speed_target_q8 = 256u;
+  if (show_toast) {
+    show_status_message("SPD 1.00x", 900, false);
+  }
+  request_header_draw();
+  printf("[KP:SPEED] reset -> 1.00x (q8=256)\n");
 }
 
 static void service_master_speed_loop(uint32_t now)
@@ -33624,36 +33684,38 @@ static void service_master_speed_loop(uint32_t now)
                       beat_dance_flags(true));
   }
 
-  // Non-destructive 16.16/Q8 virtual clock scaling: shifts loop_start_msec by
-  // (real_dt - virtual_dt) without ever mutating loop_events or Undo history.
-  if (cur != 256u && dt > 0u && loop_playing && loop_length_fixed
-   && loop_length_msec > 0u && !music_loop_sync_active) {
-    master_speed_loop_frac_q8 += (int32_t)dt * (256 - (int32_t)cur);
-    const int32_t shift_ms = master_speed_loop_frac_q8 / 256;
-    if (shift_ms != 0) {
-      master_speed_loop_frac_q8 -= shift_ms * 256;
-      loop_start_msec += (uint32_t)shift_ms;
+  // Non-destructive 16.16/Q8 virtual clock scaling: shifts loop_start_msec AND
+  // standalone_90s_clock_origin_msec without ever mutating loop_events or Undo history.
+  if (cur != 256u && dt > 0u) {
+    if (loop_playing && loop_length_fixed && loop_length_msec > 0u && !music_loop_sync_active) {
+      master_speed_loop_frac_q8 += (int32_t)dt * (256 - (int32_t)cur);
+      const int32_t shift_ms = master_speed_loop_frac_q8 / 256;
+      if (shift_ms != 0) {
+        master_speed_loop_frac_q8 -= shift_ms * 256;
+        loop_start_msec += (uint32_t)shift_ms;
+      }
+    } else {
+      master_speed_loop_frac_q8 = 0;
+    }
+    if (!loop_playing && standalone_90s_clock_origin_msec != 0u) {
+      master_speed_90s_frac_q8 += (int32_t)dt * (256 - (int32_t)cur);
+      const int32_t shift_ms = master_speed_90s_frac_q8 / 256;
+      if (shift_ms != 0) {
+        master_speed_90s_frac_q8 -= shift_ms * 256;
+        standalone_90s_clock_origin_msec += (uint32_t)shift_ms;
+      }
+    } else {
+      master_speed_90s_frac_q8 = 0;
     }
   } else if (cur == 256u) {
     master_speed_loop_frac_q8 = 0;
+    master_speed_90s_frac_q8 = 0;
   }
 }
 
 static void service_master_speed_ui(uint32_t now)
 {
   service_tb303_ui(now);
-  if (knob_k_held && !knob_k_long_fired
-   && (uint32_t)(now - knob_k_press_msec) >= knob_k_long_press_ms) {
-    knob_k_long_fired = true;
-    const bool next_latched = !lever_speed_latched_mode;
-    lever_speed_latched_mode = next_latched;
-    lever_master_speed_enabled = true;
-    if (!next_latched && !lever_speed_up_held && !lever_speed_down_held) {
-      master_speed_target_q8 = 256u;
-    }
-    show_status_message(next_latched ? "SPEED: LATCHED" : "SPEED: MOMENTARY", 1200, false);
-    printf("[KP:SPEED] mode=%s\n", next_latched ? "LATCHED" : "MOMENTARY");
-  }
 }
 
 static void set_mode(sampler_mode_t mode) {
@@ -35703,6 +35765,9 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
     } else if (encoder == 2 && !any_performance_pad_pressed()) {
       // Left jog dial (ENC3) owns Master DJ Scratch in FX mode when no FX/mixer pad is held.
       trigger_master_scratch_jog(delta, M5.millis());
+    } else if (encoder == 1 && !any_performance_pad_pressed()) {
+      // Bottom-right dial (ENC2) adjusts latched Master Turntable Speed/Pitch in EFCT/FX mode too.
+      adjust_master_speed_dial(delta);
     }
   } else {
     if (encoder == 2) {
@@ -35712,6 +35777,9 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
         // Single-section performance default: left jog dial (ENC3) drives Master DJ Scratch.
         trigger_master_scratch_jog(delta, M5.millis());
       }
+    } else if (performance_knob_enc2_swap_active()) {
+      // Bottom-right dial (ENC2) adjusts latched Master Turntable Speed/Pitch during live performance.
+      adjust_master_speed_dial(delta);
     } else {
       page_selector_move(delta);
     }
@@ -36507,33 +36575,14 @@ static void handle_performance_lever_control(uint32_t mask, bool pressed)
     return;
   }
 
-  // Unify Top-Right Spring Lever (KNOB_L / KNOB_R) as Master Turntable Speed/Pitch
-  // across ALL performance modes including FX mode (Master DJ Scratch lives on ENC3).
-  if (lever_master_speed_enabled) {
-    if (down) { lever_speed_down_held = pressed; }
-    else { lever_speed_up_held = pressed; }
-    if (lever_speed_latched_mode) {
-      if (pressed) {
-        int32_t next = (int32_t)master_speed_target_q8
-                     + (down ? -master_speed_latched_step_q8 : master_speed_latched_step_q8);
-        if (std::abs(next - 256) <= (master_speed_latched_step_q8 / 2)) { next = 256; }
-        master_speed_target_q8 = (uint16_t)std::clamp<int32_t>(
-          next, master_speed_latched_min_q8, master_speed_latched_max_q8);
-        char msg[24];
-        snprintf(msg, sizeof(msg), "SPEED %u%%",
-                 (unsigned)(((uint32_t)master_speed_target_q8 * 100u + 128u) >> 8));
-        show_status_message(msg, 850, false);
-        printf("[KP:SPEED] latched=%u%% (q8=%u)\n",
-               (unsigned)(((uint32_t)master_speed_target_q8 * 100u + 128u) >> 8),
-               (unsigned)master_speed_target_q8);
-      }
-    } else {
-      if (lever_speed_up_held && !lever_speed_down_held) {
-        master_speed_target_q8 = master_speed_momentary_up_q8;
-      } else if (lever_speed_down_held && !lever_speed_up_held) {
-        master_speed_target_q8 = master_speed_momentary_down_q8;
-      } else {
-        master_speed_target_q8 = 256u;
+  // Performance-Mode Swap: Top-Right Spring Trigger (KNOB_L / KNOB_R) immediately
+  // steps PREVIOUS / NEXT page (1 flick = 1 page with 110ms spring-rebound guard).
+  if (performance_knob_enc2_swap_active()) {
+    if (pressed) {
+      const uint32_t now = M5.millis();
+      if ((int32_t)(now - knob_page_debounce_until_ms) >= 0) {
+        knob_page_debounce_until_ms = now + knob_page_debounce_ms;
+        move_performance_page(down ? -1 : 1);
       }
     }
     return;
@@ -36747,30 +36796,9 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     handle_performance_lever_control(bb::KNOB_R, false);
   }
   if ((pressed_edge & bb::KNOB_K) && !(assigned_local_control_mask & bb::KNOB_K)) {
-    knob_k_held = true;
-    knob_k_long_fired = false;
-    knob_k_press_msec = event_msec;
-  }
-  if ((released_edge & bb::KNOB_K) && !(assigned_local_control_mask & bb::KNOB_K)) {
-    const bool was_held = knob_k_held;
-    const bool was_long = knob_k_long_fired;
-    knob_k_held = false;
-    knob_k_long_fired = false;
-    if (was_held && !was_long) {
-      if (master_speed_target_q8 != 256u || master_speed_current_q8 != 256u) {
-        lever_speed_up_held = false;
-        lever_speed_down_held = false;
-        master_speed_target_q8 = 256u;
-        show_status_message("SPEED: 100%", 900, false);
-        printf("[KP:SPEED] reset -> 100%%\n");
-      } else {
-        const bool next_speed = !lever_master_speed_enabled;
-        lever_master_speed_enabled = next_speed;
-        lever_speed_up_held = false;
-        lever_speed_down_held = false;
-        show_status_message(next_speed ? "LEVER: SPEED" : "LEVER: ORIGINAL", 1200, false);
-        printf("[KP:SPEED] lever=%s\n", next_speed ? "SPEED" : "ORIGINAL");
-      }
+    if (performance_knob_enc2_swap_active()) {
+      // Push spring lever straight in: instant 1-press reset of Master Speed/Pitch to 1.00x
+      reset_master_speed_to_unity(true);
     }
   }
 
