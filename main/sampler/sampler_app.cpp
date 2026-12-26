@@ -1561,6 +1561,18 @@ static uint32_t loop_prev_pos_ms = 0;
 #if !defined(M5UNIFIED_PC_BUILD)
 static TaskHandle_t loop_clock_task_handle = nullptr;
 static volatile bool loop_service_busy = false;
+struct loop_clock_lock_t {
+  loop_clock_lock_t() {
+    while (__atomic_exchange_n(&loop_service_busy, true, __ATOMIC_ACQUIRE)) {
+#if !defined(M5UNIFIED_PC_BUILD)
+      vTaskDelay(1);
+#endif
+    }
+  }
+  ~loop_clock_lock_t() {
+    __atomic_store_n(&loop_service_busy, false, __ATOMIC_RELEASE);
+  }
+};
 #endif
 // A running Music deck is a more accurate long-term clock than millisecond
 // polling. Rec adopts its exact output-frame position when both start together.
@@ -1869,9 +1881,9 @@ struct tb303_looper_state_t {
   uint32_t filter_last_ms = 0;
   uint8_t cur_cutoff = 127;
   uint8_t cur_resonance = 0;
-  bool fn2_held = false;
-  bool fn2_long_fired = false;
-  uint32_t fn2_press_ms = 0;
+  bool tone_btn_held = false;
+  bool tone_btn_long_fired = false;
+  uint32_t tone_btn_press_ms = 0;
   bool mute_btn_held = false;
   bool mute_btn_restore_pending = false;
   bool mute_btn_long_cleared = false;
@@ -3332,25 +3344,14 @@ static uint8_t fn_to_button(uint8_t fn) {
 
 static const pad_color_t& pad_colors(int pad) {
   if (current_page == performance_page_t::tb303 && pad == 11) {
-    static constexpr pad_color_t mute_armed   = { 0x601820u, 0xF03840u, 0x240408u, 0xFF2830u };
-    static constexpr pad_color_t restore_rdy  = { 0x165828u, 0x30F068u, 0x062810u, 0x20FF58u };
-    static constexpr pad_color_t mute_idle    = { 0x20202Au, 0x585868u, 0x08080Cu, 0x30303Cu };
-    if (!tb303_free) {
-      if (tb303_looper.active_mask != 0) { return mute_armed; }
-      if (tb303_looper.saved_mask != 0) { return restore_rdy; }
-    }
-    return mute_idle;
+    static constexpr pad_color_t tone_off = { 0x203414u, 0x98E028u, 0x101C08u, 0xA8FF30u };
+    static constexpr pad_color_t tone_flt = { 0x165438u, 0x38FFA8u, 0x0A3020u, 0x30FFA8u };
+    return tb303_looper.auto_filter ? tone_flt : tone_off;
   }
   if (current_page == performance_page_t::ep90s && pad >= 8) {
     if (pad == 11) {
-      static constexpr pad_color_t mute_armed   = { 0x601820u, 0xF03840u, 0x240408u, 0xFF2830u };
-      static constexpr pad_color_t restore_rdy  = { 0x165828u, 0x30F068u, 0x062810u, 0x20FF58u };
-      static constexpr pad_color_t mute_idle    = { 0x20202Au, 0x585868u, 0x08080Cu, 0x30303Cu };
-      if (ep90s_free_mode != free_mode_t::all_hit) {
-        if (ep90s_any_toggle_active()) { return mute_armed; }
-        if (ep90s_any_toggle_saved()) { return restore_rdy; }
-      }
-      return mute_idle;
+      static constexpr pad_color_t ep_sel = { 0x123850u, 0x48C8FFu, 0x081C2Cu, 0x40C0FFu };
+      return ep_sel;
     }
     static constexpr pad_color_t drum_808 = { 0x5A2030u, 0xFF5878u, 0x240810u, 0xFF4068u };
     static constexpr pad_color_t cow_808  = { 0x584010u, 0xFFD038u, 0x241804u, 0xFFC020u };
@@ -3426,8 +3427,8 @@ static bool pad_highlighted(int pad) {
     if (pad >= 0 && pad < 11) {
       if (!tb303_free && ((tb303_looper.active_mask & (1u << pad)) != 0)) { return true; }
       if (tb303_free && ((tb303_looper.key_held_mask & (1u << pad)) != 0)) { return true; }
-    } else if (pad == 11 && !tb303_free) {
-      if (tb303_looper.active_mask != 0 || tb303_looper.saved_mask != 0) { return true; }
+    } else if (pad == 11 && tb303_looper.auto_filter) {
+      return true;
     }
   }
   if (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit) {
@@ -3435,7 +3436,6 @@ static bool pad_highlighted(int pad) {
      && ((ep90s_state.synth_mask & (1u << pad)) != 0)) { return true; }
     if (!free_btm_is_hit(ep90s_free_mode) && pad >= 8 && pad < 11
      && ((ep90s_state.drum_mask & (1u << (pad - 8))) != 0)) { return true; }
-    if (pad == 11 && (ep90s_any_toggle_active() || ep90s_any_toggle_saved())) { return true; }
   }
   return pads[pad].pressed || pads[pad].playing_shown || recording_pad == pad || edit_pad == pad
       || (has_pattern_play(current_page) && !free_play_for(current_page) && part_pattern[(int)current_page].has_saved_phrase && loop_playing
@@ -3672,7 +3672,17 @@ static void update_fn_led(int fn) {
   if (fn == 1 && current_page == performance_page_t::music
    && active_mix().muted[(uint8_t)mixer_part_t::music]) { active = true; }
   const auto action = fn_action_style(fn);
-  const uint32_t surface = action.label ? action.bg : active ? fn_color.bg_hi : fn_color.bg;
+  uint32_t surface = action.label ? action.bg : active ? fn_color.bg_hi : fn_color.bg;
+  if (!action.label && fn == 1 && current_mode == sampler_mode_t::mode_play) {
+    const bool m_active = (current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit && tr909_any_toggle_active())
+                       || (current_page == performance_page_t::tb303 && !tb303_free && tb303_looper.active_mask != 0)
+                       || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && ep90s_any_toggle_active());
+    const bool m_restore = (current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit && !tr909_any_toggle_active() && tr909_any_toggle_saved())
+                        || (current_page == performance_page_t::tb303 && !tb303_free && tb303_looper.active_mask == 0 && tb303_looper.saved_mask != 0)
+                        || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && !ep90s_any_toggle_active() && ep90s_any_toggle_saved());
+    if (m_active) { surface = active ? 0xFF5860u : 0xC82C34u; }
+    else if (m_restore) { surface = active ? 0x60FF88u : 0x28D85Cu; }
+  }
   kp::system_registry->rgbled_control.setColor(fn_to_button(fn), led_from_rgb24(surface));
 }
 
@@ -6887,7 +6897,11 @@ static const char* fn_information_text(void)
         return "TOUCH PLAY";
       }
       if (current_mode == sampler_mode_t::mode_play && current_page == performance_page_t::tb303) {
-        return tb303_looper.auto_filter ? "303 FLT:ON" : "303 TONE/FLT";
+        if (!tb303_free) {
+          if (tb303_looper.active_mask != 0) { return "303 ALL MUTE"; }
+          if (tb303_looper.saved_mask != 0) { return "303 DROP! RESTORE"; }
+        }
+        return "303 MUTE";
       }
       if (current_mode == sampler_mode_t::mode_play && current_page == performance_page_t::tr909) {
         if (tr909_free_mode != free_mode_t::all_hit) {
@@ -6897,7 +6911,11 @@ static const char* fn_information_text(void)
         return "909 MUTE";
       }
       if (current_mode == sampler_mode_t::mode_play && current_page == performance_page_t::ep90s) {
-        return "TR-808 EP SOUND";
+        if (ep90s_free_mode != free_mode_t::all_hit) {
+          if (ep90s_any_toggle_active()) { return "808 ALL MUTE"; }
+          if (ep90s_any_toggle_saved()) { return "808 DROP! RESTORE"; }
+        }
+        return "808 MUTE";
       }
       return "MUTE SEQUENCE";
     }
@@ -8029,13 +8047,13 @@ static void draw_wave(void) {
           snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : LOOPER (%u ON) %s",
             (unsigned)on_cnt, key_names[harmony_key()]);
         } else if (tb303_looper.saved_mask != 0) {
-          snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : MUTED (P4=DROP!)");
+          snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : MUTED (Fn2=DROP!)");
         } else {
           snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : LOOPER (%s MinPent)",
             key_names[harmony_key()]);
         }
       }
-      snprintf(lines[line_count++], sizeof(lines[0]), "SIDE:Pat Fn2:Ton/Flt Fn3:Md");
+      snprintf(lines[line_count++], sizeof(lines[0]), "Fn2:Mute/Drp Fn3:Md SIDE:Pt");
     } else if (current_page == performance_page_t::ep90s) {
       title = "TR-808";
       snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %u/4 %s%s",
@@ -8050,18 +8068,18 @@ static void draw_wave(void) {
       for (uint8_t i = 0; i < 8; ++i) { if (ep90s_state.synth_mask & (1u << i)) ++ep_on; }
       const bool ep_muted = (ep90s_free_mode != free_mode_t::all_hit)
                          && !ep90s_any_toggle_active() && ep90s_any_toggle_saved();
-      const char* ep_mode_str = ep_muted ? "MUTED (P4=DROP!)"
+      const char* ep_mode_str = ep_muted ? "MUTED (Fn2=DROP!)"
                                          : ((ep_on > 0) ? "LAYER ON" : "TOGGLE JAM");
       if (ep90s_free_mode == free_mode_t::all_hit) {
         ep_mode_str = "KEY+808 FREE";
       } else if (ep90s_free_mode == free_mode_t::top_auto_btm_hit) {
-        ep_mode_str = ep_muted ? "1-2A MUTED (DROP!)" : "1-2:AUTO 3:HIT";
+        ep_mode_str = ep_muted ? "1-2A MUTED (Fn2=DRP)" : "1-2:AUTO 3:HIT";
       } else if (ep90s_free_mode == free_mode_t::top_hit_btm_auto) {
-        ep_mode_str = ep_muted ? "3A MUTED (DROP!)" : "1-2:KEY 3:808A";
+        ep_mode_str = ep_muted ? "3A MUTED (Fn2=DROP!)" : "1-2:KEY 3:808A";
       }
       snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : %s (%s)",
         ep_mode_str, key_names[harmony_key()]);
-      snprintf(lines[line_count++], sizeof(lines[0]), "Fn2:Sound Fn3:MODE SIDE:Beat");
+      snprintf(lines[line_count++], sizeof(lines[0]), "Fn2:Mute/Drp Fn3:Md SIDE:Bt");
     } else {
       title = "BEAT";
       snprintf(lines[line_count++], sizeof(lines[0]), "Type   : %s",
@@ -8618,16 +8636,13 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     if (top_on || mid_on || bot_on) { background = c.bg_hi; }
   } else if (current_page == performance_page_t::tb303) {
     if (pad == 11) {
-      background = (!tb303_free && (tb303_looper.active_mask != 0 || tb303_looper.saved_mask != 0))
-        ? c.bg_hi : c.bg;
+      background = (tb303_looper.auto_filter || pads[pad].pressed) ? c.bg_hi : c.bg;
     } else if (!tb303_free && ((tb303_looper.active_mask & (1u << pad)) != 0)) {
       background = c.bg_hi;
     }
   } else if (current_page == performance_page_t::ep90s) {
     if (pad == 11) {
-      background = (ep90s_free_mode != free_mode_t::all_hit
-                    && (ep90s_any_toggle_active() || ep90s_any_toggle_saved()))
-        ? c.bg_hi : c.bg;
+      background = pads[pad].pressed ? c.bg_hi : c.bg;
     } else if (ep90s_free_mode != free_mode_t::all_hit) {
       const bool syn_on = (!free_top_is_hit(ep90s_free_mode) && pad < 8 && ((ep90s_state.synth_mask & (1u << pad)) != 0));
       const bool drm_on = (!free_btm_is_hit(ep90s_free_mode) && pad >= 8 && pad < 11 && ((ep90s_state.drum_mask & (1u << (pad - 8))) != 0));
@@ -9013,11 +9028,17 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     const bool muted = loop_is_muted(current_page, (uint8_t)pad);
     bool label_drawn = false;
     if (current_page == performance_page_t::tb303 && pad == 11) {
-      const bool drop_rdy = !tb303_free && tb303_looper.active_mask == 0 && tb303_looper.saved_mask != 0;
-      const bool mute_rdy = !tb303_free && tb303_looper.active_mask != 0;
-      const uint32_t fg = drop_rdy ? 0x08080Cu : (mute_rdy ? 0xFFFFFFu : 0x9090C0u);
-      draw_icon(d, mute_rdy ? icon_t::volume : icon_t::mute,
-                x + pad_w / 2, y + cell_h / 2, 9, fg, background);
+      const bool lit = tb303_looper.auto_filter || pads[pad].pressed;
+      const uint32_t fg = lit ? 0x08080Cu : 0xB8E020u;
+      d.setTextSize(1);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(fg, background);
+      d.setFont(&fonts::efontJA_10_b);
+      d.drawString(tb303_looper.auto_filter ? "303 FLT" : "303", x + pad_w / 2, y + 12);
+      d.setFont(&fonts::efontJA_16_b);
+      char vbuf[8];
+      snprintf(vbuf, sizeof(vbuf), "%u/%u", (unsigned)(tb303_variant + 1u), (unsigned)tb303_variant_count);
+      d.drawString(vbuf, x + pad_w / 2, y + 28);
       label_drawn = true;
     } else if (current_page == performance_page_t::tr909) {
       d.setFont(&fonts::efontJA_10_b);
@@ -9064,12 +9085,16 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       }
       label_drawn = true;
     } else if (current_page == performance_page_t::ep90s && pad == 11) {
-      const bool has_auto = (ep90s_free_mode != free_mode_t::all_hit);
-      const bool drop_rdy = has_auto && !ep90s_any_toggle_active() && ep90s_any_toggle_saved();
-      const bool mute_rdy = has_auto && ep90s_any_toggle_active();
-      const uint32_t fg = drop_rdy ? 0x08080Cu : (mute_rdy ? 0xFFFFFFu : 0x9090C0u);
-      draw_icon(d, mute_rdy ? icon_t::volume : icon_t::mute,
-                x + pad_w / 2, y + cell_h / 2, 9, fg, background);
+      const uint32_t fg = pads[pad].pressed ? 0x08080Cu : 0x48C8FFu;
+      d.setTextSize(1);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(fg, background);
+      d.setFont(&fonts::efontJA_10_b);
+      d.drawString("EP", x + pad_w / 2, y + 12);
+      d.setFont(&fonts::efontJA_16_b);
+      char vbuf[8];
+      snprintf(vbuf, sizeof(vbuf), "%u/%u", (unsigned)(ep90s_variant + 1u), (unsigned)ep90s_variant_count);
+      d.drawString(vbuf, x + pad_w / 2, y + 28);
       label_drawn = true;
     } else if (current_page == performance_page_t::ep90s && pad >= 8) {
       static constexpr const char* d_line1[3] = { "808",   "808", "808"   };
@@ -9432,14 +9457,23 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
    && active_mix().muted[(uint8_t)mixer_part_for_page(current_page)]) {
     active = true;
   }
-  const bool tr909_fn2_mute = fn == 1 && current_mode == sampler_mode_t::mode_play
-      && current_page == performance_page_t::tr909 && edit_pad < 0
+  const bool custom_90s_fn2_page = (current_page == performance_page_t::tr909
+                                 || current_page == performance_page_t::tb303
+                                 || current_page == performance_page_t::ep90s);
+  const bool custom_90s_fn2_mute = fn == 1 && current_mode == sampler_mode_t::mode_play
+      && custom_90s_fn2_page && edit_pad < 0
       && !post_chop_prompt_active && !post_chop_fn2_engaged && !post_chop_fn3_engaged;
-  const bool tr909_fn2_active = tr909_fn2_mute && tr909_free_mode != free_mode_t::all_hit && tr909_any_toggle_active();
-  const bool tr909_fn2_restore = tr909_fn2_mute && tr909_free_mode != free_mode_t::all_hit && !tr909_any_toggle_active() && tr909_any_toggle_saved();
+  const bool custom_90s_fn2_active = custom_90s_fn2_mute
+      && ((current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit && tr909_any_toggle_active())
+       || (current_page == performance_page_t::tb303 && !tb303_free && tb303_looper.active_mask != 0)
+       || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && ep90s_any_toggle_active()));
+  const bool custom_90s_fn2_restore = custom_90s_fn2_mute
+      && ((current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit && !tr909_any_toggle_active() && tr909_any_toggle_saved())
+       || (current_page == performance_page_t::tb303 && !tb303_free && tb303_looper.active_mask == 0 && tb303_looper.saved_mask != 0)
+       || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && !ep90s_any_toggle_active() && ep90s_any_toggle_saved()));
   uint32_t bg = active ? fn_color.bg_hi : fn_color.bg;
-  if (tr909_fn2_active) { bg = active ? 0xFF5860u : 0xC82C34u; }
-  else if (tr909_fn2_restore) { bg = active ? 0x60FF88u : 0x28D85Cu; }
+  if (custom_90s_fn2_active) { bg = active ? 0xFF5860u : 0xC82C34u; }
+  else if (custom_90s_fn2_restore) { bg = active ? 0x60FF88u : 0x28D85Cu; }
   const bool free_button = fn == 2 && current_mode == sampler_mode_t::mode_play
       && has_pattern_play(current_page) && edit_pad < 0
       && !post_chop_prompt_active && !post_chop_fn2_engaged && !post_chop_fn3_engaged;
@@ -9488,9 +9522,9 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
       const bool playing = sound_page_preview_active;
       draw_icon(d, playing ? icon_t::stop : icon_t::volume, cx, cy, s,
                 active ? 0xFFFFFFu : playing ? button_red : edit_preview_label_color, bg);
-    } else if (fn == 1 && current_page == performance_page_t::tr909) {
-      const uint32_t fg = tr909_fn2_restore ? 0x08080Cu : (tr909_fn2_active ? 0xFFFFFFu : color);
-      draw_icon(d, tr909_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
+    } else if (fn == 1 && custom_90s_fn2_page) {
+      const uint32_t fg = custom_90s_fn2_restore ? 0x08080Cu : (custom_90s_fn2_active ? 0xFFFFFFu : color);
+      draw_icon(d, custom_90s_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else if (current_page == performance_page_t::sample || beat_sound_surface(current_page)) {
@@ -9507,27 +9541,9 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
       }
     } else if (fn == 1 && current_page == performance_page_t::melody) {
       draw_icon(d, icon_t::touch, cx, cy, s, active ? 0xFFFFFFu : 0xB080FFu, bg);
-    } else if (fn == 1 && current_page == performance_page_t::tb303) {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu : 0xB8E020u, bg);
-      d.drawString("303", cx, cy - 8);
-      char vbuf[8];
-      snprintf(vbuf, sizeof(vbuf), "%u/%u", (unsigned)(tb303_variant + 1u), (unsigned)tb303_variant_count);
-      d.drawString(vbuf, cx, cy + 8);
-    } else if (fn == 1 && current_page == performance_page_t::ep90s) {
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(active ? 0xFFFFFFu : 0x48C8FFu, bg);
-      d.drawString("EP", cx, cy - 8);
-      char vbuf[8];
-      snprintf(vbuf, sizeof(vbuf), "%u/%u", (unsigned)(ep90s_variant + 1u), (unsigned)ep90s_variant_count);
-      d.drawString(vbuf, cx, cy + 8);
-    } else if (fn == 1 && current_page == performance_page_t::tr909) {
-      const uint32_t fg = tr909_fn2_restore ? 0x08080Cu : (tr909_fn2_active ? 0xFFFFFFu : color);
-      draw_icon(d, tr909_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
+    } else if (fn == 1 && custom_90s_fn2_page) {
+      const uint32_t fg = custom_90s_fn2_restore ? 0x08080Cu : (custom_90s_fn2_active ? 0xFFFFFFu : color);
+      draw_icon(d, custom_90s_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else if (has_pattern_play(current_page)) {
@@ -9553,9 +9569,9 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
         draw_icon(d, loop_playing ? icon_t::stop : icon_t::play, cx, cy, s,
                   active ? 0xFFFFFFu : loop_playing ? button_red : button_green_label, bg);
       }
-    } else if (fn == 1 && current_page == performance_page_t::tr909) {
-      const uint32_t fg = tr909_fn2_restore ? 0x08080Cu : (tr909_fn2_active ? 0xFFFFFFu : color);
-      draw_icon(d, tr909_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
+    } else if (fn == 1 && custom_90s_fn2_page) {
+      const uint32_t fg = custom_90s_fn2_restore ? 0x08080Cu : (custom_90s_fn2_active ? 0xFFFFFFu : color);
+      draw_icon(d, custom_90s_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else {
@@ -9572,9 +9588,9 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
       } else {
         draw_icon(d, icon_t::play, cx, cy, s, active ? 0xFFFFFFu : button_green_label, bg);
       }
-    } else if (fn == 1 && current_page == performance_page_t::tr909) {
-      const uint32_t fg = tr909_fn2_restore ? 0x08080Cu : (tr909_fn2_active ? 0xFFFFFFu : color);
-      draw_icon(d, tr909_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
+    } else if (fn == 1 && custom_90s_fn2_page) {
+      const uint32_t fg = custom_90s_fn2_restore ? 0x08080Cu : (custom_90s_fn2_active ? 0xFFFFFFu : color);
+      draw_icon(d, custom_90s_fn2_active ? icon_t::volume : icon_t::mute, cx, cy, s, fg, bg);
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else {
@@ -25583,6 +25599,16 @@ static void release_synth_trigger(performance_page_t page, uint8_t pad,
       send_sam_midi(kp::def::midi::note_off | channel, state.notes[i], 0);
     }
   }
+  // Defensive sweep: release any remaining voice still owned by (owner, pad) so rapid
+  // retriggers can never leave a looped .ktsynth voice orphaned and buzzing.
+  if (owner == pitched_voice_owner_t::tb303 || owner == pitched_voice_owner_t::ep90s) {
+    for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+      if (pitched_voice_state[v].owner == owner && pitched_voice_state[v].trigger == pad) {
+        release_pitched_audio_voice(v, 0, probe_kind);
+        pitched_voice_state[v] = {};
+      }
+    }
+  }
   state = {};
 }
 
@@ -25599,12 +25625,29 @@ static void stop_synth_trigger(performance_page_t page, uint8_t pad)
     return;
   }
   const uint8_t channel = page_midi_channel(page);
+  const pitched_voice_owner_t owner = page == performance_page_t::chord
+    ? pitched_voice_owner_t::chord
+    : page == performance_page_t::bass ? pitched_voice_owner_t::bass
+    : page == performance_page_t::tb303 ? pitched_voice_owner_t::tb303
+    : page == performance_page_t::ep90s ? pitched_voice_owner_t::ep90s
+                                        : pitched_voice_owner_t::melody;
   for (uint8_t i = 0; i < state.note_count; ++i) {
     if (!state.midi && state.voices[i] != 0xFF) {
-      stop_pitched_audio_voice(state.voices[i]);
-      pitched_voice_state[state.voices[i]] = {};
+      const uint8_t voice = state.voices[i];
+      if (pitched_voice_state[voice].owner == owner
+       && pitched_voice_state[voice].trigger == pad
+       && pitched_voice_state[voice].generation == state.voice_generation[i]) {
+        stop_pitched_audio_voice(voice);
+        pitched_voice_state[voice] = {};
+      }
     } else if (state.midi) {
       send_sam_midi(kp::def::midi::note_off | channel, state.notes[i], 0);
+    }
+  }
+  for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+    if (pitched_voice_state[v].owner == owner && pitched_voice_state[v].trigger == pad) {
+      stop_pitched_audio_voice(v);
+      pitched_voice_state[v] = {};
     }
   }
   state = {};
@@ -25616,6 +25659,19 @@ static void stop_synth_page(performance_page_t page)
    || page == performance_page_t::tr909) { return; }
   for (uint8_t pad = 0; pad < def::pad::pad_count; ++pad) {
     stop_synth_trigger(page, pad);
+  }
+  // Sweep ALL voices owned by this page so no orphaned/slid looped voice can ever survive MUTE/STOP.
+  const pitched_voice_owner_t owner = page == performance_page_t::chord
+    ? pitched_voice_owner_t::chord
+    : page == performance_page_t::bass ? pitched_voice_owner_t::bass
+    : page == performance_page_t::tb303 ? pitched_voice_owner_t::tb303
+    : page == performance_page_t::ep90s ? pitched_voice_owner_t::ep90s
+                                        : pitched_voice_owner_t::melody;
+  for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+    if (pitched_voice_state[v].owner == owner) {
+      stop_pitched_audio_voice(v);
+      pitched_voice_state[v] = {};
+    }
   }
 }
 
@@ -26027,6 +26083,18 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       (uint16_t)std::min<uint32_t>(512, ((uint32_t)layer2->volume_q8 * settings.volume) / 100));
     if (use_velocity) { layer2_volume_q8 = layer2_volume_q8 * sanitize_beat_velocity(velocity) / 127; }
   }
+  // Hardware failsafe auto-release for finite-gate looped TB-303 & TR-808 notes so a
+  // sustain-looped .ktsynth voice can NEVER stay stuck buzzing even under extreme rapid tapping.
+  uint16_t failsafe_auto_release_ms = 0;
+  if (sustain) {
+    if (page == performance_page_t::tb303
+     && (!live_performance || !tb303_free || tb303_looper.hold_auto_mask != 0)) {
+      failsafe_auto_release_ms = 450u;
+    } else if (page == performance_page_t::ep90s
+     && (!live_performance || !free_top_is_hit(ep90s_free_mode) || ep90s_state.hold_auto_synth_mask != 0)) {
+      failsafe_auto_release_ms = 850u;
+    }
+  }
   for (uint8_t i = 0; i < note_count; ++i) {
     uint8_t voice = allocate_pitched_voice(owner, pad, notes[i], live_performance);
     state.notes[i] = notes[i];
@@ -26036,7 +26104,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       slot.pcm + source_start, source_frames, slot.sample_rate,
       sustain, slot.reverse, volume_q8,
       sample_pitch_for_note(slot, notes[i]), slot.synth_attack_ms, slot.synth_release_ms,
-      sustain_start, sustain_end, sustain_crossfade, 0,
+      sustain_start, sustain_end, sustain_crossfade, failsafe_auto_release_ms,
       // Chords are up to four simultaneous Pad voices. Their 48kHz source
       // remains clear with nearest-neighbour pitch stepping, while avoiding
       // four extra PSRAM reads per frame that previously stalled UI changes.
@@ -28046,43 +28114,51 @@ static void stop_baseline_voices_only(void)
 
 static void stop_all_baseline_and_90s(void)
 {
-  stop_acid_rhythm_state(true);
-  stop_tr909_rhythm_state(true, true);
-  stop_tb303_looper_and_legato(true, true);
-  stop_ep90s_state(true, true);
-  standalone_90s_clock_origin_msec = 0;
-  standalone_90s_last_tick_step = -1;
-  close_pattern_pads_now();
-  reset_part_pattern_inputs();
+  {
+    loop_clock_lock_t lock;
+    stop_acid_rhythm_state(true);
+    stop_tr909_rhythm_state(true, true);
+    stop_tb303_looper_and_legato(true, true);
+    stop_ep90s_state(true, true);
+    standalone_90s_clock_origin_msec = 0;
+    standalone_90s_last_tick_step = -1;
+    close_pattern_pads_now();
+    reset_part_pattern_inputs();
+    if (!loop_playing) {
+      stop_synth_page(performance_page_t::tb303);
+      stop_synth_page(performance_page_t::ep90s);
+      stop_beat_voices(true);
+    }
+  }
   if (loop_playing) {
     finish_performance_recording();
-    loop_playing = false;
-    music_loop_sync_active = false;
-    music_loop_sync_last_pos_ms = 0;
-    loop_prev_pos_ms = 0;
-    for (int i = 0; i < (int)def::pad::pad_count; ++i) {
-      loop_deferred_live_pad[i] = false;
-      loop_deferred_live_layer[i] = 0;
+    {
+      loop_clock_lock_t lock;
+      loop_playing = false;
+      music_loop_sync_active = false;
+      music_loop_sync_last_pos_ms = 0;
+      loop_prev_pos_ms = 0;
+      for (int i = 0; i < (int)def::pad::pad_count; ++i) {
+        loop_deferred_live_pad[i] = false;
+        loop_deferred_live_layer[i] = 0;
+      }
+      clear_synth_runtime();
+      reset_page_pitch_bend(performance_page_t::melody, true);
+      reset_page_pitch_bend(performance_page_t::bass, true);
+      std::fill(pitch_bend_record_layer,
+                pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
+      sampler_audio_t::stopAll();
+      clear_sample_grid_loops();
     }
-    clear_synth_runtime();
-    reset_page_pitch_bend(performance_page_t::melody, true);
-    reset_page_pitch_bend(performance_page_t::bass, true);
-    std::fill(pitch_bend_record_layer,
-              pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
-    sampler_audio_t::stopAll();
-    clear_sample_grid_loops();
     apply_synth_tones(true);
     loop_reset_recording_state_if_empty();
-  } else {
-    stop_synth_page(performance_page_t::tb303);
-    stop_synth_page(performance_page_t::ep90s);
-    stop_beat_voices(true);
   }
   espnow::enqueueStop(beat_dance_flags(false));
   show_status_message("ALL STOP", 1100, false);
   request_grid_draw();
   request_wave_draw();
   request_fn_draw(0);
+  request_fn_draw(1);
   request_fn_draw(1);
   update_all_leds();
 }
@@ -30019,50 +30095,54 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       }
       // FREE:OFF / FREE:1-2A — Rows 1 & 2 (pads 0..7) unified toggle AUTO (1st press ON, 2nd press OFF)
       const uint8_t bit = (pad < 4) ? (uint8_t)(1u << (pad + 4)) : (uint8_t)(1u << (pad - 4));
-      const bool was_any = any_90s_engine_running();
-      const bool was_idle = !tr909_any_toggle_active();
-      const bool fill_was_empty = (tr909_rhythm.fill_mask == 0);
-      const bool restoring_from_mute = (was_idle && tr909_any_toggle_saved());
-      if (restoring_from_mute) {
-        tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
-        tr909_rhythm.fill_mask = (uint8_t)(tr909_rhythm.saved_fill_mask | bit);
-      } else {
-        tr909_rhythm.fill_mask ^= bit;
-      }
-      tr909_rhythm.saved_mask = 0;
-      tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
-      tr909_rhythm.mute_btn_held = false;
-      tr909_rhythm.mute_btn_restore_pending = false;
-      tr909_rhythm.mute_btn_long_cleared = false;
-      const bool pad_now_on = (tr909_rhythm.fill_mask & bit) != 0;
-      const bool any_now_on = tr909_any_toggle_active();
-      if (any_now_on) {
-        if (!was_any && !loop_playing) {
-          standalone_90s_clock_origin_msec = now;
-          standalone_90s_last_tick_step = -1;
+      bool restoring_from_mute = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_any = any_90s_engine_running();
+        const bool was_idle = !tr909_any_toggle_active();
+        const bool fill_was_empty = (tr909_rhythm.fill_mask == 0);
+        restoring_from_mute = (was_idle && tr909_any_toggle_saved());
+        if (restoring_from_mute) {
+          tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
+          tr909_rhythm.fill_mask = (uint8_t)(tr909_rhythm.saved_fill_mask | bit);
+        } else {
+          tr909_rhythm.fill_mask ^= bit;
         }
-        if (was_idle) {
-          tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
-        }
-        if (fill_was_empty && tr909_rhythm.fill_mask != 0) {
-          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
-        } else if (tr909_rhythm.fill_mask == 0) {
-          tr909_rhythm.fill_step = 0;
-        }
-        if (pad == 0 && pad_now_on) {
-          // Crash toggle ON onset: Stack-chan Crash Banzai cue (note 9)
-          espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
-                                     beat_dance_bpm_x10(), beat_dance_flags(true));
-        }
-        service_tr909_rhythm(now);
-      } else {
-        tr909_rhythm.fill_step = 0;
-        if (tr909_rhythm.hold_auto_mask == 0) {
-          tr909_rhythm.last_step = -1;
-          if (!any_90s_engine_running()) {
-            standalone_90s_clock_origin_msec = 0;
+        tr909_rhythm.saved_mask = 0;
+        tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+        tr909_rhythm.mute_btn_held = false;
+        tr909_rhythm.mute_btn_restore_pending = false;
+        tr909_rhythm.mute_btn_long_cleared = false;
+        const bool pad_now_on = (tr909_rhythm.fill_mask & bit) != 0;
+        const bool any_now_on = tr909_any_toggle_active();
+        if (any_now_on) {
+          if (!was_any && !loop_playing) {
+            standalone_90s_clock_origin_msec = now;
             standalone_90s_last_tick_step = -1;
+          }
+          if (was_idle) {
+            tr909_rhythm.start_msec = now;
+            tr909_rhythm.last_step = sync_90s_entry_last_step(now);
+          }
+          if (fill_was_empty && tr909_rhythm.fill_mask != 0) {
+            tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
+          } else if (tr909_rhythm.fill_mask == 0) {
+            tr909_rhythm.fill_step = 0;
+          }
+          if (pad == 0 && pad_now_on) {
+            // Crash toggle ON onset: Stack-chan Crash Banzai cue (note 9)
+            espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+          }
+          service_tr909_rhythm(now);
+        } else {
+          tr909_rhythm.fill_step = 0;
+          if (tr909_rhythm.hold_auto_mask == 0) {
+            tr909_rhythm.last_step = -1;
+            if (!any_90s_engine_running()) {
+              standalone_90s_clock_origin_msec = 0;
+              standalone_90s_last_tick_step = -1;
+            }
           }
         }
       }
@@ -30095,41 +30175,45 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     }
     // FREE:OFF / FREE:3A — Bottom Row pads 8..11: 4 Groove Toggles (2&4 Snare/Clap, Offbeat OHH, 16th CHH, 4/4 Kick)
     const uint8_t bit = (uint8_t)(1u << (pad - 8));
-    const bool was_any = any_90s_engine_running();
-    const bool was_idle = !tr909_any_toggle_active();
-    const bool restoring_from_mute = (was_idle && tr909_any_toggle_saved());
-    if (restoring_from_mute) {
-      tr909_rhythm.groove_mask = (uint8_t)(tr909_rhythm.saved_mask | bit);
-      tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
-    } else {
-      tr909_rhythm.groove_mask ^= bit;
-    }
-    tr909_rhythm.saved_mask = 0;
-    tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
-    tr909_rhythm.mute_btn_held = false;
-    tr909_rhythm.mute_btn_restore_pending = false;
-    tr909_rhythm.mute_btn_long_cleared = false;
-    const bool any_now_on = tr909_any_toggle_active();
-    if (any_now_on) {
-      if (!was_any && !loop_playing) {
-        standalone_90s_clock_origin_msec = now;
-        standalone_90s_last_tick_step = -1;
+    bool restoring_from_mute = false;
+    {
+      loop_clock_lock_t lock;
+      const bool was_any = any_90s_engine_running();
+      const bool was_idle = !tr909_any_toggle_active();
+      restoring_from_mute = (was_idle && tr909_any_toggle_saved());
+      if (restoring_from_mute) {
+        tr909_rhythm.groove_mask = (uint8_t)(tr909_rhythm.saved_mask | bit);
+        tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
+      } else {
+        tr909_rhythm.groove_mask ^= bit;
       }
-      if (was_idle) {
-        tr909_rhythm.start_msec = now;
-        tr909_rhythm.last_step = sync_90s_entry_last_step(now);
-      }
-      if (tr909_rhythm.fill_mask != 0) {
-        tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
-      }
-      service_tr909_rhythm(now);
-    } else {
-      tr909_rhythm.fill_step = 0;
-      if (tr909_rhythm.hold_auto_mask == 0) {
-        tr909_rhythm.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
+      tr909_rhythm.saved_mask = 0;
+      tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+      tr909_rhythm.mute_btn_held = false;
+      tr909_rhythm.mute_btn_restore_pending = false;
+      tr909_rhythm.mute_btn_long_cleared = false;
+      const bool any_now_on = tr909_any_toggle_active();
+      if (any_now_on) {
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
           standalone_90s_last_tick_step = -1;
+        }
+        if (was_idle) {
+          tr909_rhythm.start_msec = now;
+          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
+        }
+        if (tr909_rhythm.fill_mask != 0) {
+          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
+        }
+        service_tr909_rhythm(now);
+      } else {
+        tr909_rhythm.fill_step = 0;
+        if (tr909_rhythm.hold_auto_mask == 0) {
+          tr909_rhythm.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
         }
       }
     }
@@ -30144,44 +30228,12 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
   if (current_page == performance_page_t::tb303) {
     const uint32_t now = performance_event_time();
     if (pad == 11) {
-      // Bottom-Right corner button: Pro MUTE (0ms press) / RESTORE (short tap release) / CLEAR (550ms hold)
-      if (!tb303_free) {
-        if (tb303_looper.active_mask != 0) {
-          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
-          tb303_looper.saved_mask = tb303_looper.active_mask;
-          tb303_looper.active_mask = 0;
-          tb303_looper.last_step = -1;
-          for (uint8_t i = 0; i < 11; ++i) { tb303_looper.pad_gate_off[i] = 0; }
-          stop_synth_page(performance_page_t::tb303);
-          if (!any_90s_engine_running()) {
-            standalone_90s_clock_origin_msec = 0;
-            standalone_90s_last_tick_step = -1;
-          }
-          tb303_looper.mute_btn_held = true;
-          tb303_looper.mute_btn_restore_pending = false;
-          tb303_looper.mute_btn_long_cleared = false;
-          tb303_looper.mute_btn_press_ms = now;
-          show_status_message("303 ALL MUTE (SAVED)", 1200, false);
-        } else if (tb303_looper.saved_mask != 0) {
-          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
-          tb303_looper.mute_btn_held = true;
-          tb303_looper.mute_btn_restore_pending = true;
-          tb303_looper.mute_btn_long_cleared = false;
-          tb303_looper.mute_btn_press_ms = now;
-        } else {
-          // Case C: Idle -> clean no-op
-          tb303_looper.mute_btn_held = false;
-          tb303_looper.mute_btn_restore_pending = false;
-          tb303_looper.mute_btn_long_cleared = false;
-        }
-      } else {
-        stop_tb303_looper_and_legato(false, false);
-        stop_synth_page(performance_page_t::tb303);
-        show_status_message("303 MUTE", 800, false);
-      }
-      request_grid_draw();
-      request_wave_draw();
-      request_fn_draw(0);
+      // Bottom-Right corner button: 303 1/5 Tone Selector (short-tap release) + [FLT] Auto-Filter (450ms hold)
+      // Works in BOTH FREE:OFF and FREE:ON; NEVER treated as an acid note toggle or live key.
+      tb303_looper.tone_btn_held = true;
+      tb303_looper.tone_btn_long_fired = false;
+      tb303_looper.tone_btn_press_ms = now;
+      request_pad_draw(11);
       update_all_leds();
       return;
     }
@@ -30189,93 +30241,99 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       // FREE:OFF — 11-pad toggle auto-play looper (1st press ON, 2nd press OFF)
       // When muted (active_mask == 0 && saved_mask != 0), pressing X restores saved_mask | X (OR).
       const uint16_t bit = (uint16_t)(1u << pad);
-      const bool was_any = any_90s_engine_running();
-      const bool was_empty = (tb303_looper.active_mask == 0);
-      const uint16_t prev_saved = tb303_looper.saved_mask;
-      const bool restoring_from_mute = (was_empty && prev_saved != 0);
-      if (restoring_from_mute) {
-        tb303_looper.active_mask = (uint16_t)(prev_saved | bit);
-      } else {
-        tb303_looper.active_mask ^= bit;
-      }
-      tb303_looper.saved_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
-      tb303_looper.mute_btn_held = false;
-      tb303_looper.mute_btn_restore_pending = false;
-      tb303_looper.mute_btn_long_cleared = false;
-      const bool pad_now_on = (tb303_looper.active_mask & bit) != 0;
-      const bool any_now_on = (tb303_looper.active_mask != 0);
-      if (any_now_on) {
-        if (!was_any && !loop_playing) {
-          standalone_90s_clock_origin_msec = now;
-          standalone_90s_last_tick_step = -1;
+      bool restoring_from_mute = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_any = any_90s_engine_running();
+        const bool was_empty = (tb303_looper.active_mask == 0);
+        const uint16_t prev_saved = tb303_looper.saved_mask;
+        restoring_from_mute = (was_empty && prev_saved != 0);
+        if (restoring_from_mute) {
+          tb303_looper.active_mask = (uint16_t)(prev_saved | bit);
+        } else {
+          tb303_looper.active_mask ^= bit;
         }
-        if (was_empty) {
-          tb303_looper.start_msec = now;
-          tb303_looper.last_step = sync_90s_entry_last_step(now);
-        }
-        if (pad_now_on) {
-          if (!restoring_from_mute || (prev_saved & bit) == 0) {
-            tb303_looper.pad_variant[pad] = tb303_variant;
+        tb303_looper.saved_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+        tb303_looper.mute_btn_held = false;
+        tb303_looper.mute_btn_restore_pending = false;
+        tb303_looper.mute_btn_long_cleared = false;
+        const bool pad_now_on = (tb303_looper.active_mask & bit) != 0;
+        const bool any_now_on = (tb303_looper.active_mask != 0);
+        if (any_now_on) {
+          if (!was_any && !loop_playing) {
+            standalone_90s_clock_origin_msec = now;
+            standalone_90s_last_tick_step = -1;
           }
-          // Immediate 0ms tactile response + manual live hit cue for Stack-chan
-          trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_looper.pad_variant[pad],
-                            true, velocity, tb303_acid_note_for_pad((uint8_t)pad), true);
-          tb303_looper.pad_gate_off[pad] = now + 110u;
+          if (was_empty) {
+            tb303_looper.start_msec = now;
+            tb303_looper.last_step = sync_90s_entry_last_step(now);
+          }
+          if (pad_now_on) {
+            if (!restoring_from_mute || (prev_saved & bit) == 0) {
+              tb303_looper.pad_variant[pad] = tb303_variant;
+            }
+            // Immediate 0ms tactile response + manual live hit cue for Stack-chan
+            trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_looper.pad_variant[pad],
+                              true, velocity, tb303_acid_note_for_pad((uint8_t)pad), true);
+            const uint32_t g = now + 110u;
+            tb303_looper.pad_gate_off[pad] = g ? g : 1u;
+          } else {
+            release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 4);
+            tb303_looper.pad_gate_off[pad] = 0;
+            if (restoring_from_mute) {
+              service_tb303_looper_and_fx(now);
+            }
+          }
         } else {
           release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 4);
           tb303_looper.pad_gate_off[pad] = 0;
-          if (restoring_from_mute) {
-            service_tb303_looper_and_fx(now);
+          tb303_looper.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
           }
-        }
-      } else {
-        release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 4);
-        tb303_looper.pad_gate_off[pad] = 0;
-        tb303_looper.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
-          standalone_90s_last_tick_step = -1;
         }
       }
       if (restoring_from_mute) { request_grid_draw(); }
-      else {
-        request_pad_draw(pad);
-        request_pad_draw(11);
-      }
+      else { request_pad_draw(pad); }
       request_wave_draw();
       request_fn_draw(0);
+      request_fn_draw(1);
       update_all_leds();
       return;
     }
-    // FREE:ON — Live Acid Keyboard + 303 Legato Slide (~65 ms portamento) + Hold-to-Auto Acid (>= 230 ms)
+    // FREE:ON — Live Acid Keyboard + 303 Legato Slide (~65 ms portamento) + Hold-to-Auto Acid (>= 1000 ms)
     const uint16_t bit = (uint16_t)(1u << pad);
     const uint8_t target_note = tb303_acid_note_for_pad((uint8_t)pad);
-    const bool can_slide = (tb303_looper.hold_auto_mask == 0)
-                        && (tb303_looper.key_held_mask != 0)
-                        && (tb303_looper.legato_voice < external_midi_voice_count)
-                        && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice);
-    tb303_looper.key_held_mask |= bit;
-    tb303_looper.pad_variant[pad] = tb303_variant;
-    tb303_looper.hold_press_ms[pad] = now;
-    if (can_slide) {
-      tb303_looper.slide_start_semi = tb303_looper.slide_cur_semi;
-      tb303_looper.slide_target_semi = (float)((int)target_note - (int)tb303_looper.legato_root_note);
-      tb303_looper.slide_start_ms = now;
-      tb303_looper.legato_pad = (int8_t)pad;
-      espnow::enqueueSynthPadHit(BEAT_PART_BASS, (uint8_t)pad, target_note, velocity,
-                                 beat_dance_bpm_x10(), beat_dance_flags(true));
-    } else {
-      trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_variant,
-                        true, velocity, target_note, true);
-      if (tb303_looper.hold_auto_mask == 0) {
-        const auto& st = synth_trigger_state[(uint8_t)performance_page_t::tb303][pad];
-        tb303_looper.legato_pad = (int8_t)pad;
-        tb303_looper.legato_voice = (st.note_count > 0) ? st.voices[0] : 0xFF;
-        tb303_looper.legato_root_note = target_note;
-        tb303_looper.slide_cur_semi = 0.0f;
-        tb303_looper.slide_start_semi = 0.0f;
-        tb303_looper.slide_target_semi = 0.0f;
+    {
+      loop_clock_lock_t lock;
+      const bool can_slide = (tb303_looper.hold_auto_mask == 0)
+                          && (tb303_looper.key_held_mask != 0)
+                          && (tb303_looper.legato_voice < external_midi_voice_count)
+                          && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice);
+      tb303_looper.key_held_mask |= bit;
+      tb303_looper.pad_variant[pad] = tb303_variant;
+      tb303_looper.hold_press_ms[pad] = now;
+      if (can_slide) {
+        tb303_looper.slide_start_semi = tb303_looper.slide_cur_semi;
+        tb303_looper.slide_target_semi = (float)((int)target_note - (int)tb303_looper.legato_root_note);
         tb303_looper.slide_start_ms = now;
+        tb303_looper.legato_pad = (int8_t)pad;
+        espnow::enqueueSynthPadHit(BEAT_PART_BASS, (uint8_t)pad, target_note, velocity,
+                                   beat_dance_bpm_x10(), beat_dance_flags(true));
+      } else {
+        trigger_synth_pad(performance_page_t::tb303, (uint8_t)pad, (int)tb303_variant,
+                          true, velocity, target_note, true);
+        if (tb303_looper.hold_auto_mask == 0) {
+          const auto& st = synth_trigger_state[(uint8_t)performance_page_t::tb303][pad];
+          tb303_looper.legato_pad = (int8_t)pad;
+          tb303_looper.legato_voice = (st.note_count > 0) ? st.voices[0] : 0xFF;
+          tb303_looper.legato_root_note = target_note;
+          tb303_looper.slide_cur_semi = 0.0f;
+          tb303_looper.slide_start_semi = 0.0f;
+          tb303_looper.slide_target_semi = 0.0f;
+          tb303_looper.slide_start_ms = now;
+        }
       }
     }
     request_pad_draw(pad);
@@ -30286,75 +30344,17 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     // TR-808 1-Screen All-in-One Jam Layout with 4-mode FREE (OFF / 1-2A / 3A / ON):
     //   Top & Middle Rows (pads 0..7): EP/Synth (Rhodes/M1/Juno/JD800)
     //   Bottom Row (pads 8..10): 808 Snare/Clap, 808 HH, 808 Cowbell
-    //   Bottom-Right (pad 11): Memory-backed ALL MUTE <-> DROP! RESTORE (speaker icon)
+    //   Bottom-Right (pad 11): EP 1/4 Sound Selector (works across ALL 4 FREE modes)
+    //   Fn2 (Speaker Icon): Unified ALL MUTE <-> DROP! RESTORE + 550ms CLEAR
     const uint32_t now = performance_event_time();
     if (pad == 11) {
-      if (ep90s_free_mode != free_mode_t::all_hit) {
-        if (ep90s_any_toggle_active()) {
-          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
-          ep90s_state.saved_synth_mask = ep90s_state.synth_mask;
-          ep90s_state.saved_drum_mask = ep90s_state.drum_mask;
-          ep90s_state.synth_mask = 0;
-          ep90s_state.drum_mask = 0;
-          if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
-            ep90s_state.last_step = -1;
-          }
-          for (uint8_t i = 0; i < 8; ++i) {
-            if ((ep90s_state.hold_synth_mask & (1u << i)) == 0) {
-              release_synth_trigger(performance_page_t::ep90s, i, 4);
-              ep90s_state.pad_gate_off[i] = 0;
-            }
-          }
-          if (ep90s_state.hold_synth_mask == 0) {
-            stop_synth_page(performance_page_t::ep90s);
-          }
-          for (uint8_t v = 0; v < beat_voice_count; ++v) {
-            if (beat_voice_bank[v] == 2 && !beat_voice_live[v]) {
-              sampler_audio_t::stop(beat_voice_base + v);
-              beat_voice_pad[v] = -1;
-              beat_voice_bank[v] = 0;
-              beat_voice_live[v] = false;
-              beat_voice_age[v] = 0;
-            }
-          }
-          if (!any_90s_engine_running()) {
-            standalone_90s_clock_origin_msec = 0;
-            standalone_90s_last_tick_step = -1;
-          }
-          ep90s_state.mute_btn_held = true;
-          ep90s_state.mute_btn_restore_pending = false;
-          ep90s_state.mute_btn_long_cleared = false;
-          ep90s_state.mute_btn_press_ms = now;
-          show_status_message("808 ALL MUTE (SAVED)", 1200, false);
-        } else if (ep90s_any_toggle_saved()) {
-          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
-          ep90s_state.mute_btn_held = true;
-          ep90s_state.mute_btn_restore_pending = true;
-          ep90s_state.mute_btn_long_cleared = false;
-          ep90s_state.mute_btn_press_ms = now;
-        } else {
-          // Case C: Idle -> clean no-op
-          ep90s_state.mute_btn_held = false;
-          ep90s_state.mute_btn_restore_pending = false;
-          ep90s_state.mute_btn_long_cleared = false;
-        }
-      } else {
-        stop_ep90s_state(false, false);
-        stop_synth_page(performance_page_t::ep90s);
-        for (uint8_t v = 0; v < beat_voice_count; ++v) {
-          if (beat_voice_bank[v] == 2) {
-            sampler_audio_t::stop(beat_voice_base + v);
-            beat_voice_pad[v] = -1;
-            beat_voice_bank[v] = 0;
-            beat_voice_live[v] = false;
-            beat_voice_age[v] = 0;
-          }
-        }
-        show_status_message("808 MUTE", 800, false);
-      }
-      request_grid_draw();
+      ep90s_variant = (uint8_t)((ep90s_variant + 1u) % ep90s_variant_count);
+      char msg[32];
+      snprintf(msg, sizeof(msg), "808 %u/4 %s",
+               (unsigned)(ep90s_variant + 1u), ep90s_variant_labels[ep90s_variant]);
+      show_status_message(msg, 900, false);
+      request_pad_draw(11);
       request_wave_draw();
-      request_fn_draw(0);
       update_all_leds();
       return;
     }
@@ -30362,66 +30362,74 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const uint8_t col = (uint8_t)(pad - 8); // 0=808 Snare/Clap, 1=808 HH, 2=808 Cowbell
       static constexpr uint8_t ep_drum_sound[3] = { 9, 7, 4 };
       if (free_btm_is_hit(ep90s_free_mode)) {
-        trigger_tr808_pad(ep_drum_sound[col], true, velocity);
-        if (col == 0) {
-          trigger_tr808_pad(11, false, (uint8_t)((velocity * 4u) / 5u));
+        {
+          loop_clock_lock_t lock;
+          trigger_tr808_pad(ep_drum_sound[col], true, velocity);
+          if (col == 0) {
+            trigger_tr808_pad(11, false, (uint8_t)((velocity * 4u) / 5u));
+          }
+          ep90s_state.hold_drum_mask |= (uint8_t)(1u << col);
+          ep90s_state.hold_press_ms[pad] = now;
         }
-        ep90s_state.hold_drum_mask |= (uint8_t)(1u << col);
-        ep90s_state.hold_press_ms[pad] = now;
         request_pad_draw(pad);
         update_all_leds();
         return;
       }
       const uint8_t bit = (uint8_t)(1u << col);
-      const bool was_any = any_90s_engine_running();
-      const bool ep_was_idle = (!ep90s_any_toggle_active()
-                             && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
-      const bool restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
-      if (restoring_from_mute) {
-        ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
-        ep90s_state.drum_mask = (uint8_t)(ep90s_state.saved_drum_mask | bit);
-      } else {
-        ep90s_state.drum_mask ^= bit;
-      }
-      ep90s_state.saved_synth_mask = 0;
-      ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
-      ep90s_state.mute_btn_held = false;
-      ep90s_state.mute_btn_restore_pending = false;
-      ep90s_state.mute_btn_long_cleared = false;
-      if (ep90s_any_toggle_active()) {
-        if (!was_any && !loop_playing) {
-          standalone_90s_clock_origin_msec = now;
-          standalone_90s_last_tick_step = -1;
+      bool restoring_from_mute = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_any = any_90s_engine_running();
+        const bool ep_was_idle = (!ep90s_any_toggle_active()
+                               && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
+        restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
+        if (restoring_from_mute) {
+          ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
+          ep90s_state.drum_mask = (uint8_t)(ep90s_state.saved_drum_mask | bit);
+        } else {
+          ep90s_state.drum_mask ^= bit;
         }
-        if (ep_was_idle) {
-          ep90s_state.last_step = sync_90s_entry_last_step(now);
-        }
-        service_ep90s_rhythm(now);
-      } else if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
-        ep90s_state.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
-          standalone_90s_last_tick_step = -1;
+        ep90s_state.saved_synth_mask = 0;
+        ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+        ep90s_state.mute_btn_held = false;
+        ep90s_state.mute_btn_restore_pending = false;
+        ep90s_state.mute_btn_long_cleared = false;
+        if (ep90s_any_toggle_active()) {
+          if (!was_any && !loop_playing) {
+            standalone_90s_clock_origin_msec = now;
+            standalone_90s_last_tick_step = -1;
+          }
+          if (ep_was_idle) {
+            ep90s_state.last_step = sync_90s_entry_last_step(now);
+          }
+          service_ep90s_rhythm(now);
+        } else if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+          ep90s_state.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
         }
       }
       if (restoring_from_mute) { request_grid_draw(); }
-      else {
-        request_pad_draw(pad);
-        request_pad_draw(11);
-      }
+      else { request_pad_draw(pad); }
       request_wave_draw();
       request_fn_draw(0);
+      request_fn_draw(1);
       update_all_leds();
       return;
     }
     if (free_top_is_hit(ep90s_free_mode)) {
       // FREE:3A or FREE:ON — Direct polyphonic live keyboard play + hold-to-auto groove (>= 1000ms)
-      trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_variant,
-                        true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
-      ep90s_state.hold_synth_mask |= (uint8_t)(1u << pad);
-      ep90s_state.pad_variant[pad] = ep90s_variant;
-      ep90s_state.hold_press_ms[pad] = now;
-      ep90s_state.pad_gate_off[pad] = 0;
+      {
+        loop_clock_lock_t lock;
+        trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_variant,
+                          true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
+        ep90s_state.hold_synth_mask |= (uint8_t)(1u << pad);
+        ep90s_state.pad_variant[pad] = ep90s_variant;
+        ep90s_state.hold_press_ms[pad] = now;
+        ep90s_state.pad_gate_off[pad] = 0;
+      }
       request_pad_draw(pad);
       update_all_leds();
       return;
@@ -30429,65 +30437,68 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     // FREE:OFF / FREE:1-2A — Layered EP/Synth toggle mode (synced to shared 16th-note beat clock)
     // When muted (active == 0 && saved != 0), pressing X restores saved_synth/drum | X (OR).
     const uint8_t bit = (uint8_t)(1u << pad);
-    const bool was_any = any_90s_engine_running();
-    const bool ep_was_idle = (!ep90s_any_toggle_active()
-                           && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
-    const uint8_t prev_saved_synth = ep90s_state.saved_synth_mask;
-    const bool restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
-    if (restoring_from_mute) {
-      ep90s_state.synth_mask = (uint8_t)(prev_saved_synth | bit);
-      ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
-    } else {
-      ep90s_state.synth_mask ^= bit;
-    }
-    ep90s_state.saved_synth_mask = 0;
-    ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
-    ep90s_state.mute_btn_held = false;
-    ep90s_state.mute_btn_restore_pending = false;
-    ep90s_state.mute_btn_long_cleared = false;
-    const bool pad_now_on = (ep90s_state.synth_mask & bit) != 0;
-    const bool any_now_on = ep90s_any_toggle_active();
-    if (any_now_on) {
-      if (!was_any && !loop_playing) {
-        standalone_90s_clock_origin_msec = now;
-        standalone_90s_last_tick_step = -1;
+    bool restoring_from_mute = false;
+    {
+      loop_clock_lock_t lock;
+      const bool was_any = any_90s_engine_running();
+      const bool ep_was_idle = (!ep90s_any_toggle_active()
+                             && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0);
+      const uint8_t prev_saved_synth = ep90s_state.saved_synth_mask;
+      restoring_from_mute = (!ep90s_any_toggle_active() && ep90s_any_toggle_saved());
+      if (restoring_from_mute) {
+        ep90s_state.synth_mask = (uint8_t)(prev_saved_synth | bit);
+        ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
+      } else {
+        ep90s_state.synth_mask ^= bit;
       }
-      if (ep_was_idle) {
-        ep90s_state.last_step = sync_90s_entry_last_step(now);
-      }
-      if (pad_now_on) {
-        if (!restoring_from_mute || (prev_saved_synth & bit) == 0) {
-          ep90s_state.pad_variant[pad] = ep90s_variant;
+      ep90s_state.saved_synth_mask = 0;
+      ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+      ep90s_state.mute_btn_held = false;
+      ep90s_state.mute_btn_restore_pending = false;
+      ep90s_state.mute_btn_long_cleared = false;
+      const bool pad_now_on = (ep90s_state.synth_mask & bit) != 0;
+      const bool any_now_on = ep90s_any_toggle_active();
+      if (any_now_on) {
+        if (!was_any && !loop_playing) {
+          standalone_90s_clock_origin_msec = now;
+          standalone_90s_last_tick_step = -1;
         }
-        // Immediate 0ms tactile response + manual live hit cue for Stack-chan
-        trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_state.pad_variant[pad],
-                          true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
-        ep90s_state.pad_gate_off[pad] = now + 180u;
+        if (ep_was_idle) {
+          ep90s_state.last_step = sync_90s_entry_last_step(now);
+        }
+        if (pad_now_on) {
+          if (!restoring_from_mute || (prev_saved_synth & bit) == 0) {
+            ep90s_state.pad_variant[pad] = ep90s_variant;
+          }
+          // Immediate 0ms tactile response + manual live hit cue for Stack-chan
+          trigger_synth_pad(performance_page_t::ep90s, (uint8_t)pad, (int)ep90s_state.pad_variant[pad],
+                            true, velocity, ep90s_note_for_pad((uint8_t)pad), true);
+          const uint32_t g = now + 180u;
+          ep90s_state.pad_gate_off[pad] = g ? g : 1u;
+        } else {
+          release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 4);
+          ep90s_state.pad_gate_off[pad] = 0;
+          if (restoring_from_mute) {
+            service_ep90s_rhythm(now);
+          }
+        }
       } else {
         release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 4);
         ep90s_state.pad_gate_off[pad] = 0;
-        if (restoring_from_mute) {
-          service_ep90s_rhythm(now);
-        }
-      }
-    } else {
-      release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 4);
-      ep90s_state.pad_gate_off[pad] = 0;
-      if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
-        ep90s_state.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
-          standalone_90s_last_tick_step = -1;
+        if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+          ep90s_state.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
         }
       }
     }
     if (restoring_from_mute) { request_grid_draw(); }
-    else {
-      request_pad_draw(pad);
-      request_pad_draw(11);
-    }
+    else { request_pad_draw(pad); }
     request_wave_draw();
     request_fn_draw(0);
+    request_fn_draw(1);
     update_all_leds();
     return;
   }
@@ -30618,16 +30629,19 @@ static void performance_pad_release(int pad)
   if (current_page == performance_page_t::tr909) {
     // Stop any manual HIT hold-to-auto roll immediately on release (never latching toggles or touching saved_mask)
     const uint16_t hbit = (uint16_t)(1u << pad);
-    if ((tr909_rhythm.hold_raw_mask & hbit) != 0 || (tr909_rhythm.hold_auto_mask & hbit) != 0) {
-      tr909_rhythm.hold_raw_mask &= (uint16_t)~hbit;
-      tr909_rhythm.hold_auto_mask &= (uint16_t)~hbit;
-      tr909_rhythm.hold_press_ms[pad] = 0;
-      if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.hold_step = 0; }
-      if (!tr909_any_toggle_active() && tr909_rhythm.hold_auto_mask == 0) {
-        tr909_rhythm.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
-          standalone_90s_last_tick_step = -1;
+    {
+      loop_clock_lock_t lock;
+      if ((tr909_rhythm.hold_raw_mask & hbit) != 0 || (tr909_rhythm.hold_auto_mask & hbit) != 0) {
+        tr909_rhythm.hold_raw_mask &= (uint16_t)~hbit;
+        tr909_rhythm.hold_auto_mask &= (uint16_t)~hbit;
+        tr909_rhythm.hold_press_ms[pad] = 0;
+        if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.hold_step = 0; }
+        if (!tr909_any_toggle_active() && tr909_rhythm.hold_auto_mask == 0) {
+          tr909_rhythm.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
         }
       }
     }
@@ -30643,41 +30657,41 @@ static void performance_pad_release(int pad)
   }
   if (current_page == performance_page_t::tb303) {
     if (pad == 11) {
-      if (!tb303_free && tb303_looper.mute_btn_held) {
+      if (tb303_looper.tone_btn_held) {
         const uint32_t now = performance_event_time();
-        const bool was_long_cleared = tb303_looper.mute_btn_long_cleared;
-        const bool pending_restore = tb303_looper.mute_btn_restore_pending && !was_long_cleared;
-        const bool held_long = (uint32_t)(now - tb303_looper.mute_btn_press_ms) >= mute_clear_hold_ms;
-        tb303_looper.mute_btn_held = false;
-        tb303_looper.mute_btn_restore_pending = false;
-        tb303_looper.mute_btn_long_cleared = false;
-        if (pending_restore || (held_long && !was_long_cleared)) {
+        const bool was_long = tb303_looper.tone_btn_long_fired;
+        const bool held_long = (uint32_t)(now - tb303_looper.tone_btn_press_ms) >= tb303_fn2_long_press_ms;
+        tb303_looper.tone_btn_held = false;
+        tb303_looper.tone_btn_long_fired = false;
+        if (!was_long) {
           if (held_long) {
-            tb303_looper.saved_mask = 0;
-            show_status_message("303 CLEARED", 1000, false);
-          } else if (tb303_looper.saved_mask != 0) {
-            const bool was_any = any_90s_engine_running();
-            tb303_looper.active_mask = tb303_looper.saved_mask;
-            tb303_looper.saved_mask = 0;
-            if (!was_any && !loop_playing) {
-              standalone_90s_clock_origin_msec = now;
-              standalone_90s_last_tick_step = -1;
+            {
+              loop_clock_lock_t lock;
+              tb303_looper.auto_filter = !tb303_looper.auto_filter;
+              uint8_t cutoff = 127, res = 0;
+              compute_tb303_auto_filter(now, &cutoff, &res);
+              tb303_looper.cur_cutoff = cutoff;
+              tb303_looper.cur_resonance = res;
+              for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+                if (pitched_voice_state[v].owner == pitched_voice_owner_t::tb303) {
+                  set_pitched_audio_filter(v, cutoff, res);
+                }
+              }
             }
-            tb303_looper.start_msec = now;
-            tb303_looper.last_step = sync_90s_entry_last_step(now);
-            service_tb303_looper_and_fx(now);
-            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                       beat_dance_bpm_x10(), beat_dance_flags(true));
-            show_status_message("303 DROP! RESTORED", 1300, false);
+            show_status_message(tb303_looper.auto_filter ? "303 AUTO FLT: ON" : "303 AUTO FLT: OFF",
+                                1200, false);
+          } else {
+            tb303_variant = (uint8_t)((tb303_variant + 1u) % tb303_variant_count);
+            char msg[32];
+            snprintf(msg, sizeof(msg), "303 %u/5 %s",
+                     (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant]);
+            show_status_message(msg, 900, false);
           }
-          request_grid_draw();
           request_wave_draw();
-          request_fn_draw(0);
-          update_all_leds();
-          return;
         }
       }
-      request_pad_draw(pad);
+      request_pad_draw(11);
+      update_all_leds();
       return;
     }
     if (!tb303_free) {
@@ -30687,47 +30701,58 @@ static void performance_pad_release(int pad)
     // Live Keyboard + Legato + Hold-to-Auto release (immediately stops held auto-acid; never touches active/saved masks)
     const uint32_t now = performance_event_time();
     const uint16_t pbit = (uint16_t)(1u << pad);
-    const bool was_hold_auto = (tb303_looper.hold_auto_mask & pbit) != 0;
-    tb303_looper.key_held_mask &= (uint16_t)~pbit;
-    tb303_looper.hold_auto_mask &= (uint16_t)~pbit;
-    tb303_looper.hold_press_ms[pad] = 0;
-    if (was_hold_auto || tb303_looper.pad_gate_off[pad] != 0) {
-      release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 2);
-      tb303_looper.pad_gate_off[pad] = 0;
-    }
-    if (tb303_looper.key_held_mask == 0) {
-      if (tb303_looper.legato_voice < external_midi_voice_count) {
-        release_pitched_audio_voice(tb303_looper.legato_voice, 0, 2);
+    {
+      loop_clock_lock_t lock;
+      const bool was_hold_auto = (tb303_looper.hold_auto_mask & pbit) != 0;
+      tb303_looper.key_held_mask &= (uint16_t)~pbit;
+      tb303_looper.hold_auto_mask &= (uint16_t)~pbit;
+      tb303_looper.hold_press_ms[pad] = 0;
+      if (was_hold_auto || tb303_looper.pad_gate_off[pad] != 0) {
+        release_synth_trigger(performance_page_t::tb303, (uint8_t)pad, 2);
+        tb303_looper.pad_gate_off[pad] = 0;
       }
-      if (tb303_looper.legato_pad >= 0 && tb303_looper.legato_pad < 11) {
-        release_synth_trigger(performance_page_t::tb303, (uint8_t)tb303_looper.legato_pad, 2);
-      }
-      tb303_looper.legato_voice = 0xFF;
-      tb303_looper.legato_pad = -1;
-      tb303_looper.slide_cur_semi = 0.0f;
-      tb303_looper.slide_start_semi = 0.0f;
-      tb303_looper.slide_target_semi = 0.0f;
-      if (tb303_looper.active_mask == 0 && tb303_looper.hold_auto_mask == 0) {
-        tb303_looper.last_step = -1;
-        if (!any_90s_engine_running()) {
-          standalone_90s_clock_origin_msec = 0;
-          standalone_90s_last_tick_step = -1;
+      if (tb303_looper.key_held_mask == 0) {
+        if (tb303_looper.legato_voice < external_midi_voice_count) {
+          release_pitched_audio_voice(tb303_looper.legato_voice, 0, 2);
+          pitched_voice_state[tb303_looper.legato_voice] = {};
         }
-      }
-    } else if (tb303_looper.hold_auto_mask == 0
-            && tb303_looper.legato_pad == pad
-            && tb303_looper.legato_voice < external_midi_voice_count
-            && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice)) {
-      int8_t fallback = -1;
-      for (int8_t q = 10; q >= 0; --q) {
-        if (tb303_looper.key_held_mask & (1u << q)) { fallback = q; break; }
-      }
-      if (fallback >= 0) {
-        const uint8_t back_note = tb303_acid_note_for_pad((uint8_t)fallback);
-        tb303_looper.slide_start_semi = tb303_looper.slide_cur_semi;
-        tb303_looper.slide_target_semi = (float)((int)back_note - (int)tb303_looper.legato_root_note);
-        tb303_looper.slide_start_ms = now;
-        tb303_looper.legato_pad = fallback;
+        if (tb303_looper.legato_pad >= 0 && tb303_looper.legato_pad < 11) {
+          release_synth_trigger(performance_page_t::tb303, (uint8_t)tb303_looper.legato_pad, 2);
+        }
+        tb303_looper.legato_voice = 0xFF;
+        tb303_looper.legato_pad = -1;
+        tb303_looper.slide_cur_semi = 0.0f;
+        tb303_looper.slide_start_semi = 0.0f;
+        tb303_looper.slide_target_semi = 0.0f;
+        if (tb303_looper.active_mask == 0 && tb303_looper.hold_auto_mask == 0) {
+          // Sweep any remaining live/slid TB-303 voices so zero looped buzz can survive key release.
+          for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+            if (pitched_voice_state[v].owner == pitched_voice_owner_t::tb303) {
+              release_pitched_audio_voice(v, 0, 2);
+              pitched_voice_state[v] = {};
+            }
+          }
+          tb303_looper.last_step = -1;
+          if (!any_90s_engine_running()) {
+            standalone_90s_clock_origin_msec = 0;
+            standalone_90s_last_tick_step = -1;
+          }
+        }
+      } else if (tb303_looper.hold_auto_mask == 0
+              && tb303_looper.legato_pad == pad
+              && tb303_looper.legato_voice < external_midi_voice_count
+              && sampler_audio_t::isPlaying(external_midi_voice_base + tb303_looper.legato_voice)) {
+        int8_t fallback = -1;
+        for (int8_t q = 10; q >= 0; --q) {
+          if (tb303_looper.key_held_mask & (1u << q)) { fallback = q; break; }
+        }
+        if (fallback >= 0) {
+          const uint8_t back_note = tb303_acid_note_for_pad((uint8_t)fallback);
+          tb303_looper.slide_start_semi = tb303_looper.slide_cur_semi;
+          tb303_looper.slide_target_semi = (float)((int)back_note - (int)tb303_looper.legato_root_note);
+          tb303_looper.slide_start_ms = now;
+          tb303_looper.legato_pad = fallback;
+        }
       }
     }
     request_pad_draw(pad);
@@ -30736,47 +30761,13 @@ static void performance_pad_release(int pad)
   }
   if (current_page == performance_page_t::ep90s) {
     if (pad == 11) {
-      if (ep90s_free_mode != free_mode_t::all_hit && ep90s_state.mute_btn_held) {
-        const uint32_t now = performance_event_time();
-        const bool was_long_cleared = ep90s_state.mute_btn_long_cleared;
-        const bool pending_restore = ep90s_state.mute_btn_restore_pending && !was_long_cleared;
-        const bool held_long = (uint32_t)(now - ep90s_state.mute_btn_press_ms) >= mute_clear_hold_ms;
-        ep90s_state.mute_btn_held = false;
-        ep90s_state.mute_btn_restore_pending = false;
-        ep90s_state.mute_btn_long_cleared = false;
-        if (pending_restore || (held_long && !was_long_cleared)) {
-          if (held_long) {
-            ep90s_state.saved_synth_mask = 0;
-            ep90s_state.saved_drum_mask = 0;
-            show_status_message("808 CLEARED", 1000, false);
-          } else if (ep90s_any_toggle_saved()) {
-            const bool was_any = any_90s_engine_running();
-            ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
-            ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
-            ep90s_state.saved_synth_mask = 0;
-            ep90s_state.saved_drum_mask = 0;
-            if (!was_any && !loop_playing) {
-              standalone_90s_clock_origin_msec = now;
-              standalone_90s_last_tick_step = -1;
-            }
-            ep90s_state.last_step = sync_90s_entry_last_step(now);
-            service_ep90s_rhythm(now);
-            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                       beat_dance_bpm_x10(), beat_dance_flags(true));
-            show_status_message("808 DROP! RESTORED", 1300, false);
-          }
-          request_grid_draw();
-          request_wave_draw();
-          request_fn_draw(0);
-          update_all_leds();
-          return;
-        }
-      }
-      request_pad_draw(pad);
+      request_pad_draw(11);
+      update_all_leds();
       return;
     }
     if (pad >= 8) {
       if (free_btm_is_hit(ep90s_free_mode)) {
+        loop_clock_lock_t lock;
         const uint8_t cbit = (uint8_t)(1u << (pad - 8));
         ep90s_state.hold_drum_mask &= (uint8_t)~cbit;
         ep90s_state.hold_auto_drum_mask &= (uint8_t)~cbit;
@@ -30798,18 +30789,21 @@ static void performance_pad_release(int pad)
       request_pad_draw(pad);
       return;
     }
-    const uint8_t sbit = (uint8_t)(1u << pad);
-    ep90s_state.hold_synth_mask &= (uint8_t)~sbit;
-    ep90s_state.hold_auto_synth_mask &= (uint8_t)~sbit;
-    ep90s_state.hold_press_ms[pad] = 0;
-    ep90s_state.pad_gate_off[pad] = 0;
-    release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 2);
-    if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
-     && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
-      ep90s_state.last_step = -1;
-      if (!any_90s_engine_running()) {
-        standalone_90s_clock_origin_msec = 0;
-        standalone_90s_last_tick_step = -1;
+    {
+      loop_clock_lock_t lock;
+      const uint8_t sbit = (uint8_t)(1u << pad);
+      ep90s_state.hold_synth_mask &= (uint8_t)~sbit;
+      ep90s_state.hold_auto_synth_mask &= (uint8_t)~sbit;
+      ep90s_state.hold_press_ms[pad] = 0;
+      ep90s_state.pad_gate_off[pad] = 0;
+      release_synth_trigger(performance_page_t::ep90s, (uint8_t)pad, 2);
+      if (ep90s_state.synth_mask == 0 && ep90s_state.drum_mask == 0
+       && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+        ep90s_state.last_step = -1;
+        if (!any_90s_engine_running()) {
+          standalone_90s_clock_origin_msec = 0;
+          standalone_90s_last_tick_step = -1;
+        }
       }
     }
     request_pad_draw(pad);
@@ -31855,10 +31849,13 @@ static void set_performance_page(performance_page_t page)
    && current_mode != sampler_mode_t::mode_play) {
     set_mode(sampler_mode_t::mode_play);
   }
-  stop_acid_rhythm_state(true);
-  stop_tr909_rhythm_state(false);
-  stop_tb303_looper_and_legato(false, false);
-  stop_ep90s_state(false);
+  {
+    loop_clock_lock_t lock;
+    stop_acid_rhythm_state(true);
+    stop_tr909_rhythm_state(false);
+    stop_tb303_looper_and_legato(false, false);
+    stop_ep90s_state(false);
+  }
   close_pattern_pads_now();
   const performance_page_t previous_page = current_page;
   stop_shared_sample_page_preview(previous_page);
@@ -31900,7 +31897,7 @@ static void set_performance_page(performance_page_t page)
   // flush_dirty_ui() compose the new page over several short turns.
   request_header_draw();
   request_wave_draw();
-  request_fn_draw(0);
+  request_all_fn_draw();
   if (!present_current_grid_cache()) { request_grid_draw(); }
   request_surface_sync();
   update_all_leds();
@@ -33230,11 +33227,26 @@ static void service_ep90s_rhythm(uint32_t now)
   }
 
   // 1. Per-pad gate releases for layered/held EP/90s synth pads (0..7)
+  bool any_ep_gate = false;
   for (uint8_t p = 0; p < 8; ++p) {
-    if (ep90s_state.pad_gate_off[p] != 0
-     && (int32_t)(now - ep90s_state.pad_gate_off[p]) >= 0) {
-      release_synth_trigger(performance_page_t::ep90s, p, 4);
-      ep90s_state.pad_gate_off[p] = 0;
+    if (ep90s_state.pad_gate_off[p] != 0) {
+      if ((int32_t)(now - ep90s_state.pad_gate_off[p]) >= 0) {
+        release_synth_trigger(performance_page_t::ep90s, p, 4);
+        ep90s_state.pad_gate_off[p] = 0;
+      } else {
+        any_ep_gate = true;
+      }
+    }
+  }
+  // Idle orphan-voice safety sweep: if no EP/Synth pads are active, held, or gated,
+  // smoothly release any stray sustaining ep90s voice so nothing can stay stuck buzzing.
+  if (!any_ep_gate && ep90s_state.synth_mask == 0
+   && ep90s_state.hold_synth_mask == 0 && ep90s_state.hold_auto_synth_mask == 0) {
+    for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+      if (pitched_voice_state[v].owner == pitched_voice_owner_t::ep90s) {
+        release_pitched_audio_voice(v, 0, 4);
+        pitched_voice_state[v] = {};
+      }
     }
   }
 
@@ -33271,7 +33283,8 @@ static void service_ep90s_rhythm(uint32_t now)
         const bool is_held = (ep90s_state.hold_auto_synth_mask & (1u << p)) != 0;
         trigger_synth_pad(performance_page_t::ep90s, p, (int)v,
                           is_held, vel, ep90s_note_for_pad(p), true);
-        ep90s_state.pad_gate_off[p] = now + gate_ms;
+        const uint32_t g = now + gate_ms;
+        ep90s_state.pad_gate_off[p] = g ? g : 1u;
       }
     }
   }
@@ -33341,8 +33354,8 @@ static void stop_tb303_looper_and_legato(bool stop_looper, bool clear_saved)
   tb303_looper.slide_cur_semi = 0.0f;
   tb303_looper.slide_start_semi = 0.0f;
   tb303_looper.slide_target_semi = 0.0f;
-  tb303_looper.fn2_held = false;
-  tb303_looper.fn2_long_fired = false;
+  tb303_looper.tone_btn_held = false;
+  tb303_looper.tone_btn_long_fired = false;
   tb303_looper.mute_btn_held = false;
   tb303_looper.mute_btn_restore_pending = false;
   tb303_looper.mute_btn_long_cleared = false;
@@ -33395,54 +33408,69 @@ static void service_tb303_ui(uint32_t now)
     fn1_hold_armed = false;
     stop_all_baseline_and_90s();
   }
-  if (tb303_looper.fn2_held && !tb303_looper.fn2_long_fired
-   && (uint32_t)(now - tb303_looper.fn2_press_ms) >= tb303_fn2_long_press_ms) {
-    tb303_looper.fn2_long_fired = true;
-    tb303_looper.auto_filter = !tb303_looper.auto_filter;
-    uint8_t cutoff = 127, res = 0;
-    compute_tb303_auto_filter(now, &cutoff, &res);
-    tb303_looper.cur_cutoff = cutoff;
-    tb303_looper.cur_resonance = res;
-    for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
-      if (pitched_voice_state[v].owner == pitched_voice_owner_t::tb303) {
-        set_pitched_audio_filter(v, cutoff, res);
+  if (tb303_looper.tone_btn_held && !tb303_looper.tone_btn_long_fired
+   && (uint32_t)(now - tb303_looper.tone_btn_press_ms) >= tb303_fn2_long_press_ms) {
+    tb303_looper.tone_btn_long_fired = true;
+    {
+      loop_clock_lock_t lock;
+      tb303_looper.auto_filter = !tb303_looper.auto_filter;
+      uint8_t cutoff = 127, res = 0;
+      compute_tb303_auto_filter(now, &cutoff, &res);
+      tb303_looper.cur_cutoff = cutoff;
+      tb303_looper.cur_resonance = res;
+      for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+        if (pitched_voice_state[v].owner == pitched_voice_owner_t::tb303) {
+          set_pitched_audio_filter(v, cutoff, res);
+        }
       }
     }
     show_status_message(tb303_looper.auto_filter ? "303 AUTO FLT: ON" : "303 AUTO FLT: OFF",
                         1200, false);
+    request_pad_draw(11);
     request_wave_draw();
-    request_fn_draw(1);
+    update_all_leds();
   }
-  // Pro MUTE/RESTORE 550ms long-press CLEAR across TB-303 (Pad 11), TR-808 (Pad 11), and TR-909 (Fn2)
+  // Pro MUTE/RESTORE 550ms long-press CLEAR unified on Fn2 across TB-303, TR-808, and TR-909
   if (tb303_looper.mute_btn_held && !tb303_looper.mute_btn_long_cleared
    && (uint32_t)(now - tb303_looper.mute_btn_press_ms) >= mute_clear_hold_ms) {
-    tb303_looper.mute_btn_long_cleared = true;
-    tb303_looper.mute_btn_restore_pending = false;
-    tb303_looper.saved_mask = 0;
+    {
+      loop_clock_lock_t lock;
+      tb303_looper.mute_btn_long_cleared = true;
+      tb303_looper.mute_btn_restore_pending = false;
+      tb303_looper.saved_mask = 0;
+    }
     show_status_message("303 CLEARED", 1000, false);
     request_grid_draw();
     request_wave_draw();
     request_fn_draw(0);
+    request_fn_draw(1);
     update_all_leds();
   }
   if (ep90s_state.mute_btn_held && !ep90s_state.mute_btn_long_cleared
    && (uint32_t)(now - ep90s_state.mute_btn_press_ms) >= mute_clear_hold_ms) {
-    ep90s_state.mute_btn_long_cleared = true;
-    ep90s_state.mute_btn_restore_pending = false;
-    ep90s_state.saved_synth_mask = 0;
-    ep90s_state.saved_drum_mask = 0;
+    {
+      loop_clock_lock_t lock;
+      ep90s_state.mute_btn_long_cleared = true;
+      ep90s_state.mute_btn_restore_pending = false;
+      ep90s_state.saved_synth_mask = 0;
+      ep90s_state.saved_drum_mask = 0;
+    }
     show_status_message("808 CLEARED", 1000, false);
     request_grid_draw();
     request_wave_draw();
     request_fn_draw(0);
+    request_fn_draw(1);
     update_all_leds();
   }
   if (tr909_rhythm.mute_btn_held && !tr909_rhythm.mute_btn_long_cleared
    && (uint32_t)(now - tr909_rhythm.mute_btn_press_ms) >= mute_clear_hold_ms) {
-    tr909_rhythm.mute_btn_long_cleared = true;
-    tr909_rhythm.mute_btn_restore_pending = false;
-    tr909_rhythm.saved_mask = 0;
-    tr909_rhythm.saved_fill_mask = 0;
+    {
+      loop_clock_lock_t lock;
+      tr909_rhythm.mute_btn_long_cleared = true;
+      tr909_rhythm.mute_btn_restore_pending = false;
+      tr909_rhythm.saved_mask = 0;
+      tr909_rhythm.saved_fill_mask = 0;
+    }
     show_status_message("909 CLEARED", 1000, false);
     request_grid_draw();
     request_wave_draw();
@@ -33516,12 +33544,29 @@ static void service_tb303_looper_and_fx(uint32_t now)
   }
 
   // 3. Per-pad gate releases for layered Marc Rebillet 11-toggle looper + hold-auto keys
+  bool any_303_gate = false;
   for (uint8_t p = 0; p < 11; ++p) {
-    if (tb303_looper.pad_gate_off[p] != 0
-     && (int32_t)(now - tb303_looper.pad_gate_off[p]) >= 0) {
-      release_synth_trigger(performance_page_t::tb303, p, 4);
-      tb303_looper.pad_gate_off[p] = 0;
+    if (tb303_looper.pad_gate_off[p] != 0) {
+      if ((int32_t)(now - tb303_looper.pad_gate_off[p]) >= 0) {
+        release_synth_trigger(performance_page_t::tb303, p, 4);
+        tb303_looper.pad_gate_off[p] = 0;
+      } else {
+        any_303_gate = true;
+      }
     }
+  }
+  // Idle orphan-voice safety sweep: if no TB-303 pads are active, held, or gated,
+  // smoothly release any stray sustaining tb303 voice so nothing can stay stuck buzzing.
+  if (!any_303_gate && tb303_looper.active_mask == 0
+   && tb303_looper.hold_auto_mask == 0 && tb303_looper.key_held_mask == 0) {
+    for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+      if (pitched_voice_state[v].owner == pitched_voice_owner_t::tb303) {
+        release_pitched_audio_voice(v, 0, 4);
+        pitched_voice_state[v] = {};
+      }
+    }
+    tb303_looper.legato_voice = 0xFF;
+    tb303_looper.legato_pad = -1;
   }
 
   const uint16_t run_mask = tb303_looper.active_mask | tb303_looper.hold_auto_mask;
@@ -33563,7 +33608,8 @@ static void service_tb303_looper_and_fx(uint32_t now)
     const bool is_held = (tb303_looper.hold_auto_mask & (1u << p)) != 0;
     trigger_synth_pad(performance_page_t::tb303, p, (int)v,
                       is_held, pat_vel, target_note, true);
-    tb303_looper.pad_gate_off[p] = now + gate_ms;
+    const uint32_t g = now + gate_ms;
+    tb303_looper.pad_gate_off[p] = g ? g : 1u;
   }
 }
 
@@ -34469,21 +34515,24 @@ static void handle_fn_button(int fn, bool press)
     if (press && !section_has_part_pattern(current_page) && !acid_fallback) {
       show_status_message(sampler_menu_is_japanese() ? "パターンなし" : "No pattern", 1000, false);
     } else if (press) {
-      stop_acid_rhythm_state(true);
-      if (current_page == performance_page_t::tr909) { stop_tr909_rhythm_state(true, true); }
-      if (current_page == performance_page_t::tb303) {
-        stop_tb303_looper_and_legato(true, true);
-        stop_synth_page(performance_page_t::tb303);
+      {
+        loop_clock_lock_t lock;
+        stop_acid_rhythm_state(true);
+        if (current_page == performance_page_t::tr909) { stop_tr909_rhythm_state(true, true); }
+        if (current_page == performance_page_t::tb303) {
+          stop_tb303_looper_and_legato(true, true);
+          stop_synth_page(performance_page_t::tb303);
+        }
+        if (current_page == performance_page_t::ep90s) {
+          stop_ep90s_state(true, true);
+          stop_synth_page(performance_page_t::ep90s);
+        }
+        if (!any_90s_engine_running()) {
+          standalone_90s_clock_origin_msec = 0;
+          standalone_90s_last_tick_step = -1;
+        }
+        release_other_mono_notes(current_page, UINT8_MAX);
       }
-      if (current_page == performance_page_t::ep90s) {
-        stop_ep90s_state(true, true);
-        stop_synth_page(performance_page_t::ep90s);
-      }
-      if (!any_90s_engine_running()) {
-        standalone_90s_clock_origin_msec = 0;
-        standalone_90s_last_tick_step = -1;
-      }
-      release_other_mono_notes(current_page, UINT8_MAX);
       close_pattern_pads_now();
       part_pattern[(int)current_page] = {};
       const char* mode_msg = nullptr;
@@ -34528,17 +34577,56 @@ static void handle_fn_button(int fn, bool press)
    && current_page == performance_page_t::tr909) {
     const uint32_t now = performance_event_time();
     if (press) {
-      if (tr909_free_mode != free_mode_t::all_hit) {
-        if (tr909_any_toggle_active()) {
-          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
-          tr909_rhythm.saved_mask = tr909_rhythm.groove_mask;
-          tr909_rhythm.saved_fill_mask = tr909_rhythm.fill_mask;
-          tr909_rhythm.groove_mask = 0;
-          tr909_rhythm.fill_mask = 0;
-          tr909_rhythm.fill_step = 0;
-          if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.last_step = -1; }
+      const char* toast = nullptr;
+      uint32_t toast_ms = 800;
+      {
+        loop_clock_lock_t lock;
+        if (tr909_free_mode != free_mode_t::all_hit) {
+          if (tr909_any_toggle_active()) {
+            // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
+            tr909_rhythm.saved_mask = tr909_rhythm.groove_mask;
+            tr909_rhythm.saved_fill_mask = tr909_rhythm.fill_mask;
+            tr909_rhythm.groove_mask = 0;
+            tr909_rhythm.fill_mask = 0;
+            tr909_rhythm.fill_step = 0;
+            if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.last_step = -1; }
+            for (uint8_t v = 0; v < beat_voice_count; ++v) {
+              if (beat_voice_bank[v] == 1 && !beat_voice_live[v]) {
+                sampler_audio_t::stop(beat_voice_base + v);
+                beat_voice_pad[v] = -1;
+                beat_voice_bank[v] = 0;
+                beat_voice_live[v] = false;
+                beat_voice_age[v] = 0;
+              }
+            }
+            if (!any_90s_engine_running()) {
+              standalone_90s_clock_origin_msec = 0;
+              standalone_90s_last_tick_step = -1;
+            }
+            tr909_rhythm.mute_btn_held = true;
+            tr909_rhythm.mute_btn_restore_pending = false;
+            tr909_rhythm.mute_btn_long_cleared = false;
+            tr909_rhythm.mute_btn_press_ms = now;
+            toast = "909 ALL MUTE (SAVED)";
+            toast_ms = 1200;
+          } else if (tr909_any_toggle_saved()) {
+            // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+            tr909_rhythm.mute_btn_held = true;
+            tr909_rhythm.mute_btn_restore_pending = true;
+            tr909_rhythm.mute_btn_long_cleared = false;
+            tr909_rhythm.mute_btn_press_ms = now;
+          } else {
+            // Case C: Idle -> clean no-op
+            tr909_rhythm.mute_btn_held = false;
+            tr909_rhythm.mute_btn_restore_pending = false;
+            tr909_rhythm.mute_btn_long_cleared = false;
+          }
+        } else {
+          tr909_rhythm.hold_raw_mask = 0;
+          tr909_rhythm.hold_auto_mask = 0;
+          tr909_rhythm.hold_step = 0;
           for (uint8_t v = 0; v < beat_voice_count; ++v) {
-            if (beat_voice_bank[v] == 1 && !beat_voice_live[v]) {
+            if (beat_voice_bank[v] == 1) {
               sampler_audio_t::stop(beat_voice_base + v);
               beat_voice_pad[v] = -1;
               beat_voice_bank[v] = 0;
@@ -34546,76 +34634,55 @@ static void handle_fn_button(int fn, bool press)
               beat_voice_age[v] = 0;
             }
           }
-          if (!any_90s_engine_running()) {
-            standalone_90s_clock_origin_msec = 0;
-            standalone_90s_last_tick_step = -1;
-          }
-          tr909_rhythm.mute_btn_held = true;
-          tr909_rhythm.mute_btn_restore_pending = false;
-          tr909_rhythm.mute_btn_long_cleared = false;
-          tr909_rhythm.mute_btn_press_ms = now;
-          show_status_message("909 ALL MUTE (SAVED)", 1200, false);
-        } else if (tr909_any_toggle_saved()) {
-          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
-          tr909_rhythm.mute_btn_held = true;
-          tr909_rhythm.mute_btn_restore_pending = true;
-          tr909_rhythm.mute_btn_long_cleared = false;
-          tr909_rhythm.mute_btn_press_ms = now;
-        } else {
-          // Case C: Idle -> clean no-op
-          tr909_rhythm.mute_btn_held = false;
-          tr909_rhythm.mute_btn_restore_pending = false;
-          tr909_rhythm.mute_btn_long_cleared = false;
+          toast = "909 MUTE";
         }
-      } else {
-        tr909_rhythm.hold_raw_mask = 0;
-        tr909_rhythm.hold_auto_mask = 0;
-        tr909_rhythm.hold_step = 0;
-        for (uint8_t v = 0; v < beat_voice_count; ++v) {
-          if (beat_voice_bank[v] == 1) {
-            sampler_audio_t::stop(beat_voice_base + v);
-            beat_voice_pad[v] = -1;
-            beat_voice_bank[v] = 0;
-            beat_voice_live[v] = false;
-            beat_voice_age[v] = 0;
-          }
-        }
-        show_status_message("909 MUTE", 800, false);
       }
+      if (toast) { show_status_message(toast, toast_ms, false); }
       request_grid_draw();
       request_wave_draw();
       request_fn_draw(0);
       update_all_leds();
     } else if (tr909_free_mode != free_mode_t::all_hit && tr909_rhythm.mute_btn_held) {
-      const bool was_long_cleared = tr909_rhythm.mute_btn_long_cleared;
-      const bool pending_restore = tr909_rhythm.mute_btn_restore_pending && !was_long_cleared;
-      const bool held_long = (uint32_t)(now - tr909_rhythm.mute_btn_press_ms) >= mute_clear_hold_ms;
-      tr909_rhythm.mute_btn_held = false;
-      tr909_rhythm.mute_btn_restore_pending = false;
-      tr909_rhythm.mute_btn_long_cleared = false;
-      if (pending_restore || (held_long && !was_long_cleared)) {
-        if (held_long) {
-          tr909_rhythm.saved_mask = 0;
-          tr909_rhythm.saved_fill_mask = 0;
-          show_status_message("909 CLEARED", 1000, false);
-        } else if (tr909_any_toggle_saved()) {
-          const bool was_any = any_90s_engine_running();
-          tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
-          tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
-          tr909_rhythm.saved_mask = 0;
-          tr909_rhythm.saved_fill_mask = 0;
-          if (!was_any && !loop_playing) {
-            standalone_90s_clock_origin_msec = now;
-            standalone_90s_last_tick_step = -1;
+      const char* toast = nullptr;
+      uint32_t toast_ms = 1000;
+      bool redraw = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_long_cleared = tr909_rhythm.mute_btn_long_cleared;
+        const bool pending_restore = tr909_rhythm.mute_btn_restore_pending && !was_long_cleared;
+        const bool held_long = (uint32_t)(now - tr909_rhythm.mute_btn_press_ms) >= mute_clear_hold_ms;
+        tr909_rhythm.mute_btn_held = false;
+        tr909_rhythm.mute_btn_restore_pending = false;
+        tr909_rhythm.mute_btn_long_cleared = false;
+        if (pending_restore || (held_long && !was_long_cleared)) {
+          redraw = true;
+          if (held_long) {
+            tr909_rhythm.saved_mask = 0;
+            tr909_rhythm.saved_fill_mask = 0;
+            toast = "909 CLEARED";
+          } else if (tr909_any_toggle_saved()) {
+            const bool was_any = any_90s_engine_running();
+            tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
+            tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
+            tr909_rhythm.saved_mask = 0;
+            tr909_rhythm.saved_fill_mask = 0;
+            if (!was_any && !loop_playing) {
+              standalone_90s_clock_origin_msec = now;
+              standalone_90s_last_tick_step = -1;
+            }
+            tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
+            tr909_rhythm.start_msec = now;
+            tr909_rhythm.last_step = sync_90s_entry_last_step(now);
+            service_tr909_rhythm(now);
+            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+            toast = "909 DROP! RESTORED";
+            toast_ms = 1300;
           }
-          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
-          tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
-          service_tr909_rhythm(now);
-          espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                     beat_dance_bpm_x10(), beat_dance_flags(true));
-          show_status_message("909 DROP! RESTORED", 1300, false);
         }
+      }
+      if (toast) { show_status_message(toast, toast_ms, false); }
+      if (redraw) {
         request_grid_draw();
         request_wave_draw();
         request_fn_draw(0);
@@ -34627,34 +34694,220 @@ static void handle_fn_button(int fn, bool press)
   }
   if (current_mode == sampler_mode_t::mode_play && fn == 1
    && current_page == performance_page_t::ep90s) {
+    const uint32_t now = performance_event_time();
     if (press) {
-      ep90s_variant = (uint8_t)((ep90s_variant + 1u) % ep90s_variant_count);
-      char msg[32];
-      snprintf(msg, sizeof(msg), "808 %u/4 %s",
-               (unsigned)(ep90s_variant + 1u), ep90s_variant_labels[ep90s_variant]);
-      show_status_message(msg, 900, false);
+      const char* toast = nullptr;
+      uint32_t toast_ms = 800;
+      {
+        loop_clock_lock_t lock;
+        if (ep90s_free_mode != free_mode_t::all_hit) {
+          if (ep90s_any_toggle_active()) {
+            // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
+            ep90s_state.saved_synth_mask = ep90s_state.synth_mask;
+            ep90s_state.saved_drum_mask = ep90s_state.drum_mask;
+            ep90s_state.synth_mask = 0;
+            ep90s_state.drum_mask = 0;
+            if (ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
+              ep90s_state.last_step = -1;
+            }
+            for (uint8_t i = 0; i < 8; ++i) {
+              if ((ep90s_state.hold_synth_mask & (1u << i)) == 0) {
+                release_synth_trigger(performance_page_t::ep90s, i, 4);
+                ep90s_state.pad_gate_off[i] = 0;
+              }
+            }
+            if (ep90s_state.hold_synth_mask == 0) {
+              stop_synth_page(performance_page_t::ep90s);
+            }
+            for (uint8_t v = 0; v < beat_voice_count; ++v) {
+              if (beat_voice_bank[v] == 2 && !beat_voice_live[v]) {
+                sampler_audio_t::stop(beat_voice_base + v);
+                beat_voice_pad[v] = -1;
+                beat_voice_bank[v] = 0;
+                beat_voice_live[v] = false;
+                beat_voice_age[v] = 0;
+              }
+            }
+            if (!any_90s_engine_running()) {
+              standalone_90s_clock_origin_msec = 0;
+              standalone_90s_last_tick_step = -1;
+            }
+            ep90s_state.mute_btn_held = true;
+            ep90s_state.mute_btn_restore_pending = false;
+            ep90s_state.mute_btn_long_cleared = false;
+            ep90s_state.mute_btn_press_ms = now;
+            toast = "808 ALL MUTE (SAVED)";
+            toast_ms = 1200;
+          } else if (ep90s_any_toggle_saved()) {
+            // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+            ep90s_state.mute_btn_held = true;
+            ep90s_state.mute_btn_restore_pending = true;
+            ep90s_state.mute_btn_long_cleared = false;
+            ep90s_state.mute_btn_press_ms = now;
+          } else {
+            // Case C: Idle -> clean no-op
+            ep90s_state.mute_btn_held = false;
+            ep90s_state.mute_btn_restore_pending = false;
+            ep90s_state.mute_btn_long_cleared = false;
+          }
+        } else {
+          stop_ep90s_state(false, false);
+          stop_synth_page(performance_page_t::ep90s);
+          for (uint8_t v = 0; v < beat_voice_count; ++v) {
+            if (beat_voice_bank[v] == 2) {
+              sampler_audio_t::stop(beat_voice_base + v);
+              beat_voice_pad[v] = -1;
+              beat_voice_bank[v] = 0;
+              beat_voice_live[v] = false;
+              beat_voice_age[v] = 0;
+            }
+          }
+          toast = "808 MUTE";
+        }
+      }
+      if (toast) { show_status_message(toast, toast_ms, false); }
+      request_grid_draw();
       request_wave_draw();
+      request_fn_draw(0);
+      update_all_leds();
+    } else if (ep90s_free_mode != free_mode_t::all_hit && ep90s_state.mute_btn_held) {
+      const char* toast = nullptr;
+      uint32_t toast_ms = 1000;
+      bool redraw = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_long_cleared = ep90s_state.mute_btn_long_cleared;
+        const bool pending_restore = ep90s_state.mute_btn_restore_pending && !was_long_cleared;
+        const bool held_long = (uint32_t)(now - ep90s_state.mute_btn_press_ms) >= mute_clear_hold_ms;
+        ep90s_state.mute_btn_held = false;
+        ep90s_state.mute_btn_restore_pending = false;
+        ep90s_state.mute_btn_long_cleared = false;
+        if (pending_restore || (held_long && !was_long_cleared)) {
+          redraw = true;
+          if (held_long) {
+            ep90s_state.saved_synth_mask = 0;
+            ep90s_state.saved_drum_mask = 0;
+            toast = "808 CLEARED";
+          } else if (ep90s_any_toggle_saved()) {
+            const bool was_any = any_90s_engine_running();
+            ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
+            ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
+            ep90s_state.saved_synth_mask = 0;
+            ep90s_state.saved_drum_mask = 0;
+            if (!was_any && !loop_playing) {
+              standalone_90s_clock_origin_msec = now;
+              standalone_90s_last_tick_step = -1;
+            }
+            ep90s_state.last_step = sync_90s_entry_last_step(now);
+            service_ep90s_rhythm(now);
+            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+            toast = "808 DROP! RESTORED";
+            toast_ms = 1300;
+          }
+        }
+      }
+      if (toast) { show_status_message(toast, toast_ms, false); }
+      if (redraw) {
+        request_grid_draw();
+        request_wave_draw();
+        request_fn_draw(0);
+        update_all_leds();
+      }
     }
     request_fn_draw(fn);
     return;
   }
   if (current_mode == sampler_mode_t::mode_play && fn == 1
    && current_page == performance_page_t::tb303) {
+    const uint32_t now = performance_event_time();
     if (press) {
-      tb303_looper.fn2_held = true;
-      tb303_looper.fn2_long_fired = false;
-      tb303_looper.fn2_press_ms = performance_event_time();
-    } else {
-      const bool was_short = tb303_looper.fn2_held && !tb303_looper.fn2_long_fired;
-      tb303_looper.fn2_held = false;
-      tb303_looper.fn2_long_fired = false;
-      if (was_short) {
-        tb303_variant = (uint8_t)((tb303_variant + 1u) % tb303_variant_count);
-        char msg[32];
-        snprintf(msg, sizeof(msg), "303 %u/5 %s",
-                 (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant]);
-        show_status_message(msg, 900, false);
+      const char* toast = nullptr;
+      uint32_t toast_ms = 800;
+      {
+        loop_clock_lock_t lock;
+        if (!tb303_free) {
+          if (tb303_looper.active_mask != 0) {
+            // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
+            tb303_looper.saved_mask = tb303_looper.active_mask;
+            tb303_looper.active_mask = 0;
+            tb303_looper.last_step = -1;
+            for (uint8_t i = 0; i < 11; ++i) { tb303_looper.pad_gate_off[i] = 0; }
+            stop_synth_page(performance_page_t::tb303);
+            if (!any_90s_engine_running()) {
+              standalone_90s_clock_origin_msec = 0;
+              standalone_90s_last_tick_step = -1;
+            }
+            tb303_looper.mute_btn_held = true;
+            tb303_looper.mute_btn_restore_pending = false;
+            tb303_looper.mute_btn_long_cleared = false;
+            tb303_looper.mute_btn_press_ms = now;
+            toast = "303 ALL MUTE (SAVED)";
+            toast_ms = 1200;
+          } else if (tb303_looper.saved_mask != 0) {
+            // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+            tb303_looper.mute_btn_held = true;
+            tb303_looper.mute_btn_restore_pending = true;
+            tb303_looper.mute_btn_long_cleared = false;
+            tb303_looper.mute_btn_press_ms = now;
+          } else {
+            // Case C: Idle -> clean no-op
+            tb303_looper.mute_btn_held = false;
+            tb303_looper.mute_btn_restore_pending = false;
+            tb303_looper.mute_btn_long_cleared = false;
+          }
+        } else {
+          stop_tb303_looper_and_legato(false, false);
+          stop_synth_page(performance_page_t::tb303);
+          toast = "303 MUTE";
+        }
+      }
+      if (toast) { show_status_message(toast, toast_ms, false); }
+      request_grid_draw();
+      request_wave_draw();
+      request_fn_draw(0);
+      update_all_leds();
+    } else if (!tb303_free && tb303_looper.mute_btn_held) {
+      const char* toast = nullptr;
+      uint32_t toast_ms = 1000;
+      bool redraw = false;
+      {
+        loop_clock_lock_t lock;
+        const bool was_long_cleared = tb303_looper.mute_btn_long_cleared;
+        const bool pending_restore = tb303_looper.mute_btn_restore_pending && !was_long_cleared;
+        const bool held_long = (uint32_t)(now - tb303_looper.mute_btn_press_ms) >= mute_clear_hold_ms;
+        tb303_looper.mute_btn_held = false;
+        tb303_looper.mute_btn_restore_pending = false;
+        tb303_looper.mute_btn_long_cleared = false;
+        if (pending_restore || (held_long && !was_long_cleared)) {
+          redraw = true;
+          if (held_long) {
+            tb303_looper.saved_mask = 0;
+            toast = "303 CLEARED";
+          } else if (tb303_looper.saved_mask != 0) {
+            const bool was_any = any_90s_engine_running();
+            tb303_looper.active_mask = tb303_looper.saved_mask;
+            tb303_looper.saved_mask = 0;
+            if (!was_any && !loop_playing) {
+              standalone_90s_clock_origin_msec = now;
+              standalone_90s_last_tick_step = -1;
+            }
+            tb303_looper.start_msec = now;
+            tb303_looper.last_step = sync_90s_entry_last_step(now);
+            service_tb303_looper_and_fx(now);
+            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+            toast = "303 DROP! RESTORED";
+            toast_ms = 1300;
+          }
+        }
+      }
+      if (toast) { show_status_message(toast, toast_ms, false); }
+      if (redraw) {
+        request_grid_draw();
         request_wave_draw();
+        request_fn_draw(0);
+        update_all_leds();
       }
     }
     request_fn_draw(fn);
