@@ -1840,8 +1840,13 @@ struct tr909_rhythm_state_t {
   uint8_t fill_step = 0;
   uint8_t hold_step = 0;
   uint32_t hold_press_ms[def::pad::pad_count] = {};
+  bool mute_btn_held = false;
+  bool mute_btn_restore_pending = false;
+  bool mute_btn_long_cleared = false;
+  uint32_t mute_btn_press_ms = 0;
 };
 static constexpr uint32_t manual_hold_auto_ms = 1000u; // Natural 1.0s hold threshold before manual HIT engages beat-synced auto
+static constexpr uint32_t mute_clear_hold_ms = 550u;   // Pro MUTE/RESTORE long-press threshold to CLEAR saved memory
 static tr909_rhythm_state_t tr909_rhythm;
 static bool tr909_any_toggle_active(void)
 {
@@ -1867,6 +1872,10 @@ struct tb303_looper_state_t {
   bool fn2_held = false;
   bool fn2_long_fired = false;
   uint32_t fn2_press_ms = 0;
+  bool mute_btn_held = false;
+  bool mute_btn_restore_pending = false;
+  bool mute_btn_long_cleared = false;
+  uint32_t mute_btn_press_ms = 0;
   uint16_t key_held_mask = 0;       // bits 0..10 held in FREE:ON keyboard mode
   uint16_t hold_auto_mask = 0;      // bits 0..10: FREE:ON keys held >= manual_hold_auto_ms (auto acid while held)
   uint32_t hold_press_ms[11] = {};  // press timestamp per key in FREE:ON mode
@@ -1896,6 +1905,10 @@ struct ep90s_jam_state_t {
   uint32_t pad_gate_off[8] = {};    // per-pad gate-off msec for polyphonic layered playback
   uint32_t hold_press_ms[def::pad::pad_count] = {};
   int32_t last_step = -1;
+  bool mute_btn_held = false;
+  bool mute_btn_restore_pending = false;
+  bool mute_btn_long_cleared = false;
+  uint32_t mute_btn_press_ms = 0;
 };
 static ep90s_jam_state_t ep90s_state;
 static bool ep90s_any_toggle_active(void)
@@ -25934,7 +25947,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       }
     }
     int raw_vel = (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100;
-    if (ep_gm_fallback) { raw_vel = (raw_vel * 50 + 50) / 100; }
+    if (ep_gm_fallback) { raw_vel = (raw_vel * 35 + 50) / 100; }
     const uint8_t output_velocity = std::max<int>(1, std::min<int>(127, raw_vel));
     for (uint8_t i = 0; i < note_count; ++i) {
       state.notes[i] = notes[i];
@@ -25977,6 +25990,11 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
     ((uint32_t)slot.volume_q8 * settings.volume) / 100);
   volume_q8 = mixer_scaled_volume_q8(mixer_part_for_page(page), volume_q8);
   if (use_velocity) { volume_q8 = volume_q8 * sanitize_beat_velocity(velocity) / 127; }
+  // TB-303 Rows 1-2 (pads 0..7) attenuated by 0.70x (~-3 dB) so higher notes sit smoothly
+  // alongside Row 3 (pads 8..10) and the Baseline.
+  if (page == performance_page_t::tb303 && pad < 8) {
+    volume_q8 = (uint16_t)std::max<uint32_t>(8u, ((uint32_t)volume_q8 * 70u + 50u) / 100u);
+  }
   uint32_t sustain_start = 0;
   uint32_t sustain_end = 0;
   uint16_t sustain_crossfade = 0;
@@ -30008,6 +30026,9 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       tr909_rhythm.fill_mask ^= bit;
       tr909_rhythm.saved_mask = 0;
       tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+      tr909_rhythm.mute_btn_held = false;
+      tr909_rhythm.mute_btn_restore_pending = false;
+      tr909_rhythm.mute_btn_long_cleared = false;
       if (turning_on) {
         if (!was_any && !loop_playing) {
           standalone_90s_clock_origin_msec = now;
@@ -30070,6 +30091,9 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     tr909_rhythm.groove_mask ^= bit;
     tr909_rhythm.saved_mask = 0;
     tr909_rhythm.saved_fill_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+    tr909_rhythm.mute_btn_held = false;
+    tr909_rhythm.mute_btn_restore_pending = false;
+    tr909_rhythm.mute_btn_long_cleared = false;
     if (turning_on) {
       if (!was_any && !loop_playing) {
         standalone_90s_clock_origin_msec = now;
@@ -30097,9 +30121,10 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
   if (current_page == performance_page_t::tb303) {
     const uint32_t now = performance_event_time();
     if (pad == 11) {
-      // Bottom-Right corner button: ALL MUTE <-> RESTORE (with memory) in FREE:OFF, or instant MUTE in FREE:ON
+      // Bottom-Right corner button: Pro MUTE (0ms press) / RESTORE (short tap release) / CLEAR (550ms hold)
       if (!tb303_free) {
         if (tb303_looper.active_mask != 0) {
+          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
           tb303_looper.saved_mask = tb303_looper.active_mask;
           tb303_looper.active_mask = 0;
           tb303_looper.last_step = -1;
@@ -30109,23 +30134,22 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
             standalone_90s_clock_origin_msec = 0;
             standalone_90s_last_tick_step = -1;
           }
+          tb303_looper.mute_btn_held = true;
+          tb303_looper.mute_btn_restore_pending = false;
+          tb303_looper.mute_btn_long_cleared = false;
+          tb303_looper.mute_btn_press_ms = now;
           show_status_message("303 ALL MUTE (SAVED)", 1200, false);
         } else if (tb303_looper.saved_mask != 0) {
-          const bool was_any = any_90s_engine_running();
-          tb303_looper.active_mask = tb303_looper.saved_mask;
-          tb303_looper.saved_mask = 0;
-          if (!was_any && !loop_playing) {
-            standalone_90s_clock_origin_msec = now;
-            standalone_90s_last_tick_step = -1;
-          }
-          tb303_looper.start_msec = now;
-          tb303_looper.last_step = -1;
-          service_tb303_looper_and_fx(now);
-          espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                     beat_dance_bpm_x10(), beat_dance_flags(true));
-          show_status_message("303 DROP! RESTORED", 1300, false);
+          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+          tb303_looper.mute_btn_held = true;
+          tb303_looper.mute_btn_restore_pending = true;
+          tb303_looper.mute_btn_long_cleared = false;
+          tb303_looper.mute_btn_press_ms = now;
         } else {
-          show_status_message("303 MUTE", 800, false);
+          // Case C: Idle -> clean no-op
+          tb303_looper.mute_btn_held = false;
+          tb303_looper.mute_btn_restore_pending = false;
+          tb303_looper.mute_btn_long_cleared = false;
         }
       } else {
         stop_tb303_looper_and_legato(false, false);
@@ -30146,6 +30170,9 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       const bool was_empty = (tb303_looper.active_mask == 0);
       tb303_looper.active_mask ^= bit;
       tb303_looper.saved_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+      tb303_looper.mute_btn_held = false;
+      tb303_looper.mute_btn_restore_pending = false;
+      tb303_looper.mute_btn_long_cleared = false;
       if (turning_on) {
         if (!was_any && !loop_playing) {
           standalone_90s_clock_origin_msec = now;
@@ -30222,6 +30249,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     if (pad == 11) {
       if (ep90s_free_mode != free_mode_t::all_hit) {
         if (ep90s_any_toggle_active()) {
+          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
           ep90s_state.saved_synth_mask = ep90s_state.synth_mask;
           ep90s_state.saved_drum_mask = ep90s_state.drum_mask;
           ep90s_state.synth_mask = 0;
@@ -30238,28 +30266,35 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           if (ep90s_state.hold_synth_mask == 0) {
             stop_synth_page(performance_page_t::ep90s);
           }
+          for (uint8_t v = 0; v < beat_voice_count; ++v) {
+            if (beat_voice_bank[v] == 2 && !beat_voice_live[v]) {
+              sampler_audio_t::stop(beat_voice_base + v);
+              beat_voice_pad[v] = -1;
+              beat_voice_bank[v] = 0;
+              beat_voice_live[v] = false;
+              beat_voice_age[v] = 0;
+            }
+          }
           if (!any_90s_engine_running()) {
             standalone_90s_clock_origin_msec = 0;
             standalone_90s_last_tick_step = -1;
           }
+          ep90s_state.mute_btn_held = true;
+          ep90s_state.mute_btn_restore_pending = false;
+          ep90s_state.mute_btn_long_cleared = false;
+          ep90s_state.mute_btn_press_ms = now;
           show_status_message("808 ALL MUTE (SAVED)", 1200, false);
         } else if (ep90s_any_toggle_saved()) {
-          const bool was_any = any_90s_engine_running();
-          ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
-          ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
-          ep90s_state.saved_synth_mask = 0;
-          ep90s_state.saved_drum_mask = 0;
-          if (!was_any && !loop_playing) {
-            standalone_90s_clock_origin_msec = now;
-            standalone_90s_last_tick_step = -1;
-          }
-          ep90s_state.last_step = -1;
-          service_ep90s_rhythm(now);
-          espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                     beat_dance_bpm_x10(), beat_dance_flags(true));
-          show_status_message("808 DROP! RESTORED", 1300, false);
+          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+          ep90s_state.mute_btn_held = true;
+          ep90s_state.mute_btn_restore_pending = true;
+          ep90s_state.mute_btn_long_cleared = false;
+          ep90s_state.mute_btn_press_ms = now;
         } else {
-          show_status_message("808 MUTE", 800, false);
+          // Case C: Idle -> clean no-op
+          ep90s_state.mute_btn_held = false;
+          ep90s_state.mute_btn_restore_pending = false;
+          ep90s_state.mute_btn_long_cleared = false;
         }
       } else {
         stop_ep90s_state(false, false);
@@ -30303,6 +30338,9 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       ep90s_state.drum_mask ^= bit;
       ep90s_state.saved_synth_mask = 0;
       ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+      ep90s_state.mute_btn_held = false;
+      ep90s_state.mute_btn_restore_pending = false;
+      ep90s_state.mute_btn_long_cleared = false;
       if (turning_on) {
         if (!was_any && !loop_playing) {
           standalone_90s_clock_origin_msec = now;
@@ -30348,6 +30386,9 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
     ep90s_state.synth_mask ^= bit;
     ep90s_state.saved_synth_mask = 0;
     ep90s_state.saved_drum_mask = 0; // Any manual toggle (ON or OFF) clears ALL MUTE memory cleanly
+    ep90s_state.mute_btn_held = false;
+    ep90s_state.mute_btn_restore_pending = false;
+    ep90s_state.mute_btn_long_cleared = false;
     if (turning_on) {
       if (!was_any && !loop_playing) {
         standalone_90s_clock_origin_msec = now;
@@ -30531,7 +30572,45 @@ static void performance_pad_release(int pad)
     return;
   }
   if (current_page == performance_page_t::tb303) {
-    if (!tb303_free || pad == 11) {
+    if (pad == 11) {
+      if (!tb303_free && tb303_looper.mute_btn_held) {
+        const uint32_t now = performance_event_time();
+        const bool was_long_cleared = tb303_looper.mute_btn_long_cleared;
+        const bool pending_restore = tb303_looper.mute_btn_restore_pending && !was_long_cleared;
+        const bool held_long = (uint32_t)(now - tb303_looper.mute_btn_press_ms) >= mute_clear_hold_ms;
+        tb303_looper.mute_btn_held = false;
+        tb303_looper.mute_btn_restore_pending = false;
+        tb303_looper.mute_btn_long_cleared = false;
+        if (pending_restore || (held_long && !was_long_cleared)) {
+          if (held_long) {
+            tb303_looper.saved_mask = 0;
+            show_status_message("303 CLEARED", 1000, false);
+          } else if (tb303_looper.saved_mask != 0) {
+            const bool was_any = any_90s_engine_running();
+            tb303_looper.active_mask = tb303_looper.saved_mask;
+            tb303_looper.saved_mask = 0;
+            if (!was_any && !loop_playing) {
+              standalone_90s_clock_origin_msec = now;
+              standalone_90s_last_tick_step = -1;
+            }
+            tb303_looper.start_msec = now;
+            tb303_looper.last_step = sync_90s_entry_last_step(now);
+            service_tb303_looper_and_fx(now);
+            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+            show_status_message("303 DROP! RESTORED", 1300, false);
+          }
+          request_grid_draw();
+          request_wave_draw();
+          request_fn_draw(0);
+          update_all_leds();
+          return;
+        }
+      }
+      request_pad_draw(pad);
+      return;
+    }
+    if (!tb303_free) {
       request_pad_draw(pad);
       return;
     }
@@ -30587,6 +30666,42 @@ static void performance_pad_release(int pad)
   }
   if (current_page == performance_page_t::ep90s) {
     if (pad == 11) {
+      if (ep90s_free_mode != free_mode_t::all_hit && ep90s_state.mute_btn_held) {
+        const uint32_t now = performance_event_time();
+        const bool was_long_cleared = ep90s_state.mute_btn_long_cleared;
+        const bool pending_restore = ep90s_state.mute_btn_restore_pending && !was_long_cleared;
+        const bool held_long = (uint32_t)(now - ep90s_state.mute_btn_press_ms) >= mute_clear_hold_ms;
+        ep90s_state.mute_btn_held = false;
+        ep90s_state.mute_btn_restore_pending = false;
+        ep90s_state.mute_btn_long_cleared = false;
+        if (pending_restore || (held_long && !was_long_cleared)) {
+          if (held_long) {
+            ep90s_state.saved_synth_mask = 0;
+            ep90s_state.saved_drum_mask = 0;
+            show_status_message("808 CLEARED", 1000, false);
+          } else if (ep90s_any_toggle_saved()) {
+            const bool was_any = any_90s_engine_running();
+            ep90s_state.synth_mask = ep90s_state.saved_synth_mask;
+            ep90s_state.drum_mask = ep90s_state.saved_drum_mask;
+            ep90s_state.saved_synth_mask = 0;
+            ep90s_state.saved_drum_mask = 0;
+            if (!was_any && !loop_playing) {
+              standalone_90s_clock_origin_msec = now;
+              standalone_90s_last_tick_step = -1;
+            }
+            ep90s_state.last_step = sync_90s_entry_last_step(now);
+            service_ep90s_rhythm(now);
+            espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+            show_status_message("808 DROP! RESTORED", 1300, false);
+          }
+          request_grid_draw();
+          request_wave_draw();
+          request_fn_draw(0);
+          update_all_leds();
+          return;
+        }
+      }
       request_pad_draw(pad);
       return;
     }
@@ -32974,6 +33089,9 @@ static void stop_ep90s_state(bool stop_toggles, bool clear_saved)
   ep90s_state.hold_auto_synth_mask = 0;
   ep90s_state.hold_drum_mask = 0;
   ep90s_state.hold_auto_drum_mask = 0;
+  ep90s_state.mute_btn_held = false;
+  ep90s_state.mute_btn_restore_pending = false;
+  ep90s_state.mute_btn_long_cleared = false;
   if (stop_toggles) {
     ep90s_state.synth_mask = 0;
     ep90s_state.drum_mask = 0;
@@ -33123,6 +33241,9 @@ static void stop_tr909_rhythm_state(bool stop_grooves, bool clear_saved)
   tr909_rhythm.hold_raw_mask = 0;
   tr909_rhythm.hold_auto_mask = 0;
   tr909_rhythm.hold_step = 0;
+  tr909_rhythm.mute_btn_held = false;
+  tr909_rhythm.mute_btn_restore_pending = false;
+  tr909_rhythm.mute_btn_long_cleared = false;
   if (stop_grooves) {
     tr909_rhythm.fill_mask = 0;
     tr909_rhythm.fill_step = 0;
@@ -33152,6 +33273,9 @@ static void stop_tb303_looper_and_legato(bool stop_looper, bool clear_saved)
   tb303_looper.slide_target_semi = 0.0f;
   tb303_looper.fn2_held = false;
   tb303_looper.fn2_long_fired = false;
+  tb303_looper.mute_btn_held = false;
+  tb303_looper.mute_btn_restore_pending = false;
+  tb303_looper.mute_btn_long_cleared = false;
   if (prev_hold != 0) {
     for (uint8_t i = 0; i < 11; ++i) {
       if ((prev_hold & (1u << i)) != 0 && (tb303_looper.active_mask & (1u << i)) == 0) {
@@ -33218,6 +33342,43 @@ static void service_tb303_ui(uint32_t now)
                         1200, false);
     request_wave_draw();
     request_fn_draw(1);
+  }
+  // Pro MUTE/RESTORE 550ms long-press CLEAR across TB-303 (Pad 11), TR-808 (Pad 11), and TR-909 (Fn2)
+  if (tb303_looper.mute_btn_held && !tb303_looper.mute_btn_long_cleared
+   && (uint32_t)(now - tb303_looper.mute_btn_press_ms) >= mute_clear_hold_ms) {
+    tb303_looper.mute_btn_long_cleared = true;
+    tb303_looper.mute_btn_restore_pending = false;
+    tb303_looper.saved_mask = 0;
+    show_status_message("303 CLEARED", 1000, false);
+    request_grid_draw();
+    request_wave_draw();
+    request_fn_draw(0);
+    update_all_leds();
+  }
+  if (ep90s_state.mute_btn_held && !ep90s_state.mute_btn_long_cleared
+   && (uint32_t)(now - ep90s_state.mute_btn_press_ms) >= mute_clear_hold_ms) {
+    ep90s_state.mute_btn_long_cleared = true;
+    ep90s_state.mute_btn_restore_pending = false;
+    ep90s_state.saved_synth_mask = 0;
+    ep90s_state.saved_drum_mask = 0;
+    show_status_message("808 CLEARED", 1000, false);
+    request_grid_draw();
+    request_wave_draw();
+    request_fn_draw(0);
+    update_all_leds();
+  }
+  if (tr909_rhythm.mute_btn_held && !tr909_rhythm.mute_btn_long_cleared
+   && (uint32_t)(now - tr909_rhythm.mute_btn_press_ms) >= mute_clear_hold_ms) {
+    tr909_rhythm.mute_btn_long_cleared = true;
+    tr909_rhythm.mute_btn_restore_pending = false;
+    tr909_rhythm.saved_mask = 0;
+    tr909_rhythm.saved_fill_mask = 0;
+    show_status_message("909 CLEARED", 1000, false);
+    request_grid_draw();
+    request_wave_draw();
+    request_fn_draw(0);
+    request_fn_draw(1);
+    update_all_leds();
   }
 }
 
@@ -34295,40 +34456,46 @@ static void handle_fn_button(int fn, bool press)
   }
   if (current_mode == sampler_mode_t::mode_play && fn == 1
    && current_page == performance_page_t::tr909) {
+    const uint32_t now = performance_event_time();
     if (press) {
-      const uint32_t now = performance_event_time();
       if (tr909_free_mode != free_mode_t::all_hit) {
         if (tr909_any_toggle_active()) {
+          // Case A: Active Playing -> 0ms immediate MUTE + arm 550ms long-press CLEAR
           tr909_rhythm.saved_mask = tr909_rhythm.groove_mask;
           tr909_rhythm.saved_fill_mask = tr909_rhythm.fill_mask;
           tr909_rhythm.groove_mask = 0;
           tr909_rhythm.fill_mask = 0;
           tr909_rhythm.fill_step = 0;
           if (tr909_rhythm.hold_auto_mask == 0) { tr909_rhythm.last_step = -1; }
+          for (uint8_t v = 0; v < beat_voice_count; ++v) {
+            if (beat_voice_bank[v] == 1 && !beat_voice_live[v]) {
+              sampler_audio_t::stop(beat_voice_base + v);
+              beat_voice_pad[v] = -1;
+              beat_voice_bank[v] = 0;
+              beat_voice_live[v] = false;
+              beat_voice_age[v] = 0;
+            }
+          }
           if (!any_90s_engine_running()) {
             standalone_90s_clock_origin_msec = 0;
             standalone_90s_last_tick_step = -1;
           }
+          tr909_rhythm.mute_btn_held = true;
+          tr909_rhythm.mute_btn_restore_pending = false;
+          tr909_rhythm.mute_btn_long_cleared = false;
+          tr909_rhythm.mute_btn_press_ms = now;
           show_status_message("909 ALL MUTE (SAVED)", 1200, false);
         } else if (tr909_any_toggle_saved()) {
-          const bool was_any = any_90s_engine_running();
-          tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
-          tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
-          tr909_rhythm.saved_mask = 0;
-          tr909_rhythm.saved_fill_mask = 0;
-          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
-          if (!was_any && !loop_playing) {
-            standalone_90s_clock_origin_msec = now;
-            standalone_90s_last_tick_step = -1;
-          }
-          tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
-          service_tr909_rhythm(now);
-          espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
-                                     beat_dance_bpm_x10(), beat_dance_flags(true));
-          show_status_message("909 DROP! RESTORED", 1300, false);
+          // Case B: Muted with Memory -> arm pending RESTORE (on short release) or CLEAR (at >= 550ms hold)
+          tr909_rhythm.mute_btn_held = true;
+          tr909_rhythm.mute_btn_restore_pending = true;
+          tr909_rhythm.mute_btn_long_cleared = false;
+          tr909_rhythm.mute_btn_press_ms = now;
         } else {
-          show_status_message("909 MUTE", 800, false);
+          // Case C: Idle -> clean no-op
+          tr909_rhythm.mute_btn_held = false;
+          tr909_rhythm.mute_btn_restore_pending = false;
+          tr909_rhythm.mute_btn_long_cleared = false;
         }
       } else {
         tr909_rhythm.hold_raw_mask = 0;
@@ -34349,6 +34516,41 @@ static void handle_fn_button(int fn, bool press)
       request_wave_draw();
       request_fn_draw(0);
       update_all_leds();
+    } else if (tr909_free_mode != free_mode_t::all_hit && tr909_rhythm.mute_btn_held) {
+      const bool was_long_cleared = tr909_rhythm.mute_btn_long_cleared;
+      const bool pending_restore = tr909_rhythm.mute_btn_restore_pending && !was_long_cleared;
+      const bool held_long = (uint32_t)(now - tr909_rhythm.mute_btn_press_ms) >= mute_clear_hold_ms;
+      tr909_rhythm.mute_btn_held = false;
+      tr909_rhythm.mute_btn_restore_pending = false;
+      tr909_rhythm.mute_btn_long_cleared = false;
+      if (pending_restore || (held_long && !was_long_cleared)) {
+        if (held_long) {
+          tr909_rhythm.saved_mask = 0;
+          tr909_rhythm.saved_fill_mask = 0;
+          show_status_message("909 CLEARED", 1000, false);
+        } else if (tr909_any_toggle_saved()) {
+          const bool was_any = any_90s_engine_running();
+          tr909_rhythm.groove_mask = tr909_rhythm.saved_mask;
+          tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
+          tr909_rhythm.saved_mask = 0;
+          tr909_rhythm.saved_fill_mask = 0;
+          if (!was_any && !loop_playing) {
+            standalone_90s_clock_origin_msec = now;
+            standalone_90s_last_tick_step = -1;
+          }
+          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
+          tr909_rhythm.start_msec = now;
+          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
+          service_tr909_rhythm(now);
+          espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
+                                     beat_dance_bpm_x10(), beat_dance_flags(true));
+          show_status_message("909 DROP! RESTORED", 1300, false);
+        }
+        request_grid_draw();
+        request_wave_draw();
+        request_fn_draw(0);
+        update_all_leds();
+      }
     }
     request_fn_draw(fn);
     return;
@@ -40100,16 +40302,17 @@ static void load_tr909_kit_from_sd(void)
           pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(soft), -32767, 32767);
         }
       } else if (pad == 8) {
-        // TR-909 Bottom-Right KICK (slot 8): Deeper, meatier low-end 909+sub body (~2.35x, 1-2 steps above OHH)
-        // Layer crisp original 909 attack + 0.78x pitch-lowered body + 115->48 Hz sub-sine tail + warm harmonic punch.
+        // TR-909 Bottom-Right KICK (slot 8): Punchy, deep club 909+sub Kick (~3.25x drive, 30000 ceiling)
+        // Layer crisp 909 attack + 140-260 Hz upper-bass/click presence + 0.78x deeper body + 115->48 Hz sub-sine tail.
         const uint32_t sr = asset->sample_rate > 0 ? asset->sample_rate : sampler_audio_t::sample_rate;
         const uint32_t target_frames = std::max<uint32_t>(asset->frames, (sr * 340u) / 1000u);
         int16_t* deep_pcm = audio_pcm_alloc(target_frames * sizeof(int16_t));
         if (deep_pcm) {
           const float inv_peak = 1.0f / (float)peak;
-          const float soft_ceiling = 27500.0f;
-          const float drive = ((float)tr909_native_peak * 2.35f) / soft_ceiling;
+          const float soft_ceiling = 30000.0f;
+          const float drive = ((float)tr909_native_peak * 3.25f) / soft_ceiling;
           float sub_phase = 0.0f;
+          float punch_phase = 0.0f;
           float hp_prev_x = 0.0f;
           float hp_prev_y = 0.0f;
           const uint32_t fade_frames = std::min<uint32_t>((sr * 12u) / 1000u, target_frames / 4u);
@@ -40129,10 +40332,17 @@ static void load_tr909_kit_from_sd(void)
             sub_phase += 6.2831853f * sub_freq / (float)sr;
             const float sub_env = expf(-t / 0.145f) * (i < 32u ? (float)i / 32.0f : 1.0f);
             const float sub_sig = sinf(sub_phase) * sub_env;
-            // Blend: crisp attack (first 25ms) + deeper 0.78x body + deep sub tail + warm harmonic punch
-            const float atk_w = 0.58f * expf(-t / 0.028f) + 0.24f;
-            float sig = orig * atk_w + low_orig * 0.62f + sub_sig * 0.72f;
-            sig += 0.24f * (sig * sig) + 0.14f * (sig * sig * sig);
+            // 140-260 Hz upper-bass/click cut-through presence so Kick punches cleanly over Baseline
+            float punch_sig = 0.0f;
+            if (t < 0.048f) {
+              const float punch_freq = 140.0f + 120.0f * expf(-t / 0.014f);
+              punch_phase += 6.2831853f * punch_freq / (float)sr;
+              punch_sig = sinf(punch_phase) * expf(-t / 0.020f);
+            }
+            // Blend: sharper attack + 140-260 Hz cut-through punch + deeper 0.78x body + deep sub tail + warm harmonics
+            const float atk_w = 0.74f * expf(-t / 0.022f) + 0.26f;
+            float sig = orig * atk_w + low_orig * 0.60f + sub_sig * 0.72f + punch_sig * 0.42f;
+            sig += 0.26f * (sig * sig) + 0.16f * (sig * sig * sig);
             if (fade_frames > 0 && i >= target_frames - fade_frames) {
               sig *= (float)(target_frames - i) / (float)fade_frames;
             }
@@ -40170,7 +40380,7 @@ static void load_tr909_kit_from_sd(void)
     } else if (pad == 7) {
       slot.volume_q8 = (uint16_t)std::max<uint32_t>(330u, ((uint32_t)slot.volume_q8 * 122u + 50u) / 100u);
     } else if (pad == 8) {
-      slot.volume_q8 = 395u; // Deep 909 Kick: ~2.35x (+7.4 dB), 1-2 steps louder than OHH
+      slot.volume_q8 = 540u; // Punchy deep 909 Kick cutting cleanly over Baseline (trigger_tr909_pad ceiling 640)
     }
     slot.pitch_q8 = (uint16_t)std::clamp<uint32_t>(item["pitch"] | 256u, 64u, 512u);
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
@@ -40406,9 +40616,9 @@ static void load_ep90s_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // TR-808 EP/Synth volume balance: true linear 50% (0.50x / -6.0 dB) across all 4 variants (pads 0..7)
-    // so hot full-scale EP/Synth chords sit comfortably below the master limiter alongside Baseline.
-    slot.volume_q8 = (uint16_t)std::max<uint32_t>(16u, ((uint32_t)layer.default_gain_q8 * 50u + 50u) / 100u);
+    // TR-808 EP/Synth volume balance (Rows 1-2, pads 0..7): further 0.70x (~-3 dB) below f092e66
+    // (35% of pre-1b17cbc) so synth pads sit smoothly with Baseline and Bottom-Row 808 drums.
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(16u, ((uint32_t)layer.default_gain_q8 * 35u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
