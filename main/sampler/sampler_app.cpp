@@ -1984,6 +1984,11 @@ struct voice_looper_state_t {
   // Click-free mute fade-out stop timer & long-term phase drift guard
   uint32_t stop_voice_at_ms = 0;
   uint32_t last_sync_check_ms = 0;
+
+  // Precomputed downsampled peak envelope for top Wave Canvas overlay (zero PSRAM scan on LCD draw!)
+  static constexpr uint8_t wave_bins_count = 96;
+  uint8_t wave_bins[wave_bins_count] = {};
+  bool wave_bins_valid = false;
 };
 static voice_looper_state_t voice_looper;
 static constexpr uint32_t voice_loop_clear_hold_ms = 550u;
@@ -2020,7 +2025,74 @@ static bool any_90s_engine_running(void)
       || tr909_rhythm.hold_auto_mask != 0
       || tb303_looper.hold_auto_mask != 0
       || ep90s_state.hold_auto_synth_mask != 0
-      || ep90s_state.hold_auto_drum_mask != 0;
+      || ep90s_state.hold_auto_drum_mask != 0
+      || voice_loop_is_audible();
+}
+
+static bool custom_90s_transport_running(void)
+{
+  return loop_playing || any_90s_engine_running();
+}
+
+static bool custom_90s_has_visual_state(performance_page_t page)
+{
+  if (voice_looper.has_loop) { return true; }
+  if (page == performance_page_t::tb303) {
+    return tb303_looper.active_mask != 0 || tb303_looper.hold_auto_mask != 0
+        || tb303_looper.saved_mask != 0;
+  }
+  if (page == performance_page_t::ep90s) {
+    return ep90s_any_toggle_active() || ep90s_any_toggle_saved()
+        || ep90s_state.hold_auto_synth_mask != 0 || ep90s_state.hold_auto_drum_mask != 0;
+  }
+  if (page == performance_page_t::tr909) {
+    return tr909_any_toggle_active() || tr909_any_toggle_saved()
+        || tr909_rhythm.hold_auto_mask != 0;
+  }
+  return false;
+}
+
+static bool custom_90s_wave_timeline_active(void)
+{
+  return is_custom_90s_page(current_page)
+      && current_mode == sampler_mode_t::mode_play
+      && !voice_looper.recording
+      && (custom_90s_transport_running() || custom_90s_has_visual_state(current_page));
+}
+
+static uint32_t custom_90s_visual_signature(void)
+{
+  uint32_t h = (uint32_t)current_page;
+  h = h * 31u + (uint32_t)(loop_playing ? 1u : 0u);
+  h = h * 31u + ((uint32_t)(voice_looper.has_loop ? 1u : 0u)
+              | ((uint32_t)(voice_looper.muted ? 2u : 0u))
+              | ((uint32_t)voice_looper.bars << 2));
+  if (current_page == performance_page_t::tb303) {
+    h = h * 31u + (uint32_t)tb303_looper.active_mask;
+    h = h * 31u + (uint32_t)tb303_looper.hold_auto_mask;
+    h = h * 31u + (uint32_t)tb303_looper.saved_mask;
+    h = h * 31u + (uint32_t)tb303_acid_pattern;
+    h = h * 31u + (uint32_t)tb303_variant;
+    h = h * 31u + (uint32_t)(tb303_looper.auto_filter ? 1u : 0u);
+    h = h * 31u + (uint32_t)(tb303_free ? 1u : 0u);
+  } else if (current_page == performance_page_t::ep90s) {
+    h = h * 31u + (uint32_t)ep90s_state.synth_mask;
+    h = h * 31u + (uint32_t)ep90s_state.drum_mask;
+    h = h * 31u + (uint32_t)ep90s_state.hold_auto_synth_mask;
+    h = h * 31u + (uint32_t)ep90s_state.hold_auto_drum_mask;
+    h = h * 31u + (uint32_t)ep90s_state.saved_synth_mask;
+    h = h * 31u + (uint32_t)ep90s_state.saved_drum_mask;
+    h = h * 31u + (uint32_t)ep90s_variant;
+    h = h * 31u + (uint32_t)ep90s_free_mode;
+  } else if (current_page == performance_page_t::tr909) {
+    h = h * 31u + (uint32_t)tr909_rhythm.groove_mask;
+    h = h * 31u + (uint32_t)tr909_rhythm.fill_mask;
+    h = h * 31u + (uint32_t)tr909_rhythm.hold_auto_mask;
+    h = h * 31u + (uint32_t)tr909_rhythm.saved_mask;
+    h = h * 31u + (uint32_t)tr909_rhythm.saved_fill_mask;
+    h = h * 31u + (uint32_t)tr909_free_mode;
+  }
+  return h;
 }
 
 static void load_90s_techno_banks(bool force = false);
@@ -6430,6 +6502,395 @@ static bool append_loop_timeline_event(const loop_event_t& event)
   return true;
 }
 
+static bool custom_90s_tr909_upper_hit(uint8_t lane, uint8_t s)
+{
+  switch (lane) {
+  case 0: return ((s & 3u) == 0u) || (s == 14u);                       // CRASH AUTO
+  case 1: return (s < 8u) ? ((s & 1u) == 0u) : true;                   // RIDE BUILD
+  case 2: return (s < 8u) ? ((s & 1u) == 0u) : true;                   // CLAP ROLL
+  case 3: return (s == 0u) || (s >= 4u && s < 8u && (s & 1u) == 0u) || (s >= 8u); // D.KICK ROLL
+  case 4: return (s < 8u) ? ((s & 1u) == 0u) : true;                   // SNARE ROLL
+  case 5: return true;                                                 // TOM FILL
+  case 6: return true;                                                 // RIDE DRIVE
+  case 7: {                                                            // RIM BREAK (+ ghost snare)
+    static constexpr uint16_t rim_mask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)
+      | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10)
+      | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15);
+    return (rim_mask & (1u << s)) != 0;
+  }
+  default: return false;
+  }
+}
+
+static bool custom_90s_tr909_lower_hit(uint8_t lane, uint8_t s)
+{
+  switch (lane) {
+  case 0: return true;                        // 16th CHH
+  case 1: return (s & 3u) == 2u;              // OFF OHH
+  case 2: return (s == 4u) || (s == 12u);     // 2&4 SNR/CLP
+  case 3: return (s & 3u) == 0u;              // 4/4 909 KICK
+  default: return false;
+  }
+}
+
+static void draw_custom_90s_playhead_pips(M5GFX& d, int play_x, uint8_t step16)
+{
+  // Draw crisp 3px-wide glowing hit pips right at play_x (strictly within the 3px restore strip!)
+  const int px = std::max(2, play_x - 1);
+  const int pw = std::min<int>(3, wave_canvas.width() - 2 - px);
+  if (pw <= 0) { return; }
+
+  if (current_page == performance_page_t::tb303) {
+    const uint16_t amask = tb303_looper.active_mask | tb303_looper.hold_auto_mask;
+    if (amask == 0) { return; }
+    const auto& pat = tb303_acid_patterns[tb303_acid_pattern % tb303_acid_pattern_count];
+    if (pat.vel[step16] == 0) { return; }
+    int8_t first_pad = -1;
+    uint8_t cnt = 0;
+    for (uint8_t p = 0; p < 11; ++p) {
+      if (amask & (1u << p)) {
+        if (first_pad < 0) { first_pad = (int8_t)p; }
+        ++cnt;
+      }
+    }
+    for (uint8_t p = 0; p < 11; ++p) {
+      if ((amask & (1u << p)) == 0) { continue; }
+      const int8_t semi = (cnt == 1 || p == (uint8_t)first_pad) ? pat.semi[step16]
+                        : (pat.semi[step16] == 12 ? 12 : 0);
+      int y = 99 - (int)p * 7 - (semi >= 10 ? 7 : (semi > 0 ? 3 : 0));
+      y = std::clamp<int>(y, 20, 102);
+      d.fillRect(px, wave_y + y, pw, 6, 0xFFFFFFu);
+    }
+  } else if (current_page == performance_page_t::ep90s) {
+    const uint8_t smask = ep90s_state.synth_mask | ep90s_state.hold_auto_synth_mask;
+    const uint8_t dmask = ep90s_state.drum_mask | ep90s_state.hold_auto_drum_mask;
+    static constexpr uint16_t ep_steps_mask = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 10) | (1u << 14);
+    if (smask != 0 && (ep_steps_mask & (1u << step16))) {
+      for (uint8_t p = 0; p < 8; ++p) {
+        if ((smask & (1u << p)) == 0) { continue; }
+        const int y = 66 - (int)p * 6;
+        d.fillRect(px, wave_y + y, pw, 5, 0xFFFFFFu);
+      }
+    }
+    if (dmask != 0) {
+      static constexpr uint16_t cb_mask = (1u << 0) | (1u << 2) | (1u << 6) | (1u << 8) | (1u << 10) | (1u << 14);
+      if ((dmask & 1u) && (step16 == 4u || step16 == 12u)) { d.fillRect(px, wave_y + 78, pw, 7, 0xFFFFFFu); }
+      if (dmask & 2u) { d.fillRect(px, wave_y + 88, pw, 7, 0xFFFFFFu); }
+      if ((dmask & 4u) && (cb_mask & (1u << step16))) { d.fillRect(px, wave_y + 98, pw, 7, 0xFFFFFFu); }
+    }
+  } else if (current_page == performance_page_t::tr909) {
+    const uint8_t gmask = tr909_rhythm.groove_mask;
+    const uint8_t fmask = tr909_rhythm.fill_mask;
+    const uint16_t hmask = tr909_rhythm.hold_auto_mask;
+    const uint8_t active_g = (uint8_t)(gmask | ((hmask >> 8) & 0x0Fu));
+    const uint8_t upper_bits = (uint8_t)(((fmask & 0xF0u) >> 4) | ((fmask & 0x0Fu) << 4) | (hmask & 0xFFu));
+    for (uint8_t lane = 0; lane < 8; ++lane) {
+      if ((upper_bits & (1u << lane)) && custom_90s_tr909_upper_hit(lane, step16)) {
+        const int y = 20 + (int)lane * 6;
+        d.fillRect(px, wave_y + y, pw, 4, 0xFFFFFFu);
+      }
+    }
+    static constexpr uint8_t g_bit[4] = { 4u, 2u, 1u, 8u };
+    for (uint8_t lane = 0; lane < 4; ++lane) {
+      if ((active_g & g_bit[lane]) && custom_90s_tr909_lower_hit(lane, step16)) {
+        const int y = 72 + (int)lane * 9;
+        d.fillRect(px, wave_y + y, pw, lane == 3 ? 7 : 6, 0xFFFFFFu);
+      }
+    }
+  }
+}
+
+static void draw_custom_90s_timeline(M5Canvas& c, bool page_switch)
+{
+  const int w = c.width();
+  const int h = c.height();
+  const int plot_left = loop_timeline_inset_x;
+  const int plot_right = w - 1 - loop_timeline_inset_x;
+  const int plot_w = std::max<int>(1, plot_right - plot_left + 1);
+  const int plot_top = 17;
+  const int plot_bottom = h - 3;
+  const int plot_h = std::max<int>(1, plot_bottom - plot_top + 1);
+
+  c.fillScreen(0x080A12u);
+
+  // 1. Subtle 16-step beat grid backdrop (quarter notes brighter than 16th subdivisions)
+  for (int step = 0; step <= 16; ++step) {
+    const int x = plot_left + (step * (plot_right - plot_left)) / 16;
+    const bool major = (step % 4) == 0;
+    c.drawFastVLine(x, plot_top, plot_h,
+                    step == 0 ? 0x4A6AA0u : (major ? 0x2C446Cu : 0x151D2Eu));
+  }
+
+  // 2. Step 5 Voice Loop precomputed waveform overlay (zero PSRAM scan!)
+  const bool has_voice = voice_looper.has_loop && voice_looper.wave_bins_valid;
+  const bool voice_muted_snap = voice_looper.muted;
+  const uint8_t voice_bars_snap = voice_looper.bars;
+  if (has_voice) {
+    const int mid_y = plot_top + plot_h / 2;
+    const int max_half = std::max<int>(6, plot_h / 2 - 4);
+    const uint32_t col_outer = voice_muted_snap ? 0x34161Eu : 0x0C4844u;
+    const uint32_t col_inner = voice_muted_snap ? 0x4E202Au : 0x16786Cu;
+    const uint32_t col_core  = voice_muted_snap ? 0x622A36u : 0x22A898u;
+    c.drawFastHLine(plot_left, mid_y, plot_w, voice_muted_snap ? 0x281418u : 0x103838u);
+    for (uint8_t b = 0; b < voice_looper_state_t::wave_bins_count; ++b) {
+      const uint8_t env = voice_looper.wave_bins[b];
+      if (env < 3u) { continue; }
+      const int x0 = plot_left + ((int)b * plot_w) / voice_looper_state_t::wave_bins_count;
+      const int x1 = plot_left + (((int)b + 1) * plot_w) / voice_looper_state_t::wave_bins_count;
+      const int bw = std::max<int>(1, x1 - x0 - 1);
+      const int amp = std::max<int>(1, ((int)env * max_half) / 255);
+      c.fillRect(x0, mid_y - amp, bw, amp * 2 + 1, col_outer);
+      if (amp >= 4) {
+        const int inner = (amp * 2) / 3;
+        c.fillRect(x0, mid_y - inner, bw, inner * 2 + 1, col_inner);
+      }
+      if (amp >= 9) {
+        const int core = amp / 3;
+        c.fillRect(x0, mid_y - core, bw, core * 2 + 1, col_core);
+      }
+    }
+  }
+
+  // 3. Page-specific active step / pattern blocks + muted ghost outlines (lock-free snapshots)
+  char header_text[44] = {};
+  bool page_is_ghost = false;
+
+  if (current_page == performance_page_t::tb303) {
+    const uint16_t active_mask = tb303_looper.active_mask | tb303_looper.hold_auto_mask;
+    const uint16_t saved_mask = tb303_looper.saved_mask;
+    const uint8_t pat_idx = tb303_acid_pattern % tb303_acid_pattern_count;
+    const auto& pat = tb303_acid_patterns[pat_idx];
+    const bool ghost = (active_mask == 0 && saved_mask != 0);
+    page_is_ghost = ghost;
+    const uint16_t draw_mask = ghost ? saved_mask : active_mask;
+
+    snprintf(header_text, sizeof(header_text), "303 %u/5 %s P%u%s%s",
+             (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant],
+             (unsigned)(pat_idx + 1u),
+             tb303_looper.auto_filter ? " [FLT]" : "",
+             ghost ? " MUTE" : "");
+
+    if (draw_mask != 0) {
+      int8_t first_pad = -1;
+      uint8_t cnt = 0;
+      for (uint8_t p = 0; p < 11; ++p) {
+        if (draw_mask & (1u << p)) {
+          if (first_pad < 0) { first_pad = (int8_t)p; }
+          ++cnt;
+        }
+      }
+      for (uint8_t s = 0; s < 16; ++s) {
+        const uint8_t vel = pat.vel[s];
+        if (vel == 0) { continue; }
+        const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 2;
+        const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 2;
+        const int sw = std::max<int>(4, sx1 - sx0 + 1);
+        const bool accent = (vel >= 120u);
+        for (uint8_t p = 0; p < 11; ++p) {
+          if ((draw_mask & (1u << p)) == 0) { continue; }
+          const int8_t semi = (cnt == 1 || p == (uint8_t)first_pad) ? pat.semi[s]
+                            : (pat.semi[s] == 12 ? 12 : 0);
+          int y = 99 - (int)p * 7 - (semi >= 10 ? 7 : (semi > 0 ? 3 : 0));
+          y = std::clamp<int>(y, 20, 102);
+          if (ghost) {
+            c.drawRect(sx0, y, sw, 6, accent ? 0x987C30u : 0x645020u);
+          } else {
+            const uint32_t col = (semi >= 12) ? 0x48F0E0u : (accent ? 0xFFE840u : 0xF09828u);
+            c.fillRect(sx0, y, sw, 6, col);
+            if (accent) { c.drawFastHLine(sx0, y, sw, 0xFFFFFFu); }
+          }
+        }
+      }
+    } else {
+      // Subtle guide dots of selected acid pattern when idle / FREE keyboard
+      for (uint8_t s = 0; s < 16; ++s) {
+        if (pat.vel[s] == 0) { continue; }
+        const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 4;
+        const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 4;
+        const int sw = std::max<int>(3, sx1 - sx0 + 1);
+        const int y = 96 - (pat.semi[s] >= 10 ? 12 : (pat.semi[s] > 0 ? 6 : 0));
+        c.fillRect(sx0, y, sw, 3, pat.vel[s] >= 120u ? 0x5A4C1Eu : 0x383018u);
+      }
+    }
+  } else if (current_page == performance_page_t::ep90s) {
+    const uint8_t smask = ep90s_state.synth_mask | ep90s_state.hold_auto_synth_mask;
+    const uint8_t dmask = ep90s_state.drum_mask | ep90s_state.hold_auto_drum_mask;
+    const uint8_t s_saved = ep90s_state.saved_synth_mask;
+    const uint8_t d_saved = ep90s_state.saved_drum_mask;
+    const bool ghost = (smask == 0 && dmask == 0 && (s_saved != 0 || d_saved != 0));
+    page_is_ghost = ghost;
+    const uint8_t draw_s = ghost ? s_saved : smask;
+    const uint8_t draw_d = ghost ? d_saved : dmask;
+
+    snprintf(header_text, sizeof(header_text), "808 %u/4 %s %c%c%c%s",
+             (unsigned)(ep90s_variant + 1u), ep90s_variant_labels[ep90s_variant],
+             (draw_d & 1u) ? 'S' : '-', (draw_d & 2u) ? 'H' : '-', (draw_d & 4u) ? 'C' : '-',
+             ghost ? " MUTE" : "");
+
+    // Upper lanes (y = 20..73): EP/Synth pads 0..7 color-coded by variant
+    static constexpr uint32_t ep_var_col[4] = {
+      0xFFB838u, // 0: Rhodes warm amber
+      0x38E8FFu, // 1: M1 cyan
+      0xF058E8u, // 2: Juno magenta
+      0x88C8FFu, // 3: JD-800 ice-blue
+    };
+    static constexpr uint32_t ep_var_ghost[4] = { 0x7A561Cu, 0x1E6C7Au, 0x742870u, 0x42607Au };
+    static constexpr uint16_t ep_steps_mask = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 10) | (1u << 14);
+    if (draw_s != 0) {
+      for (uint8_t s = 0; s < 16; ++s) {
+        if ((ep_steps_mask & (1u << s)) == 0) { continue; }
+        const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 2;
+        const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 2;
+        const int sw = std::max<int>(4, sx1 - sx0 + 1);
+        for (uint8_t p = 0; p < 8; ++p) {
+          if ((draw_s & (1u << p)) == 0) { continue; }
+          const uint8_t v = ep90s_state.pad_variant[p] % 4u;
+          const int y = 66 - (int)p * 6;
+          if (ghost) {
+            c.drawRect(sx0, y, sw, 5, ep_var_ghost[v]);
+          } else {
+            c.fillRect(sx0, y, sw, 5, ep_var_col[v]);
+          }
+        }
+      }
+    }
+
+    // Divider between EP/Synth and 808 Drums
+    c.drawFastHLine(plot_left, 75, plot_w, 0x304864u);
+
+    // Lower lanes (y = 77..106): TR-808 SN/CL, HH (CHH+OHH), COWBL
+    static constexpr uint16_t cb_mask = (1u << 0) | (1u << 2) | (1u << 6) | (1u << 8) | (1u << 10) | (1u << 14);
+    for (uint8_t s = 0; s < 16; ++s) {
+      const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 2;
+      const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 2;
+      const int sw = std::max<int>(4, sx1 - sx0 + 1);
+      if ((draw_d & 1u) && (s == 4u || s == 12u)) {
+        if (ghost) { c.drawRect(sx0, 78, sw, 7, 0x7A3220u); }
+        else { c.fillRect(sx0, 78, sw, 7, 0xFF6840u); }
+      }
+      if (draw_d & 2u) {
+        const bool is_ohh = (s & 3u) == 2u;
+        if (ghost) { c.drawRect(sx0, 88, sw, 7, is_ohh ? 0x207A60u : 0x586E24u); }
+        else { c.fillRect(sx0, 88, sw, 7, is_ohh ? 0x40FFC0u : ((s & 1u) == 0u ? 0xD0F050u : 0x7C9A2Eu)); }
+      }
+      if ((draw_d & 4u) && (cb_mask & (1u << s))) {
+        if (ghost) { c.drawRect(sx0, 98, sw, 7, 0x7A4266u); }
+        else { c.fillRect(sx0, 98, sw, 7, 0xFF90D0u); }
+      }
+    }
+  } else if (current_page == performance_page_t::tr909) {
+    const uint8_t gmask = tr909_rhythm.groove_mask;
+    const uint8_t fmask = tr909_rhythm.fill_mask;
+    const uint16_t hmask = tr909_rhythm.hold_auto_mask;
+    const uint8_t g_saved = tr909_rhythm.saved_mask;
+    const uint8_t f_saved = tr909_rhythm.saved_fill_mask;
+    const bool ghost = (gmask == 0 && fmask == 0 && hmask == 0 && (g_saved != 0 || f_saved != 0));
+    page_is_ghost = ghost;
+    const uint8_t draw_g = ghost ? g_saved : (uint8_t)(gmask | ((hmask >> 8) & 0x0Fu));
+    const uint8_t eff_f = ghost ? f_saved : fmask;
+    const uint8_t upper_bits = (uint8_t)(((eff_f & 0xF0u) >> 4) | ((eff_f & 0x0Fu) << 4)
+                                       | (ghost ? 0u : (hmask & 0xFFu)));
+
+    snprintf(header_text, sizeof(header_text), "909 %c%c%c%c%s",
+             (draw_g & 1u) ? 'S' : '-', (draw_g & 2u) ? 'O' : '-',
+             (draw_g & 4u) ? 'H' : '-', (draw_g & 8u) ? 'K' : '-',
+             ghost ? " MUTED" : (upper_bits ? " +FILL" : " GROOVE"));
+
+    // Upper 8 fill/build lanes (y = 20..67, 6px each)
+    static constexpr uint32_t upper_col[8] = {
+      0xFFE050u, // 0: CRASH
+      0x50D8FFu, // 1: RIDE BUILD
+      0xFF58B0u, // 2: CLAP ROLL
+      0xFF4038u, // 3: D.KICK ROLL
+      0xFF9830u, // 4: SNARE ROLL
+      0xB880FFu, // 5: TOM FILL
+      0x40C8E0u, // 6: RIDE DRIVE
+      0x68FFA0u, // 7: RIM BREAK
+    };
+    static constexpr uint32_t upper_ghost[8] = {
+      0x7C6C26u, 0x26687Cu, 0x7C2A54u, 0x7C201Cu,
+      0x7C4A18u, 0x583E7Cu, 0x20606Cu, 0x327C4Cu,
+    };
+    if (upper_bits != 0) {
+      for (uint8_t s = 0; s < 16; ++s) {
+        const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 2;
+        const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 2;
+        const int sw = std::max<int>(4, sx1 - sx0 + 1);
+        for (uint8_t lane = 0; lane < 8; ++lane) {
+          if ((upper_bits & (1u << lane)) == 0) { continue; }
+          if (!custom_90s_tr909_upper_hit(lane, s)) { continue; }
+          const int y = 20 + (int)lane * 6;
+          if (ghost) {
+            c.drawRect(sx0, y, sw, 4, upper_ghost[lane]);
+          } else {
+            c.fillRect(sx0, y, sw, 4, upper_col[lane]);
+          }
+        }
+      }
+    }
+
+    // Divider between Upper Fills and Lower Groove Matrix
+    c.drawFastHLine(plot_left, 69, plot_w, 0x384E6Au);
+
+    // Lower 4 Row-3 groove lanes (y = 72..106: CHH, OHH, SNR/CLP, 909 KICK)
+    static constexpr uint8_t g_bit[4] = { 4u, 2u, 1u, 8u };
+    static constexpr uint32_t g_col[4] = { 0xE8E048u, 0x48F0E0u, 0xFF7838u, 0xFF3848u };
+    static constexpr uint32_t g_ghost[4] = { 0x706C22u, 0x24726Au, 0x7C3A1Cu, 0x7C1C24u };
+    if (draw_g != 0) {
+      for (uint8_t s = 0; s < 16; ++s) {
+        const int sx0 = plot_left + ((int)s * (plot_right - plot_left)) / 16 + 2;
+        const int sx1 = plot_left + (((int)s + 1) * (plot_right - plot_left)) / 16 - 2;
+        const int sw = std::max<int>(4, sx1 - sx0 + 1);
+        for (uint8_t lane = 0; lane < 4; ++lane) {
+          if ((draw_g & g_bit[lane]) == 0) { continue; }
+          if (!custom_90s_tr909_lower_hit(lane, s)) { continue; }
+          const int y = 72 + (int)lane * 9;
+          const int bh = (lane == 3) ? 7 : 6;
+          if (ghost) {
+            c.drawRect(sx0, y, sw, bh, g_ghost[lane]);
+          } else {
+            uint32_t col = g_col[lane];
+            if (lane == 0 && (s & 1u) != 0u) { col = 0x908C2Cu; } // subtle off-16th CHH shading
+            c.fillRect(sx0, y, sw, bh, col);
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Compact 14px Top Mini-Status Strip (uses already-linked efontJA_10_b)
+  c.fillRect(2, 2, w - 4, 14, 0x101422u);
+  c.drawFastHLine(2, 16, w - 4, 0x283854u);
+  c.setFont(&fonts::efontJA_10_b);
+  c.setTextSize(1);
+  c.setTextDatum(m5gfx::textdatum_t::middle_left);
+  c.setTextColor(page_is_ghost ? 0xFF7070u : 0xD8E8FFu, 0x101422u);
+  c.drawString(header_text, 6, 9);
+
+  if (has_voice) {
+    const uint32_t pill_bg = voice_muted_snap ? button_red : button_green;
+    const uint32_t pill_fg = voice_muted_snap ? 0xFFFFFFu : 0x08080Cu;
+    char vbadge[12];
+    if (voice_muted_snap) { snprintf(vbadge, sizeof(vbadge), "V:MUTE"); }
+    else { snprintf(vbadge, sizeof(vbadge), "V:%uB", (unsigned)voice_bars_snap); }
+    const int pw = voice_muted_snap ? 48 : 34;
+    const int px = w - pw - 4;
+    c.fillRoundRect(px, 3, pw, 12, 3, pill_bg);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    c.setTextColor(pill_fg, pill_bg);
+    c.drawString(vbadge, px + pw / 2, 9);
+  }
+
+  loop_length_label_overlay_pending = false;
+  loop_length_label_overlay_visible = false;
+  loop_length_label_restore_pending = false;
+  draw_fn_information_chip(c);
+  loop_timeline_cache_valid = true;
+  loop_cursor_prev_x = -1;
+  loop_timeline_dirty_span_count = 0;
+  queue_wave_canvas_full_transfer(page_switch);
+}
+
 static void draw_loop_cursor_only(uint32_t length_ms)
 {
   // Keep the timeline visually still behind an opaque overlay. The transport
@@ -6456,7 +6917,17 @@ static void draw_loop_cursor_only(uint32_t length_ms)
   // only their tiny dirty columns before restoring/redrawing the cursor, so
   // the cursor remains on top of both old and just-recorded events.
   flush_loop_timeline_dirty_spans();
-  int play_x = loop_timeline_x(loop_pos_ms(M5.millis()), length_ms);
+  const bool custom_90s = is_custom_90s_page(current_page) && current_mode == sampler_mode_t::mode_play;
+  int play_x = 0;
+  uint8_t custom_step16 = 0;
+  if (custom_90s) {
+    const uint32_t bar_ms = voice_loop_bar_ms();
+    const uint32_t phase_ms = voice_loop_clock_phase_ms(M5.millis(), bar_ms);
+    play_x = loop_timeline_x(phase_ms, bar_ms);
+    custom_step16 = (uint8_t)std::min<uint32_t>(15u, (phase_ms * 16u) / std::max<uint32_t>(1u, bar_ms));
+  } else {
+    play_x = loop_timeline_x(loop_pos_ms(M5.millis()), length_ms);
+  }
   if (play_x == loop_cursor_prev_x) { return; }
   // Restore the old cursor and the destination from the retained timeline in
   // two small clipped blits. This is dramatically cheaper than 3 x 112
@@ -6465,12 +6936,29 @@ static void draw_loop_cursor_only(uint32_t length_ms)
   restore_wave_canvas_columns(play_x);
   auto& d = M5.Display;
   d.startWrite();
-  uint32_t cursor_color = loop_playing ? 0xFFFFFFu : 0x808090u;
+  const bool active_transport = custom_90s ? custom_90s_transport_running() : loop_playing;
+  uint32_t cursor_color = active_transport ? 0xFFFFFFu : 0x808090u;
   int chip_x = 0;
   int chip_y = 0;
   int chip_w = 0;
   int chip_h = 0;
-  if (fn_information_chip_bounds(&chip_x, &chip_y, &chip_w, &chip_h)
+  if (custom_90s) {
+    const int line_top = 17;
+    const int line_h = std::max<int>(1, wave_canvas.height() - line_top - 2);
+    if (fn_information_chip_bounds(&chip_x, &chip_y, &chip_w, &chip_h)
+     && play_x >= chip_x && play_x < chip_x + chip_w) {
+      if (chip_y > line_top) { d.drawFastVLine(play_x, wave_y + line_top, chip_y - line_top, cursor_color); }
+      int lower_y = chip_y + chip_h;
+      if (lower_y < wave_canvas.height() - 2) {
+        d.drawFastVLine(play_x, wave_y + lower_y, wave_canvas.height() - 2 - lower_y, cursor_color);
+      }
+    } else {
+      d.drawFastVLine(play_x, wave_y + line_top, line_h, cursor_color);
+    }
+    if (active_transport) {
+      draw_custom_90s_playhead_pips(d, play_x, custom_step16);
+    }
+  } else if (fn_information_chip_bounds(&chip_x, &chip_y, &chip_w, &chip_h)
    && play_x >= chip_x && play_x < chip_x + chip_w) {
     if (chip_y > 0) { d.drawFastVLine(play_x, wave_y, chip_y, cursor_color); }
     int lower_y = chip_y + chip_h;
@@ -6543,6 +7031,10 @@ static void draw_loop_timeline(bool cursor_only = false, bool page_switch = fals
   uint32_t length_ms = loop_display_length_ms(M5.millis());
   if (cursor_only && loop_timeline_cache_valid && !loop_recording_notice_active()) {
     draw_loop_cursor_only(length_ms);
+    return;
+  }
+  if (is_custom_90s_page(current_page) && current_mode == sampler_mode_t::mode_play) {
+    draw_custom_90s_timeline(c, page_switch);
     return;
   }
   c.fillScreen(0x080810u);
@@ -7706,6 +8198,7 @@ static bool part_in_free_play(performance_page_t page)
 
 static bool loop_timeline_visible()
 {
+  if (custom_90s_wave_timeline_active()) { return true; }
   if (current_mode == sampler_mode_t::mode_rec) { return true; }
   if (current_mode != sampler_mode_t::mode_play) { return false; }
   if (loop_playing) { return true; }
@@ -20766,6 +21259,8 @@ static void voice_loop_clear(bool show_toast)
     voice_looper.has_loop = false;
     voice_looper.playing = false;
     voice_looper.muted = false;
+    voice_looper.wave_bins_valid = false;
+    memset(voice_looper.wave_bins, 0, sizeof(voice_looper.wave_bins));
   }
   if (old_pcm != nullptr) {
     // Allow any in-flight 1ms I2S DMA block on Core 1 to finish before freeing PSRAM
@@ -21110,6 +21605,24 @@ static void voice_loop_finish_recording(bool abort_discard)
           memcpy(final_pcm + shift_frames, cap_buf, (size_t)right_len * sizeof(int16_t));
           memcpy(final_pcm, cap_buf + right_len, (size_t)shift_frames * sizeof(int16_t));
         }
+
+        // 7. Precompute 96-bin peak envelope ONCE for zero-PSRAM-scan Wave Canvas overlay
+        uint8_t tmp_bins[voice_looper_state_t::wave_bins_count] = {};
+        for (uint8_t b = 0; b < voice_looper_state_t::wave_bins_count; ++b) {
+          const uint32_t a = (uint32_t)(((uint64_t)b * target_frames) / voice_looper_state_t::wave_bins_count);
+          uint32_t e = (uint32_t)(((uint64_t)(b + 1u) * target_frames) / voice_looper_state_t::wave_bins_count);
+          if (e <= a) { e = std::min<uint32_t>(target_frames, a + 1u); }
+          const uint32_t stride = std::max<uint32_t>(1u, (e - a) / 64u);
+          int32_t bin_pk = 0;
+          for (uint32_t idx = a; idx < e; idx += stride) {
+            const int32_t s = final_pcm[idx];
+            const int32_t ab = s < 0 ? -s : s;
+            if (ab > bin_pk) { bin_pk = ab; }
+          }
+          tmp_bins[b] = (uint8_t)std::min<int32_t>(255, (bin_pk * 255) / 18500);
+        }
+        memcpy(voice_looper.wave_bins, tmp_bins, sizeof(tmp_bins));
+        voice_looper.wave_bins_valid = true;
         committed = true;
       }
     }
@@ -34831,7 +35344,9 @@ static void service_loop(uint32_t now)
   service_ep90s_rhythm(now);
   if (!loop_playing) {
     // Keep ESP-NOW quarter-note Beat Dance ticks alive during standalone a cappella voice loop drops
-    if (voice_loop_is_audible() && !any_90s_engine_running()) {
+    if (voice_loop_is_audible() && !any_90s_toggle_playing()
+     && tr909_rhythm.hold_auto_mask == 0 && tb303_looper.hold_auto_mask == 0
+     && ep90s_state.hold_auto_synth_mask == 0 && ep90s_state.hold_auto_drum_mask == 0) {
       service_90s_standalone_tick(compute_90s_step_index(now, nullptr));
     }
     // Standalone Music Repeat starts immediately instead of waiting for a Rec
@@ -44850,10 +45365,22 @@ static void update(void)
     loop_recording_notice_shown = false;
   }
   uint32_t wave_interval = 0;
-  if (!recording_notice
-   && (current_mode == sampler_mode_t::mode_rec || current_mode == sampler_mode_t::mode_play)
-   && loop_playing) {
-    wave_interval = (sound_priority_active(msec) || physical_input_pending()) ? 0 : 50;
+  const bool custom_90s_anim = is_custom_90s_page(current_page)
+                            && current_mode == sampler_mode_t::mode_play
+                            && !voice_looper.recording
+                            && custom_90s_transport_running();
+  static uint32_t prev_custom_90s_sig = 0;
+  if (is_custom_90s_page(current_page) && current_mode == sampler_mode_t::mode_play && !voice_looper.recording) {
+    const uint32_t sig = custom_90s_visual_signature();
+    if (sig != prev_custom_90s_sig) {
+      prev_custom_90s_sig = sig;
+      request_wave_draw();
+    }
+  }
+  if (!recording_notice && !voice_looper.recording
+   && (((current_mode == sampler_mode_t::mode_rec || current_mode == sampler_mode_t::mode_play) && loop_playing)
+       || custom_90s_anim)) {
+    wave_interval = (sound_priority_active(msec) || physical_input_pending()) ? 0 : 45;
   } else if (current_mode == sampler_mode_t::mode_play
           && current_page == performance_page_t::sample) {
     // The old 90ms attack suppression made repeated playing look frozen.
@@ -44872,7 +45399,8 @@ static void update(void)
    && wave_interval != 0 && !wave_transfer_active
    && msec - prev_wave_msec >= wave_interval) {
     prev_wave_msec = msec;
-    if ((current_mode == sampler_mode_t::mode_rec || current_mode == sampler_mode_t::mode_play) && loop_playing) {
+    if (((current_mode == sampler_mode_t::mode_rec || current_mode == sampler_mode_t::mode_play) && loop_playing)
+     || custom_90s_anim) {
       draw_loop_timeline(true);
     } else if (!sound_attack_guard_active(msec) && !wave_transfer_active) {
       draw_wave();
