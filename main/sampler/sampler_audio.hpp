@@ -27,7 +27,8 @@ public:
   // bank paired with the eight pitched voices; they do not reduce logical
   // Melody/Chord/Bass/BLE polyphony. Voice 38 is the isolated Layer 2 menu
   // audition voice, paired with the existing Layer 1 audition voice.
-  static constexpr const size_t max_voice = 39;
+  // Voice 39 is the dedicated Step 5 Beat-Synced Voice Looper channel (PSRAM).
+  static constexpr const size_t max_voice = 40;
   static constexpr const uint32_t sample_rate = 48000;
 
   bool start(void);

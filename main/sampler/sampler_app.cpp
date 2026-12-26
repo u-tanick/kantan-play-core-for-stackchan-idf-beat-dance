@@ -1609,6 +1609,12 @@ static bool is_90s_4mode_page(performance_page_t page)
   return page == performance_page_t::tr909
       || page == performance_page_t::ep90s;
 }
+static bool is_custom_90s_page(performance_page_t page)
+{
+  return page == performance_page_t::tb303
+      || page == performance_page_t::ep90s
+      || page == performance_page_t::tr909;
+}
 static free_mode_t& free_mode_for_90s(performance_page_t page)
 {
   if (page == performance_page_t::ep90s) { return ep90s_free_mode; }
@@ -1938,6 +1944,66 @@ static bool fn1_hold_armed = false;
 static bool fn1_long_fired = false;
 static uint32_t fn1_press_ms = 0;
 static constexpr uint32_t fn1_all_stop_hold_ms = 550u;
+
+// Step 5: PSRAM-backed Beat-Synced Voice Looper (EFCT / PLAY / V-REC / V-MUTE on custom 90s pages)
+struct voice_looper_state_t {
+  int16_t* pcm = nullptr;               // Finalized bar-snapped mono PCM in PSRAM (Beat-1 phase aligned)
+  uint32_t frames = 0;                  // Exact sample frames matching bars * bar_ms
+  uint32_t sample_rate = 32000;         // 32000 (Tier A internal ES7210 mic) or 48000 (Tier B external I2S0 RX)
+  uint8_t bars = 0;                     // Snapped bar count: 1, 2, or 4
+  uint32_t loop_ms = 0;                 // Exact musical loop duration in ms at recording BPM
+  bool has_loop = false;                // True when a valid recorded voice buffer is resident in PSRAM
+  bool playing = false;                 // True when voice loop is actively sounding
+  bool muted = false;                   // True when V-MUTE is engaged (buffer preserved)
+
+  // Active recording session state (capture buffer strictly in PSRAM)
+  bool recording = false;
+  bool using_internal_mic = true;       // true = Tier A (M5.Mic I2S1 GPIO14), false = Tier B (I2S0 RX external)
+  bool muted_output = false;            // true when speaker output was muted for feedback/codec safety
+  int16_t* capture_pcm = nullptr;       // Temporary capture buffer in PSRAM
+  uint32_t capture_capacity = 0;
+  uint32_t capture_frames = 0;
+  uint32_t rec_max_frames = 0;
+  uint32_t rec_bar_ms = 2000;
+  uint32_t rec_start_ms = 0;
+  uint32_t rec_start_phase_ms = 0;
+  uint32_t capture_started_msec = 0;
+  bool capture_clock_aligned = false;
+  uint8_t mic_queue_depth = 0;
+  uint32_t mic_queue_poll_msec = 0;
+  uint32_t first_block_frames = 0;
+  uint8_t last_visual_beat = 0xFF;
+  uint32_t last_visual_draw_ms = 0;
+
+  // V-REC button gesture state (Case A/B instant press; Case C 550ms silent V-CLR vs short release overwrite)
+  bool rec_btn_held = false;
+  bool rec_btn_cleared = false;
+  bool rec_btn_ignore_release = false;
+  uint32_t rec_btn_press_ms = 0;
+
+  // Click-free mute fade-out stop timer & long-term phase drift guard
+  uint32_t stop_voice_at_ms = 0;
+  uint32_t last_sync_check_ms = 0;
+};
+static voice_looper_state_t voice_looper;
+static constexpr uint32_t voice_loop_clear_hold_ms = 550u;
+static constexpr uint16_t voice_loop_volume_q8 = 232u; // Tuned headroom alongside 303/808/909 + Baseline (< 24,576 limiter)
+static constexpr uint32_t voice_loop_max_sec = 10u;    // Hard ceiling ~10s (~640 KB @ 32 kHz mono PSRAM)
+
+static bool voice_loop_is_audible(void)
+{
+  return voice_looper.has_loop && voice_looper.playing && !voice_looper.muted && voice_looper.pcm != nullptr;
+}
+static uint32_t voice_loop_bar_ms(void);
+static uint32_t voice_loop_clock_phase_ms(uint32_t now, uint32_t cycle_ms);
+static void voice_loop_clear(bool show_toast);
+static void voice_loop_toggle_mute(void);
+static void voice_loop_pause_preserve_buffer(void);
+static void voice_loop_start_recording(void);
+static void voice_loop_finish_recording(bool abort_discard = false);
+static void voice_loop_launch_playback(uint32_t now);
+static void service_voice_looper(uint32_t now);
+static void handle_custom_top_button(int idx, bool press);
 
 static bool any_90s_toggle_playing(void)
 {
@@ -2335,8 +2401,9 @@ static constexpr const uint8_t beat_voice_count = 8;
 static constexpr const uint8_t synth_layer2_voice_base = beat_voice_base + beat_voice_count;
 static constexpr const uint8_t menu_preview_layer2_voice =
   synth_layer2_voice_base + external_midi_voice_count;
-static_assert(menu_preview_layer2_voice + 1 <= sampler_audio_t::max_voice,
-              "second PCM bank exceeds audio voice capacity");
+static constexpr const uint8_t voice_loop_voice = menu_preview_layer2_voice + 1;
+static_assert(voice_loop_voice + 1 <= sampler_audio_t::max_voice,
+              "voice looper exceeds audio voice capacity");
 static void release_pitched_audio_voice(uint8_t index, uint32_t edge_usec = 0,
                                         uint8_t probe_kind = 0)
 {
@@ -3687,6 +3754,38 @@ static void update_fn_led(int fn) {
 }
 
 static void update_mode_leds(void) {
+  if (voice_looper.recording) {
+    const uint8_t beat = (voice_looper.last_visual_beat < 4u) ? voice_looper.last_visual_beat : 0u;
+    for (int i = 0; i < 4; ++i) {
+      uint32_t color = led_rgb(24, 2, 2);
+      if (i == (int)beat) {
+        color = (beat == 0u) ? led_rgb(255, 220, 180) : led_rgb(255, 24, 24);
+      } else if (i == 2) {
+        color = led_rgb(160, 12, 12);
+      }
+      kp::system_registry->rgbled_control.setColor(15 + i, color);
+    }
+    return;
+  }
+  if (is_custom_90s_page(current_page)) {
+    const uint32_t fx_c = mode_info[(int)sampler_mode_t::mode_fx].led_color;
+    const uint32_t play_c = mode_info[(int)sampler_mode_t::mode_play].led_color;
+    const auto dim = [](uint32_t c) {
+      return led_rgb(((c >> 16) & 0xFF) >> 4, ((c >> 8) & 0xFF) >> 4, (c & 0xFF) >> 4);
+    };
+    kp::system_registry->rgbled_control.setColor(
+      15, current_mode == sampler_mode_t::mode_fx ? fx_c : dim(fx_c));
+    kp::system_registry->rgbled_control.setColor(
+      16, current_mode == sampler_mode_t::mode_play ? play_c : dim(play_c));
+    kp::system_registry->rgbled_control.setColor(
+      17, voice_looper.has_loop ? led_rgb(140, 32, 24) : led_rgb(20, 4, 4));
+    uint32_t vm_led = led_rgb(10, 10, 14);
+    if (voice_looper.has_loop) {
+      vm_led = voice_looper.muted ? led_rgb(255, 24, 24) : led_rgb(32, 255, 48);
+    }
+    kp::system_registry->rgbled_control.setColor(18, vm_led);
+    return;
+  }
   for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
     bool active = (i == (int)current_mode);
     uint32_t color = mode_info[i].led_color;
@@ -5246,6 +5345,7 @@ static bool uses_incremental_wave_transfer(void)
 {
   return !page_selector_visible
       && recording_pad < 0
+      && !voice_looper.recording
       && current_page == performance_page_t::sample
       && current_mode == sampler_mode_t::mode_play
       && !loop_playing
@@ -5360,7 +5460,7 @@ static void push_wave_canvas(void)
 {
   wait_wave_transfer_job();
   auto& c = wave_canvas;
-  uint32_t color = mode_info[(int)current_mode].screen_color;
+  uint32_t color = voice_looper.recording ? 0xFF3030u : mode_info[(int)current_mode].screen_color;
   c.drawRect(0, 0, c.width(), c.height(), color);
   c.drawRect(1, 1, c.width() - 2, c.height() - 2, color);
   wave_transfer_active = false;
@@ -5378,7 +5478,7 @@ static void push_wave_canvas(void)
 static void queue_wave_canvas_full_transfer(bool page_switch = false)
 {
   auto& c = wave_canvas;
-  uint32_t color = mode_info[(int)current_mode].screen_color;
+  uint32_t color = voice_looper.recording ? 0xFF3030u : mode_info[(int)current_mode].screen_color;
   c.drawRect(0, 0, c.width(), c.height(), color);
   c.drawRect(1, 1, c.width() - 2, c.height() - 2, color);
   wave_transfer_y = 0;
@@ -6835,6 +6935,90 @@ static void draw_sample_recording_panel(M5Canvas& c)
   c.drawString(recording_source == recording_source_t::external_input ? "LINE INPUT" : "MIC INPUT", cx, h - 10);
 }
 
+static void draw_voice_recording_panel(M5Canvas& c)
+{
+  const int w = c.width();
+  const int h = c.height();
+  const uint32_t now = M5.millis();
+  const uint32_t bar_ms = std::max<uint32_t>(750u, voice_looper.rec_bar_ms);
+  const uint32_t max_ms = std::min<uint32_t>(bar_ms * 4u, voice_loop_max_sec * 1000u);
+  const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
+  const uint32_t beat_ms = std::max<uint32_t>(180u, bar_ms / 4u);
+  const uint32_t phase_in_bar = voice_loop_clock_phase_ms(now, bar_ms);
+  const uint8_t cur_beat = (uint8_t)std::min<uint32_t>(3u, phase_in_bar / beat_ms);
+  const uint8_t cur_bar = (uint8_t)std::min<uint32_t>(4u, (elapsed_ms / bar_ms) + 1u);
+
+  // Prominent pulsing red REC canvas
+  c.fillScreen(0x280608u);
+  for (int y = 0; y < h; y += 8) {
+    c.drawFastHLine(0, y, w, ((y / 8) & 1) ? 0x36080Au : 0x440C10u);
+  }
+  // Top red REC banner
+  c.fillRect(2, 2, w - 4, 24, 0xC81820u);
+  c.fillCircle(14, 14, 5 + ((now / 180u) & 1u), 0xFFFFFFu);
+  c.setFont(&fonts::efontJA_16_b);
+  c.setTextSize(1);
+  c.setTextDatum(m5gfx::textdatum_t::middle_left);
+  c.setTextColor(0xFFFFFFu, 0xC81820u);
+  c.drawString("VOICE REC", 24, 14);
+
+  char badge[28];
+  snprintf(badge, sizeof(badge), "BAR %u/4  %s",
+           (unsigned)cur_bar,
+           voice_looper.using_internal_mic ? "MIC" : (voice_looper.muted_output ? "LINE" : "LIVE"));
+  c.setTextDatum(m5gfx::textdatum_t::middle_right);
+  c.setTextColor(0xFFE8B0u, 0xC81820u);
+  c.drawString(badge, w - 8, 14);
+
+  // 4 Big Beat Boxes (1 - 2 - 3 - 4) synced to global clock
+  const int box_gap = 8;
+  const int box_margin = 14;
+  const int box_w = (w - box_margin * 2 - box_gap * 3) / 4;
+  const int box_h = 38;
+  const int box_y = 33;
+  for (int b = 0; b < 4; ++b) {
+    const int bx = box_margin + b * (box_w + box_gap);
+    const bool active = (b == (int)cur_beat);
+    const uint32_t fill = active ? (b == 0 ? 0xFFF060u : 0xFF4040u) : 0x4A1418u;
+    const uint32_t fg = active ? (b == 0 ? 0x101010u : 0xFFFFFFu) : 0xC07878u;
+    c.fillRoundRect(bx, box_y, box_w, box_h, 5, fill);
+    c.drawRoundRect(bx, box_y, box_w, box_h, 5, active ? 0xFFFFFFu : 0x803038u);
+    c.setTextSize(2);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    c.setTextColor(fg, fill);
+    char num[4];
+    snprintf(num, sizeof(num), "%d", b + 1);
+    c.drawString(num, bx + box_w / 2, box_y + box_h / 2);
+  }
+
+  // Bar progress bar (1 / 2 / 4 bar markers)
+  const int prog_x = 14;
+  const int prog_w = w - 28;
+  const int prog_y = 78;
+  const int prog_h = 12;
+  c.fillRoundRect(prog_x, prog_y, prog_w, prog_h, 3, 0x1A0608u);
+  const int fill_w = (int)std::min<uint64_t>((uint64_t)prog_w,
+    ((uint64_t)elapsed_ms * (uint64_t)prog_w) / std::max<uint32_t>(1u, max_ms));
+  if (fill_w > 2) {
+    c.fillRoundRect(prog_x, prog_y, fill_w, prog_h, 3, 0xFF5040u);
+  }
+  c.drawRoundRect(prog_x, prog_y, prog_w, prog_h, 3, 0xC06060u);
+  // 1-bar, 2-bar, 3-bar tick lines
+  for (uint32_t bar_tick = 1u; bar_tick <= 3u; ++bar_tick) {
+    const uint32_t t_ms = bar_tick * bar_ms;
+    if (t_ms < max_ms) {
+      const int tx = prog_x + (int)(((uint64_t)t_ms * (uint64_t)prog_w) / max_ms);
+      c.drawFastVLine(tx, prog_y + 1, prog_h - 2, 0xFFFFFFu);
+    }
+  }
+
+  // Bottom hint
+  c.setTextSize(1);
+  c.setTextDatum(m5gfx::textdatum_t::middle_center);
+  c.setTextColor(0xFFD8D8u, 0x36080Au);
+  c.drawString("PRESS V-REC TO LOOP", w / 2, h - 10);
+}
+
 static void draw_sample_move_panel(M5Canvas& c)
 {
   const int w = c.width();
@@ -7573,6 +7757,12 @@ static void draw_wave(void) {
   }
   const bool timeline_visible = loop_timeline_visible();
   if (timeline_visible) { fn_information_panel_visible = false; }
+  if (voice_looper.recording) {
+    reset_live_wave();
+    draw_voice_recording_panel(wave_canvas);
+    push_wave_canvas();
+    return;
+  }
   if (recording_pad < 0 && !timeline_visible && draw_fn_information_panel()) { return; }
   if (uses_incremental_wave_transfer()) {
     draw_live_wave();
@@ -8096,6 +8286,22 @@ static void draw_wave(void) {
     c.setTextSize(2);
     c.setTextColor(accent, background);
     c.drawString(title, w / 2, 17);
+    if (voice_looper.has_loop && is_custom_90s_page(current_page)) {
+      const uint32_t pill_bg = voice_looper.muted ? button_red : button_green;
+      const uint32_t pill_fg = voice_looper.muted ? 0xFFFFFFu : 0x08080Cu;
+      char vbadge[12];
+      if (voice_looper.muted) { snprintf(vbadge, sizeof(vbadge), "V:MUTE"); }
+      else { snprintf(vbadge, sizeof(vbadge), "V:%uB", (unsigned)voice_looper.bars); }
+      const int pw = voice_looper.muted ? 62 : 46;
+      const int px = w - pw - 6;
+      c.fillRoundRect(px, 6, pw, 22, 4, pill_bg);
+      c.setFont(&fonts::efontJA_10_b);
+      c.setTextSize(1);
+      c.setTextDatum(m5gfx::textdatum_t::middle_center);
+      c.setTextColor(pill_fg, pill_bg);
+      c.drawString(vbadge, px + pw / 2, 17);
+      c.setFont(&fonts::efontJA_16_b);
+    }
     c.drawFastHLine(content_x, 36, w - content_x * 2, darken_rgb24(accent, 1));
 
     c.setTextSize(1);
@@ -8254,6 +8460,53 @@ static void draw_tabs(void) {
   // only the rounded buttons leaves selector pixels in their corners/gutters.
   d.fillRect(0, wave_y + wave_h, d.width(),
              tab_y + tab_h - (wave_y + wave_h), 0x101018u);
+  if (is_custom_90s_page(current_page)) {
+    static constexpr const char* const custom_tab_labels[4] = { "EFCT", "PLAY", "V-REC", "V-MUTE" };
+    const bool rec_blink = voice_looper.recording && (((M5.millis() / 220u) & 1u) == 0u);
+    for (int i = 0; i < 4; ++i) {
+      const int x = i * tab_w;
+      uint32_t bg = 0x282830u;
+      uint32_t fg = 0x9090A0u;
+      if (i == 0) {
+        if (current_mode == sampler_mode_t::mode_fx) {
+          bg = mode_info[(int)sampler_mode_t::mode_fx].screen_color;
+          fg = 0x000000u;
+        }
+      } else if (i == 1) {
+        if (current_mode == sampler_mode_t::mode_play) {
+          bg = mode_info[(int)sampler_mode_t::mode_play].screen_color;
+          fg = 0x000000u;
+        }
+      } else if (i == 2) {
+        if (voice_looper.recording) {
+          bg = rec_blink ? 0xFF2828u : 0xB81418u;
+          fg = 0xFFFFFFu;
+        } else if (voice_looper.has_loop) {
+          bg = 0x5C2228u;
+          fg = 0xFFE0E0u;
+        }
+      } else if (i == 3) {
+        if (!voice_looper.has_loop) {
+          bg = 0x282830u;
+          fg = 0x707080u;
+        } else if (voice_looper.muted) {
+          bg = button_red;
+          fg = 0xFFFFFFu;
+        } else {
+          bg = button_green;
+          fg = 0x000000u;
+        }
+      }
+      d.fillRoundRect(x + 2, tab_y, tab_w - 4, tab_h, 4, bg);
+      d.setFont(&fonts::efontJA_16_b);
+      d.setTextSize(1);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(fg, bg);
+      d.drawString(custom_tab_labels[i], x + tab_w / 2, tab_y + tab_h / 2);
+    }
+    d.endWrite();
+    return;
+  }
   for (int i = 0; i < tab_count; ++i) {
     const auto& info = mode_info[i];
     const bool active = (i == (int)current_mode);
@@ -19783,6 +20036,7 @@ static void service_recording_standby(void)
 
 static bool begin_recording_standby(void)
 {
+  if (voice_looper.recording) { voice_loop_finish_recording(true); }
   if (recording_standby_active) { return true; }
   cancel_recording_standby();
   recording_prepare_error = recording_prepare_error_t::none;
@@ -19994,6 +20248,7 @@ static bool commit_recording_standby(int pad)
 static void start_pad_recording(int pad)
 {
   if (recording_pad >= 0 || pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  if (voice_looper.recording) { voice_loop_finish_recording(true); }
   if (recording_standby_active) { cancel_recording_standby(); }
   recording_target_page = beat_sound_surface(current_page)
     ? performance_page_t::drum : performance_page_t::sample;
@@ -20352,6 +20607,730 @@ static void finish_pad_recording(void)
     show_status_message(error, 1800, false);
   }
   (void)overflowed;
+}
+
+//-------------------------------------------------------------------------
+// Step 5: PSRAM-backed Beat-Synced Voice Looper (Tier A ES7210 / Tier B I2S0 RX)
+
+static uint32_t voice_loop_bar_ms(void)
+{
+  if (loop_length_fixed && loop_length_msec > 0) {
+    const uint32_t total_steps = std::max<uint32_t>(16u, bass_grid_steps());
+    const uint32_t bar = (uint32_t)(((uint64_t)loop_length_msec * 16u + total_steps / 2u) / total_steps);
+    return std::clamp<uint32_t>(bar, 750u, 4000u);
+  }
+  const uint32_t bpm_x100 = std::max<uint32_t>(transport_bpm_x100(), 3000u);
+  const uint32_t bar = (uint32_t)(24000000ULL / bpm_x100);
+  return std::clamp<uint32_t>(bar, 750u, 4000u);
+}
+
+static uint32_t voice_loop_clock_phase_ms(uint32_t now, uint32_t cycle_ms)
+{
+  if (cycle_ms == 0) { return 0; }
+  if (loop_playing && loop_length_fixed && loop_length_msec > 0) {
+    if (music_loop_sync_active && cycle_ms <= loop_length_msec) {
+      return loop_pos_ms(now) % cycle_ms;
+    }
+    return (uint32_t)((now - loop_start_msec) % cycle_ms);
+  }
+  if (standalone_90s_clock_origin_msec != 0) {
+    return (uint32_t)((now - standalone_90s_clock_origin_msec) % cycle_ms);
+  }
+  return 0;
+}
+
+static void voice_loop_observe_mic_queue(void)
+{
+#if !defined(M5UNIFIED_PC_BUILD)
+  if (!voice_looper.recording || !voice_looper.using_internal_mic
+   || voice_looper.capture_started_msec == 0) { return; }
+  const uint32_t now = M5.millis();
+  const uint8_t depth = (uint8_t)std::min<size_t>(2u, M5.Mic.isRecording());
+  if (!voice_looper.capture_clock_aligned && voice_looper.first_block_frames != 0
+   && voice_looper.mic_queue_depth > depth) {
+    const uint32_t completion_msec = voice_looper.mic_queue_poll_msec
+      + (uint32_t)(now - voice_looper.mic_queue_poll_msec) / 2u;
+    const uint32_t first_duration_msec = (uint32_t)(
+      ((uint64_t)voice_looper.first_block_frames * 1000u
+        + recording_internal_sample_rate / 2u) / recording_internal_sample_rate);
+    voice_looper.capture_started_msec = completion_msec - first_duration_msec;
+    voice_looper.capture_clock_aligned = true;
+  }
+  voice_looper.mic_queue_depth = depth;
+  voice_looper.mic_queue_poll_msec = now;
+#endif
+}
+
+static void voice_loop_note_mic_submission(uint32_t frames)
+{
+#if !defined(M5UNIFIED_PC_BUILD)
+  if (voice_looper.first_block_frames == 0) { voice_looper.first_block_frames = frames; }
+  voice_looper.mic_queue_depth = (uint8_t)std::min<size_t>(2u, M5.Mic.isRecording());
+  voice_looper.mic_queue_poll_msec = M5.millis();
+#else
+  (void)frames;
+#endif
+}
+
+static void voice_loop_wait_mic_drain(void)
+{
+#if !defined(M5UNIFIED_PC_BUILD)
+  if (!voice_looper.using_internal_mic || !M5.Mic.isRunning()
+   || voice_looper.first_block_frames == 0) { return; }
+  bool observed_active = voice_looper.mic_queue_depth != 0
+                      || voice_looper.capture_clock_aligned;
+  const uint32_t started_at = M5.millis();
+  while (M5.millis() - started_at < 700u) {
+    const size_t depth = M5.Mic.isRecording();
+    if (depth != 0) { observed_active = true; }
+    if ((observed_active || voice_looper.capture_clock_aligned) && depth == 0) {
+      break;
+    }
+    if (!observed_active && M5.millis() - started_at >= 40u) { break; }
+    M5.delay(1);
+  }
+#endif
+}
+
+static void voice_loop_feed_mic_queue(void)
+{
+  if (!voice_looper.recording || !voice_looper.using_internal_mic
+   || !voice_looper.capture_pcm) { return; }
+  if (voice_looper.capture_frames >= voice_looper.rec_max_frames) { return; }
+  const uint32_t remain = voice_looper.rec_max_frames - voice_looper.capture_frames;
+  const uint32_t frames = std::min<uint32_t>(recording_chunk_frames, remain);
+#if defined(M5UNIFIED_PC_BUILD)
+  memset(voice_looper.capture_pcm + voice_looper.capture_frames, 0, (size_t)frames * sizeof(int16_t));
+  voice_looper.capture_frames += frames;
+#else
+  voice_loop_observe_mic_queue();
+  if (M5.Mic.isRecording() >= 2) { return; }
+  if (M5.Mic.record(voice_looper.capture_pcm + voice_looper.capture_frames, frames,
+                    recording_internal_sample_rate)) {
+    voice_looper.capture_frames += frames;
+    voice_loop_note_mic_submission(frames);
+  }
+#endif
+}
+
+static void voice_loop_launch_playback(uint32_t now)
+{
+  if (!voice_looper.has_loop || !voice_looper.pcm || voice_looper.frames == 0
+   || voice_looper.loop_ms == 0 || voice_looper.muted) { return; }
+  voice_looper.stop_voice_at_ms = 0;
+  // Ensure a valid beat/bar clock anchor exists even if everything else is stopped
+  if (!loop_playing && standalone_90s_clock_origin_msec == 0) {
+    standalone_90s_clock_origin_msec = now;
+    standalone_90s_last_tick_step = -1;
+  }
+  const uint32_t phase_ms = voice_loop_clock_phase_ms(now, voice_looper.loop_ms);
+  const uint32_t start_frame = (uint32_t)(
+    ((uint64_t)phase_ms * voice_looper.frames) / voice_looper.loop_ms) % voice_looper.frames;
+  // Start at volume 0 and slew to target in ~4ms for a 100% click-free unmute/drop-in
+  sampler_audio_t::play(voice_loop_voice, voice_looper.pcm, voice_looper.frames,
+                        voice_looper.sample_rate, true /*loop*/, false /*reverse*/,
+                        0u, 256u, start_frame);
+  sampler_audio_t::setVoiceVolumeQ8(voice_loop_voice, voice_loop_volume_q8);
+  voice_looper.playing = true;
+  voice_looper.last_sync_check_ms = now;
+  note_sampler_cpu_activity(now);
+}
+
+static void voice_loop_pause_preserve_buffer(void)
+{
+  voice_looper.stop_voice_at_ms = 0;
+  sampler_audio_t::stop(voice_loop_voice);
+  if (voice_looper.has_loop) {
+    voice_looper.playing = false;
+    voice_looper.muted = true;
+  } else {
+    voice_looper.playing = false;
+    voice_looper.muted = false;
+  }
+  dirty_tabs = true;
+  update_mode_leds();
+}
+
+static void voice_loop_clear(bool show_toast)
+{
+  int16_t* old_pcm = nullptr;
+  {
+    loop_clock_lock_t lock;
+    voice_looper.stop_voice_at_ms = 0;
+    sampler_audio_t::stop(voice_loop_voice);
+    old_pcm = voice_looper.pcm;
+    voice_looper.pcm = nullptr;
+    voice_looper.frames = 0;
+    voice_looper.bars = 0;
+    voice_looper.loop_ms = 0;
+    voice_looper.has_loop = false;
+    voice_looper.playing = false;
+    voice_looper.muted = false;
+  }
+  if (old_pcm != nullptr) {
+    // Allow any in-flight 1ms I2S DMA block on Core 1 to finish before freeing PSRAM
+    M5.delay(4);
+    free(old_pcm);
+  }
+  if (show_toast) {
+    show_status_message("V-CLR", 1000, false);
+  }
+  dirty_tabs = true;
+  request_wave_draw();
+  update_mode_leds();
+}
+
+static void voice_loop_toggle_mute(void)
+{
+  if (voice_looper.recording || !voice_looper.has_loop || !voice_looper.pcm) { return; }
+  const uint32_t now = M5.millis();
+  {
+    loop_clock_lock_t lock;
+    if (!voice_looper.muted) {
+      // Smooth ~10ms fade-out to silence before stopping voice (zero click)
+      voice_looper.muted = true;
+      voice_looper.playing = false;
+      sampler_audio_t::setVoiceVolumeQ8(voice_loop_voice, 0u);
+      const uint32_t stop_at = now + 10u;
+      voice_looper.stop_voice_at_ms = stop_at ? stop_at : 1u;
+    } else {
+      voice_looper.muted = false;
+      voice_loop_launch_playback(now);
+    }
+  }
+  dirty_tabs = true;
+  request_wave_draw();
+  update_mode_leds();
+}
+
+static void voice_loop_start_recording(void)
+{
+  if (voice_looper.recording) { return; }
+  if (recording_pad >= 0) { finish_pad_recording(); }
+  if (recording_standby_active) { cancel_recording_standby(); }
+
+  const uint32_t bar_ms = voice_loop_bar_ms();
+  const uint32_t max_dur_ms = std::min<uint32_t>(bar_ms * 4u, voice_loop_max_sec * 1000u);
+
+  // Stop existing voice loop playback cleanly during overwrite take (preserve old buffer until new take succeeds)
+  {
+    loop_clock_lock_t lock;
+    voice_looper.stop_voice_at_ms = 0;
+    sampler_audio_t::stop(voice_loop_voice);
+    voice_looper.playing = false;
+  }
+
+  // Decide Tier B (Headphone + External TRRS/Line Mic via I2S0 RX @ 48 kHz) vs Tier A (CoreS3 ES7210 @ 32 kHz)
+  bool use_external = false;
+  bool headphones = false;
+#if !defined(M5UNIFIED_PC_BUILD)
+  headphones = (kp::system_registry != nullptr
+             && kp::system_registry->runtime_info.getHeadphoneEnabled() == 1);
+  const uint32_t restore_wait_started = M5.millis();
+  while (task_i2c.audioCodecRestorePending()
+      && M5.millis() - restore_wait_started < 120u) { M5.delay(1); }
+  if (recording_source_mode == recording_source_mode_t::external_input) {
+    use_external = true;
+  } else if (recording_source_mode == recording_source_mode_t::automatic && headphones) {
+    // Quick non-disruptive probe when headphones are plugged in and input mode is Automatic
+    const uint32_t probe_bytes = (size_t)external_probe_frames * sizeof(int16_t);
+    int16_t* probe_buf = (int16_t*)heap_caps_malloc(probe_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (probe_buf != nullptr) {
+      if (set_external_input_enabled(true)) {
+        const uint32_t pframes = probe_external_input(probe_buf, external_probe_frames);
+        if (looks_like_external_input(probe_buf, pframes)) {
+          use_external = true;
+        } else {
+          set_external_input_enabled(false);
+        }
+      }
+      free(probe_buf);
+    }
+  }
+#else
+  use_external = (recording_source_mode == recording_source_mode_t::external_input);
+#endif
+
+  const uint32_t cap_rate = use_external ? recording_external_sample_rate : recording_internal_sample_rate;
+  const uint32_t max_frames = (uint32_t)(((uint64_t)max_dur_ms * cap_rate) / 1000u) + recording_chunk_frames;
+  const size_t cap_bytes = (size_t)max_frames * sizeof(int16_t);
+#if defined(M5UNIFIED_PC_BUILD)
+  int16_t* cap_buf = (int16_t*)malloc(cap_bytes);
+#else
+  int16_t* cap_buf = (int16_t*)heap_caps_malloc(cap_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+  if (cap_buf == nullptr) {
+    if (use_external) { set_external_input_enabled(false); }
+    show_status_message("NO PSRAM FOR VOICE", 1500, false);
+    if (voice_looper.has_loop && !voice_looper.muted) { voice_loop_launch_playback(M5.millis()); }
+    dirty_tabs = true;
+    update_mode_leds();
+    return;
+  }
+
+  // Tier A (internal mic) or non-headphone Tier B: mute speaker output cleanly WITHOUT calling stopAll or wiping 90s/baseline state!
+  bool mute_out = (!use_external) || (!headphones);
+  if (mute_out) {
+    sampler_audio_t::setOutputMuted(true);
+    // Smoothly release sustaining synth voices so zero orphan buzz lingers when unmuting later (toggle masks stay 100% intact!)
+    for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
+      release_pitched_audio_voice(v, 0, 4);
+    }
+  }
+
+  bool started_hw = false;
+  if (use_external) {
+    if (set_external_input_enabled(true)) {
+      started_hw = sampler_audio_t::startRecording(cap_buf, max_frames, 0);
+    }
+    if (!started_hw) {
+      set_external_input_enabled(false);
+    }
+  } else {
+#if !defined(M5UNIFIED_PC_BUILD)
+    reserve_internal_mic_resources();
+    started_hw = prepare_internal_mic_recording(cap_buf);
+    if (!started_hw) {
+      restore_internal_mic_resources();
+    }
+#else
+    started_hw = true;
+#endif
+  }
+
+  if (!started_hw) {
+    free(cap_buf);
+    if (mute_out) {
+      sampler_audio_t::restoreInputRoute();
+      task_i2c.requestAudioCodecRestore();
+      sampler_audio_t::setOutputMuted(false);
+      schedule_internal_synth_restore(30);
+    }
+    show_status_message("VOICE MIC ERROR", 1500, false);
+    if (voice_looper.has_loop && !voice_looper.muted) { voice_loop_launch_playback(M5.millis()); }
+    dirty_tabs = true;
+    update_mode_leds();
+    return;
+  }
+
+  const uint32_t now = M5.millis();
+  if (!loop_playing && standalone_90s_clock_origin_msec == 0) {
+    standalone_90s_clock_origin_msec = now;
+    standalone_90s_last_tick_step = -1;
+  }
+
+  voice_looper.recording = true;
+  voice_looper.using_internal_mic = !use_external;
+  voice_looper.muted_output = mute_out;
+  voice_looper.capture_pcm = cap_buf;
+  voice_looper.capture_capacity = max_frames;
+  voice_looper.capture_frames = 0;
+  voice_looper.rec_max_frames = (uint32_t)(((uint64_t)max_dur_ms * cap_rate) / 1000u);
+  voice_looper.rec_bar_ms = bar_ms;
+  voice_looper.rec_start_ms = now;
+  voice_looper.rec_start_phase_ms = voice_loop_clock_phase_ms(now, bar_ms * 4u);
+  voice_looper.capture_started_msec = now;
+  voice_looper.capture_clock_aligned = false;
+  voice_looper.mic_queue_depth = 0;
+  voice_looper.mic_queue_poll_msec = now;
+  voice_looper.first_block_frames = 0;
+  voice_looper.last_visual_beat = 0xFF;
+  voice_looper.last_visual_draw_ms = 0;
+
+  if (!use_external) {
+    // Queue 2 x 128ms chunks immediately before drawing LCD so audio capture begins on 0ms edge
+    voice_loop_feed_mic_queue();
+    voice_loop_feed_mic_queue();
+  }
+
+  printf("[KP:VREC] start tier=%s rate=%u bar_ms=%u max_frames=%u muted_out=%u\n",
+         use_external ? "B-EXT" : "A-MIC",
+         (unsigned)cap_rate, (unsigned)bar_ms, (unsigned)voice_looper.rec_max_frames,
+         (unsigned)(mute_out ? 1u : 0u));
+
+  dirty_tabs = true;
+  request_wave_draw();
+  update_mode_leds();
+}
+
+static void voice_loop_finish_recording(bool abort_discard)
+{
+  if (!voice_looper.recording) { return; }
+
+  voice_loop_observe_mic_queue();
+  const uint32_t stop_ms = M5.millis();
+  const bool was_internal = voice_looper.using_internal_mic;
+  const bool was_muted_out = voice_looper.muted_output;
+  const uint32_t cap_rate = was_internal ? recording_internal_sample_rate : recording_external_sample_rate;
+  const uint32_t bar_ms = voice_looper.rec_bar_ms ? voice_looper.rec_bar_ms : voice_loop_bar_ms();
+  const uint32_t start_phase_4bar = voice_looper.rec_start_phase_ms;
+  int16_t* cap_buf = voice_looper.capture_pcm;
+  const uint32_t cap_capacity = voice_looper.capture_capacity;
+
+  uint32_t frames = voice_looper.capture_frames;
+  if (was_internal && voice_looper.capture_started_msec != 0) {
+    const uint32_t wall_frames = (uint32_t)std::min<uint64_t>(
+      voice_looper.rec_max_frames,
+      ((uint64_t)(stop_ms - voice_looper.capture_started_msec) * cap_rate) / 1000u);
+    if (wall_frames > 0) { frames = std::min<uint32_t>(frames, wall_frames); }
+  }
+
+  // Teardown microphone / I2S0 RX cleanly
+#if !defined(M5UNIFIED_PC_BUILD)
+  if (!was_internal) {
+    frames = sampler_audio_t::stopRecording();
+    set_external_input_enabled(false);
+  } else {
+    voice_loop_wait_mic_drain();
+    while (M5.Mic.isRecording()) { M5.delay(1); }
+    M5.Mic.end();
+    sampler_audio_t::restoreInputRoute();
+    task_i2c.requestAudioCodecRestore();
+    restore_internal_mic_resources();
+  }
+#else
+  if (!was_internal) { frames = sampler_audio_t::stopRecording(); }
+#endif
+
+  voice_looper.recording = false;
+  voice_looper.capture_pcm = nullptr;
+  voice_looper.capture_capacity = 0;
+  voice_looper.capture_frames = 0;
+  voice_looper.muted_output = false;
+
+  bool committed = false;
+  uint8_t snapped_bars = 1;
+  uint32_t snapped_loop_ms = bar_ms;
+  int16_t* final_pcm = nullptr;
+  uint32_t target_frames = 0;
+
+  if (!abort_discard && cap_buf != nullptr && frames > (cap_rate / 10u)) {
+    // 1. Trim leading/trailing switch-click artifacts (20ms start, 25ms end)
+    const uint32_t start_trim = std::min<uint32_t>(frames / 6u, (cap_rate * 20u) / 1000u);
+    const uint32_t end_trim = std::min<uint32_t>(frames / 6u, (cap_rate * 25u) / 1000u);
+    if (frames > start_trim + end_trim + (cap_rate / 20u)) {
+      frames -= (start_trim + end_trim);
+      memmove(cap_buf, cap_buf + start_trim, (size_t)frames * sizeof(int16_t));
+    }
+
+    // 2. Gentle DC offset removal + peak/RMS measurement
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < frames; ++i) { sum += cap_buf[i]; }
+    const int32_t dc = (int32_t)(sum / (int64_t)frames);
+    int32_t peak = 0;
+    double sq_sum = 0.0;
+    for (uint32_t i = 0; i < frames; ++i) {
+      int32_t s = (int32_t)cap_buf[i] - dc;
+      s = std::clamp<int32_t>(s, INT16_MIN, INT16_MAX);
+      cap_buf[i] = (int16_t)s;
+      const int32_t a = s < 0 ? -s : s;
+      if (a > peak) { peak = a; }
+      sq_sum += (double)s * (double)s;
+    }
+    const float rms = sqrtf((float)(sq_sum / (double)frames));
+
+    if (peak >= 140 && rms >= 18.0f) {
+      // 3. Peak/RMS normalization tuned for clean mix headroom (< 24,576 limiter) + soft-knee ceiling
+      const float gain_rms = 3800.0f / rms;
+      const float gain_peak = 18500.0f / (float)peak;
+      float gain = std::min<float>(gain_rms, gain_peak * 1.25f);
+      gain = std::clamp<float>(gain, 0.25f, 12.0f);
+      constexpr float knee = 16000.0f;
+      constexpr float ceiling = 19500.0f;
+      for (uint32_t i = 0; i < frames; ++i) {
+        float x = (float)cap_buf[i] * gain;
+        const float ax = fabsf(x);
+        if (ax > knee) {
+          const float over = (ax - knee) / (ceiling - knee);
+          const float soft = knee + (ceiling - knee) * (over / (1.0f + over));
+          x = (x < 0.0f) ? -soft : soft;
+        }
+        cap_buf[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(x), INT16_MIN, INT16_MAX);
+      }
+
+      // 4. Auto-snap duration to nearest 1, 2, or 4 bars at current BPM (within max_sec ceiling)
+      const uint32_t raw_ms = (uint32_t)(((uint64_t)frames * 1000u) / cap_rate) + 45u;
+      if (raw_ms < (bar_ms * 3u) / 2u) {
+        snapped_bars = 1u;
+      } else if (raw_ms < bar_ms * 3u) {
+        snapped_bars = 2u;
+      } else {
+        snapped_bars = (bar_ms * 4u <= voice_loop_max_sec * 1000u) ? 4u : 2u;
+      }
+      snapped_loop_ms = bar_ms * snapped_bars;
+      target_frames = (uint32_t)(((uint64_t)snapped_loop_ms * cap_rate + 500u) / 1000u);
+      if (target_frames < 256u) { target_frames = 256u; }
+
+      // 5. Fit to exact bar length + 8ms click-free loop-seam crossfade in PSRAM
+      const size_t final_bytes = (size_t)target_frames * sizeof(int16_t);
+#if defined(M5UNIFIED_PC_BUILD)
+      final_pcm = (int16_t*)malloc(final_bytes);
+#else
+      final_pcm = (int16_t*)heap_caps_malloc(final_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+      if (final_pcm != nullptr) {
+        const uint32_t xfade = std::min<uint32_t>(target_frames / 8u, (cap_rate * 8u) / 1000u);
+        if (frames >= target_frames) {
+          memcpy(final_pcm, cap_buf, final_bytes);
+          const uint32_t extra = std::min<uint32_t>(xfade, frames - target_frames);
+          if (extra >= 16u) {
+            // Overlap-add tail into head for a seamless crossfaded loop splice
+            for (uint32_t i = 0; i < extra; ++i) {
+              const float w = (float)i / (float)extra;
+              const float v = (float)final_pcm[i] * w + (float)cap_buf[target_frames + i] * (1.0f - w);
+              final_pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(v), INT16_MIN, INT16_MAX);
+            }
+          } else if (xfade >= 8u) {
+            for (uint32_t i = 0; i < xfade; ++i) {
+              final_pcm[i] = (int16_t)(((int32_t)final_pcm[i] * (int32_t)i) / (int32_t)xfade);
+              const uint32_t tail_idx = target_frames - 1u - i;
+              final_pcm[tail_idx] = (int16_t)(((int32_t)final_pcm[tail_idx] * (int32_t)i) / (int32_t)xfade);
+            }
+          }
+        } else {
+          memcpy(final_pcm, cap_buf, (size_t)frames * sizeof(int16_t));
+          memset(final_pcm + frames, 0, (size_t)(target_frames - frames) * sizeof(int16_t));
+          const uint32_t edge = std::min<uint32_t>(xfade, frames / 4u);
+          for (uint32_t i = 0; i < edge; ++i) {
+            final_pcm[i] = (int16_t)(((int32_t)final_pcm[i] * (int32_t)i) / (int32_t)edge);
+            const uint32_t tail_idx = frames - 1u - i;
+            final_pcm[tail_idx] = (int16_t)(((int32_t)final_pcm[tail_idx] * (int32_t)i) / (int32_t)edge);
+          }
+        }
+
+        // 6. Circularly rotate buffer so index 0 aligns to Global Beat 1 (phase 0ms)!
+        const uint32_t trim_offset_ms = (uint32_t)(((uint64_t)start_trim * 1000u) / cap_rate);
+        const uint32_t phase_at_take_ms = (start_phase_4bar + trim_offset_ms) % snapped_loop_ms;
+        const uint32_t shift_frames = (uint32_t)(
+          ((uint64_t)phase_at_take_ms * target_frames) / snapped_loop_ms) % target_frames;
+        if (shift_frames > 0 && target_frames <= cap_capacity) {
+          // Reuse cap_buf as scratch for zero-extra-RAM circular rotation
+          memcpy(cap_buf, final_pcm, final_bytes);
+          const uint32_t right_len = target_frames - shift_frames;
+          memcpy(final_pcm + shift_frames, cap_buf, (size_t)right_len * sizeof(int16_t));
+          memcpy(final_pcm, cap_buf + right_len, (size_t)shift_frames * sizeof(int16_t));
+        }
+        committed = true;
+      }
+    }
+  }
+
+  if (cap_buf != nullptr) { free(cap_buf); }
+
+  // Restore audio codec + GPIO0 UART1 MIDI TX + unmute output cleanly for Tier A
+#if !defined(M5UNIFIED_PC_BUILD)
+  if (was_internal) {
+    const uint32_t wait_start = M5.millis();
+    while (task_i2c.audioCodecRestorePending()
+        && M5.millis() - wait_start < 120u) { M5.delay(1); }
+    sampler_audio_t::restoreInputRoute();
+    task_midi.restoreInternalMidiOutput();
+  }
+#endif
+  if (was_muted_out) {
+    sampler_audio_t::setOutputMuted(false);
+    if (was_internal) {
+      schedule_internal_synth_restore(30);
+    }
+    if (loop_playing && audio_beat.isValid() && !loop_sections[current_loop_section].audio_beat_removed) {
+      play_audio_beat_at(loop_pos_ms(M5.millis()));
+    }
+  }
+
+  const uint32_t now = M5.millis();
+  if (committed && final_pcm != nullptr) {
+    int16_t* old_pcm = nullptr;
+    {
+      loop_clock_lock_t lock;
+      sampler_audio_t::stop(voice_loop_voice);
+      old_pcm = voice_looper.pcm;
+      voice_looper.pcm = final_pcm;
+      voice_looper.frames = target_frames;
+      voice_looper.sample_rate = cap_rate;
+      voice_looper.bars = snapped_bars;
+      voice_looper.loop_ms = snapped_loop_ms;
+      voice_looper.has_loop = true;
+      voice_looper.muted = false;
+      voice_loop_launch_playback(now);
+    }
+    if (old_pcm != nullptr) {
+      M5.delay(4);
+      free(old_pcm);
+    }
+    char msg[24];
+    snprintf(msg, sizeof(msg), "V-LOOP %u BAR%s",
+             (unsigned)snapped_bars, snapped_bars == 1 ? "" : "S");
+    show_status_message(msg, 1200, false);
+    printf("[KP:VREC] committed bars=%u frames=%u rate=%u loop_ms=%u psram_free=%u\n",
+           (unsigned)snapped_bars, (unsigned)target_frames, (unsigned)cap_rate,
+           (unsigned)snapped_loop_ms,
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  } else {
+    if (final_pcm != nullptr) { free(final_pcm); }
+    if (!abort_discard) {
+      show_status_message(frames <= (cap_rate / 10u) ? "V-REC TOO SHORT" : "NO VOICE DETECTED",
+                          1200, false);
+    }
+    // Resume previous voice loop if one was already stored and unmuted
+    if (voice_looper.has_loop && !voice_looper.muted) {
+      loop_clock_lock_t lock;
+      voice_loop_launch_playback(now);
+    }
+  }
+
+  dirty_tabs = true;
+  request_wave_draw();
+  update_mode_leds();
+}
+
+static void service_voice_looper(uint32_t now)
+{
+  // 1. Complete click-free mute fade-out stop
+  if (voice_looper.stop_voice_at_ms != 0 && (int32_t)(now - voice_looper.stop_voice_at_ms) >= 0) {
+    voice_looper.stop_voice_at_ms = 0;
+    if (voice_looper.muted && !voice_looper.playing) {
+      sampler_audio_t::stop(voice_loop_voice);
+    }
+  }
+
+  // 2. Case C: V-REC hold >= 550ms -> silent V-CLR immediately (zero speaker mute glitch)
+  if (voice_looper.rec_btn_held && !voice_looper.rec_btn_cleared
+   && !voice_looper.recording && voice_looper.has_loop
+   && (uint32_t)(now - voice_looper.rec_btn_press_ms) >= voice_loop_clear_hold_ms) {
+    voice_looper.rec_btn_cleared = true;
+    voice_loop_clear(true);
+  }
+
+  // 3. Active recording servicing (queue feeding, 4-bar auto-finalize, live beat visual + LED pulse)
+  if (voice_looper.recording) {
+    if (menu_visible || edit_pad >= 0) {
+      voice_loop_finish_recording(true);
+      return;
+    }
+    if (voice_looper.using_internal_mic) {
+      voice_loop_feed_mic_queue();
+      const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
+      const uint32_t max_ms = std::min<uint32_t>(voice_looper.rec_bar_ms * 4u, voice_loop_max_sec * 1000u);
+      if (voice_looper.capture_frames >= voice_looper.rec_max_frames || elapsed_ms >= max_ms) {
+        voice_loop_finish_recording(false);
+        return;
+      }
+    } else {
+      voice_looper.capture_frames = sampler_audio_t::recordingFrames();
+      const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
+      const uint32_t max_ms = std::min<uint32_t>(voice_looper.rec_bar_ms * 4u, voice_loop_max_sec * 1000u);
+      if (voice_looper.capture_frames >= voice_looper.rec_max_frames
+       || sampler_audio_t::recordingOverflowed() || elapsed_ms >= max_ms) {
+        voice_loop_finish_recording(false);
+        return;
+      }
+    }
+
+    // Live beat indicator & LED tempo pulse while recording
+    const uint32_t bar_ms = std::max<uint32_t>(750u, voice_looper.rec_bar_ms);
+    const uint32_t beat_ms = std::max<uint32_t>(180u, bar_ms / 4u);
+    const uint32_t phase_in_bar = voice_loop_clock_phase_ms(now, bar_ms);
+    const uint8_t cur_beat = (uint8_t)std::min<uint32_t>(3u, phase_in_bar / beat_ms);
+    if (cur_beat != voice_looper.last_visual_beat) {
+      voice_looper.last_visual_beat = cur_beat;
+      update_mode_leds();
+      dirty_tabs = true;
+      request_wave_draw();
+      voice_looper.last_visual_draw_ms = now;
+    } else if (now - voice_looper.last_visual_draw_ms >= 55u) {
+      voice_looper.last_visual_draw_ms = now;
+      request_wave_draw();
+    }
+    return;
+  }
+
+  // 4. Long-term phase drift guard while voice loop is playing (every ~2s, smooth seek if > 20ms drift)
+  if (voice_loop_is_audible() && voice_looper.loop_ms > 0
+   && now - voice_looper.last_sync_check_ms >= 2000u) {
+    voice_looper.last_sync_check_ms = now;
+    if (!sampler_audio_t::isPlaying(voice_loop_voice)) {
+      loop_clock_lock_t lock;
+      voice_loop_launch_playback(now);
+    } else if (master_speed_current_q8 == 256u) {
+      uint32_t cur_frame = 0, total_frames = 0;
+      if (sampler_audio_t::getPlaybackPosition(voice_loop_voice, &cur_frame, &total_frames)
+       && total_frames == voice_looper.frames && total_frames > 0) {
+        const uint32_t phase_ms = voice_loop_clock_phase_ms(now, voice_looper.loop_ms);
+        const uint32_t exp_frame = (uint32_t)(
+          ((uint64_t)phase_ms * total_frames) / voice_looper.loop_ms) % total_frames;
+        const uint32_t diff = (cur_frame >= exp_frame) ? (cur_frame - exp_frame) : (exp_frame - cur_frame);
+        const uint32_t circ_diff = std::min<uint32_t>(diff, total_frames - diff);
+        const uint32_t tol_frames = (voice_looper.sample_rate * 22u) / 1000u; // 22ms tolerance
+        if (circ_diff > tol_frames) {
+          sampler_audio_t::seek(voice_loop_voice, exp_frame);
+        }
+      }
+    }
+  }
+}
+
+static void handle_custom_top_button(int idx, bool press)
+{
+  if (idx < 0 || idx >= 4) { return; }
+  const uint32_t now = M5.millis();
+  if (idx == 0) {
+    // Button 1 (SUB_1): EFCT (enters/toggles Master FX mode)
+    if (press) {
+      set_mode(current_mode == sampler_mode_t::mode_fx
+                 ? sampler_mode_t::mode_play : sampler_mode_t::mode_fx);
+    }
+    return;
+  }
+  if (idx == 1) {
+    // Button 2 (SUB_2): PLAY (returns to custom performance page)
+    if (press) {
+      set_mode(sampler_mode_t::mode_play);
+    }
+    return;
+  }
+  if (idx == 2) {
+    // Button 3 (SUB_3): V-REC (Voice Loop Recorder)
+    if (press) {
+      if (voice_looper.recording) {
+        // Case A: Currently recording -> 0ms press edge stops & finalizes -> starts synced loop!
+        voice_looper.rec_btn_held = false;
+        voice_looper.rec_btn_cleared = false;
+        voice_looper.rec_btn_ignore_release = true;
+        voice_loop_finish_recording(false);
+      } else if (!voice_looper.has_loop) {
+        // Case B: Idle & NO voice recorded -> 0ms press edge immediately starts recording!
+        voice_looper.rec_btn_held = false;
+        voice_looper.rec_btn_cleared = false;
+        voice_looper.rec_btn_ignore_release = true;
+        voice_loop_start_recording();
+      } else {
+        // Case C: Idle & voice loop exists -> hold >= 550ms fires silent V-CLR; short release overwrites!
+        voice_looper.rec_btn_held = true;
+        voice_looper.rec_btn_cleared = false;
+        voice_looper.rec_btn_ignore_release = false;
+        voice_looper.rec_btn_press_ms = now;
+      }
+    } else {
+      if (voice_looper.rec_btn_ignore_release) {
+        voice_looper.rec_btn_ignore_release = false;
+        return;
+      }
+      const bool was_short_overwrite = voice_looper.rec_btn_held && !voice_looper.rec_btn_cleared;
+      voice_looper.rec_btn_held = false;
+      voice_looper.rec_btn_cleared = false;
+      if (was_short_overwrite && !voice_looper.recording) {
+        voice_loop_start_recording();
+      }
+    }
+    return;
+  }
+  if (idx == 3) {
+    // Button 4 (SUB_4): V-MUTE (Voice Loop Mute toggle; safe no-op if empty)
+    if (press) {
+      voice_loop_toggle_mute();
+    }
+    return;
+  }
 }
 
 static void preview_edit_pad(void)
@@ -28114,12 +29093,14 @@ static void stop_baseline_voices_only(void)
 
 static void stop_all_baseline_and_90s(void)
 {
+  if (voice_looper.recording) { voice_loop_finish_recording(true); }
   {
     loop_clock_lock_t lock;
     stop_acid_rhythm_state(true);
     stop_tr909_rhythm_state(true, true);
     stop_tb303_looper_and_legato(true, true);
     stop_ep90s_state(true, true);
+    voice_loop_pause_preserve_buffer();
     standalone_90s_clock_origin_msec = 0;
     standalone_90s_last_tick_step = -1;
     close_pattern_pads_now();
@@ -28167,12 +29148,14 @@ static void loop_toggle_play(void)
 {
   stop_acid_rhythm_state(true);
   const bool had_90s_toggles = any_90s_toggle_playing();
+  const bool had_voice_loop = voice_loop_is_audible();
+  const bool had_persistent = had_90s_toggles || had_voice_loop;
   close_pattern_pads_now();
   reset_part_pattern_inputs();
   uint32_t now = M5.millis();
   if (loop_playing) {
-    // Baseline PLAYING -> Stop ONLY the baseline; keep any active 90s pad toggles grooving seamlessly!
-    if (had_90s_toggles) {
+    // Baseline PLAYING -> Stop ONLY the baseline; keep any active 90s pad toggles AND voice loop grooving seamlessly!
+    if (had_persistent) {
       uint32_t step_ms = 125u;
       const int32_t handover_step = compute_90s_step_index(now, &step_ms);
       uint32_t sub_step_ms = 0;
@@ -28205,7 +29188,7 @@ static void loop_toggle_play(void)
     reset_page_pitch_bend(performance_page_t::bass, true);
     std::fill(pitch_bend_record_layer,
               pitch_bend_record_layer + (uint8_t)performance_page_t::max, 0);
-    if (had_90s_toggles) {
+    if (had_persistent) {
       stop_baseline_voices_only();
       loop_reset_recording_state_if_empty();
       show_status_message("BASE STOP", 1000, false);
@@ -28230,9 +29213,9 @@ static void loop_toggle_play(void)
       request_header_draw();
       show_status_message("RECORDING UNAVAILABLE", 1800, false);
     }
-    // If 90s pad toggles are already grooving, phase-align baseline start cleanly to the running pad beat clock!
+    // If 90s pad toggles or voice loop are already grooving, phase-align baseline start cleanly to the running clock!
     uint32_t phase_ms = 0;
-    if (had_90s_toggles && standalone_90s_clock_origin_msec != 0 && loop_length_fixed && loop_length_msec > 0) {
+    if (had_persistent && standalone_90s_clock_origin_msec != 0 && loop_length_fixed && loop_length_msec > 0) {
       const uint32_t bpm_x100 = std::max<uint32_t>(transport_bpm_x100(), 3000u);
       const uint32_t step_ms = std::max<uint32_t>(45u, 1500000u / bpm_x100);
       const uint32_t total_steps = std::max<uint32_t>(16u, bass_grid_steps());
@@ -28288,7 +29271,7 @@ static void loop_toggle_play(void)
 static void handle_fn1_play_button(bool press)
 {
   if (press) {
-    if (!loop_playing && !any_90s_toggle_playing()) {
+    if (!loop_playing && !any_90s_toggle_playing() && !voice_loop_is_audible()) {
       // Everything stopped -> snappy 0ms immediate baseline start
       fn1_hold_armed = false;
       fn1_long_fired = false;
@@ -28527,11 +29510,13 @@ static bool apply_post_chop_make_loop(void)
 
 static void stop_all_audio(void)
 {
+  if (voice_looper.recording) { voice_loop_finish_recording(true); }
   close_pattern_pads_now();
   reset_part_pattern_inputs();
   stop_tr909_rhythm_state(true, true);
   stop_tb303_looper_and_legato(true, true);
   stop_ep90s_state(true, true);
+  voice_loop_pause_preserve_buffer();
   standalone_90s_clock_origin_msec = 0;
   standalone_90s_last_tick_step = -1;
   const bool was_loop_playing = loop_playing;
@@ -31845,7 +32830,7 @@ static void set_performance_page(performance_page_t page)
    || current_mode == sampler_mode_t::mode_sound) {
     set_mode(sampler_mode_t::mode_play);
   }
-  if (page == performance_page_t::music
+  if ((page == performance_page_t::music || is_custom_90s_page(page))
    && current_mode != sampler_mode_t::mode_play) {
     set_mode(sampler_mode_t::mode_play);
   }
@@ -31896,6 +32881,9 @@ static void set_performance_page(performance_page_t page)
   // regions. Keep the unchanged mode tabs and background in place, and let
   // flush_dirty_ui() compose the new page over several short turns.
   request_header_draw();
+  if (is_custom_90s_page(previous_page) != is_custom_90s_page(current_page)) {
+    dirty_tabs = true;
+  }
   request_wave_draw();
   request_all_fn_draw();
   if (!present_current_grid_cache()) { request_grid_draw(); }
@@ -32168,7 +33156,7 @@ static void service_master_speed_ui(uint32_t now)
 }
 
 static void set_mode(sampler_mode_t mode) {
-  if (current_page == performance_page_t::music
+  if ((current_page == performance_page_t::music || is_custom_90s_page(current_page))
    && mode != sampler_mode_t::mode_play
    && mode != sampler_mode_t::mode_fx) {
     mode = sampler_mode_t::mode_play;
@@ -33818,6 +34806,20 @@ static void service_tr909_rhythm(uint32_t now)
 
 static void service_loop(uint32_t now)
 {
+  // During Tier A internal mic capture, CoreS3 borrows GPIO0 (SAM2695 UART1 TX) and GPIO14 (I2S0 RX)
+  // while speaker output is muted. Keep beat/bar transport phase synchronized silently without firing audio/MIDI.
+  if (voice_looper.recording && voice_looper.using_internal_mic) {
+    const int32_t step_now = compute_90s_step_index(now, nullptr);
+    if (tr909_any_toggle_active() || tr909_rhythm.hold_auto_mask != 0) { tr909_rhythm.last_step = step_now; }
+    if (tb303_looper.active_mask != 0 || tb303_looper.hold_auto_mask != 0) { tb303_looper.last_step = step_now; }
+    if (ep90s_any_toggle_active() || ep90s_state.hold_auto_synth_mask != 0 || ep90s_state.hold_auto_drum_mask != 0) {
+      ep90s_state.last_step = step_now;
+    }
+    if (loop_playing && loop_length_fixed && loop_length_msec > 0) {
+      loop_prev_pos_ms = loop_pos_ms(now);
+    }
+    return;
+  }
   service_master_speed_loop(now);
   service_live_min_gate_releases(now);
   service_page_pitch_bends(now);
@@ -33828,6 +34830,10 @@ static void service_loop(uint32_t now)
   service_tb303_looper_and_fx(now);
   service_ep90s_rhythm(now);
   if (!loop_playing) {
+    // Keep ESP-NOW quarter-note Beat Dance ticks alive during standalone a cappella voice loop drops
+    if (voice_loop_is_audible() && !any_90s_engine_running()) {
+      service_90s_standalone_tick(compute_90s_step_index(now, nullptr));
+    }
     // Standalone Music Repeat starts immediately instead of waiting for a Rec
     // grid, but still uses the same held-button fail-safe release check.
     if (loop_repeat_running) { service_loop_repeat(now, 0); }
@@ -35281,10 +36287,22 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     }
   }
 
-  // 上段4ボタン: モード切替 (SOUND/PLAY/REC/FX)
-  for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
-    if (pressed_edge & (bb::SUB_1 << i)) {
-      set_mode((sampler_mode_t)i);
+  // 上段4ボタン: カスタムページ(TB-303/TR-808/TR-909)は EFCT/PLAY/V-REC/V-MUTE、純正ページは SOUND/PLAY/REC/FX
+  if (is_custom_90s_page(current_page) || voice_looper.rec_btn_held || voice_looper.rec_btn_ignore_release) {
+    for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
+      const uint32_t mask = bb::SUB_1 << i;
+      if (0 == ((pressed_edge | released_edge) & mask)) { continue; }
+      if (is_custom_90s_page(current_page) || i == 2) {
+        handle_custom_top_button(i, (pressed_edge & mask) != 0);
+      } else if (pressed_edge & mask) {
+        set_mode((sampler_mode_t)i);
+      }
+    }
+  } else {
+    for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
+      if (pressed_edge & (bb::SUB_1 << i)) {
+        set_mode((sampler_mode_t)i);
+      }
     }
   }
 
@@ -35367,19 +36385,34 @@ static void process_touch(uint32_t value) {
     return;
   }
 
+  static int8_t touch_mode_tab = -1;
   if (!pressed) {
+    if (touch_mode_tab >= 0) {
+      const int8_t released_tab = touch_mode_tab;
+      touch_mode_tab = -1;
+      if (is_custom_90s_page(current_page) || released_tab == 2) {
+        handle_custom_top_button(released_tab, false);
+      }
+    }
     if (touch_pad >= 0) { pad_release(touch_pad); touch_pad = -1; }
     return;
   }
 
-  // モードタブのタップ
+  // モードタブのタップ (カスタムページでは V-REC 長押しV-CLRにも対応)
   if (y >= tab_y && y < tab_y + tab_h) {
     // メニュー中は上部の4モードタブを操作対象にしない。メニューの
     // 階層表示を開いたまま、誤って演奏ページへ移動するのを防ぐ。
     if (menu_visible) { return; }
     int tab = x / (M5.Display.width() / (int)sampler_mode_t::mode_max);
     if (tab >= 0 && tab < (int)sampler_mode_t::mode_max) {
-      set_mode((sampler_mode_t)tab);
+      if (is_custom_90s_page(current_page)) {
+        if (touch_mode_tab < 0) {
+          touch_mode_tab = (int8_t)tab;
+          handle_custom_top_button(tab, true);
+        }
+      } else {
+        set_mode((sampler_mode_t)tab);
+      }
     }
     return;
   }
@@ -43087,6 +44120,7 @@ static void init(void)
   for (uint8_t voice = 0; voice < beat_voice_count; ++voice) {
     sampler_audio_t::setVoiceFxTarget(beat_voice_base + voice, sampler_audio_t::fx_target_beat);
   }
+  sampler_audio_t::setVoiceFxTarget(voice_loop_voice, sampler_audio_t::fx_target_parts);
   sampler_audio_t::setFxTargetMask(fx_target_mask);
   sampler_audio_t::setOutputGainPercent(fixed_output_gain_percent);
   for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
@@ -43356,7 +44390,7 @@ static void service_internal_synth_restore(uint32_t now)
    || (int32_t)(now - internal_synth_restore_not_before) < 0) { return; }
   // Recording and its armed standby own the input path and silence output.
   // Restoring the codec or unmuting during standby can make continuous noise.
-  if (recording_pad >= 0 || recording_standby_active || processing_screen_visible) {
+  if (recording_pad >= 0 || recording_standby_active || processing_screen_visible || voice_looper.recording) {
     internal_synth_restore_not_before = now + 20;
     return;
   }
@@ -43664,6 +44698,7 @@ static void update(void)
   if (startup_update_check_active) { return; }
   service_recording_standby();
   service_pad_recording();
+  service_voice_looper(msec);
   service_edit_beat_preview(msec);
   service_edit_trim_reset_hold(msec);
   service_sample_add_hold(msec);
