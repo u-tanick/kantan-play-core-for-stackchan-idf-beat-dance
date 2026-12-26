@@ -19100,6 +19100,11 @@ static bool menu_handle_input(uint32_t pressed_edge)
     return true;
   }
   if (!menu_visible && (pressed_edge & bb::ENC2_PUSH)) {
+    if (performance_knob_enc2_swap_active()) {
+      // Performance-Mode Swap: ENC2_PUSH resets Master Speed/Pitch to 1.00x (same knob as rotate!)
+      reset_master_speed_to_unity(true);
+      return true;
+    }
     menu_open();
     return true;
   }
@@ -36575,14 +36580,14 @@ static void handle_performance_lever_control(uint32_t mask, bool pressed)
     return;
   }
 
-  // Performance-Mode Swap: Top-Right Spring Trigger (KNOB_L / KNOB_R) immediately
-  // steps PREVIOUS / NEXT page (1 flick = 1 page with 110ms spring-rebound guard).
+  // Performance-Mode Swap: Top-Right Spring Trigger (KNOB_L=NEXT, KNOB_R=PREV) immediately
+  // steps pages (1 flick = 1 page with 110ms spring-rebound guard).
   if (performance_knob_enc2_swap_active()) {
     if (pressed) {
       const uint32_t now = M5.millis();
       if ((int32_t)(now - knob_page_debounce_until_ms) >= 0) {
         knob_page_debounce_until_ms = now + knob_page_debounce_ms;
-        move_performance_page(down ? -1 : 1);
+        move_performance_page(down ? 1 : -1);
       }
     }
     return;
@@ -36797,8 +36802,9 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
   }
   if ((pressed_edge & bb::KNOB_K) && !(assigned_local_control_mask & bb::KNOB_K)) {
     if (performance_knob_enc2_swap_active()) {
-      // Push spring lever straight in: instant 1-press reset of Master Speed/Pitch to 1.00x
-      reset_master_speed_to_unity(true);
+      // Push spring lever straight in: open Settings/Menu (swapped with ENC2_PUSH)
+      menu_open();
+      return;
     }
   }
 
