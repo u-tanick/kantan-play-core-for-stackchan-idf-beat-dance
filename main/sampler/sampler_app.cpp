@@ -2005,7 +2005,7 @@ static void voice_loop_clear(bool show_toast);
 static void voice_loop_toggle_mute(void);
 static void voice_loop_pause_preserve_buffer(void);
 static void voice_loop_start_recording(void);
-static void voice_loop_finish_recording(bool abort_discard = false);
+static void voice_loop_finish_recording(bool abort_discard = false, bool manual_stop = false);
 static void voice_loop_launch_playback(uint32_t now);
 static void service_voice_looper(uint32_t now);
 static void handle_custom_top_button(int idx, bool press);
@@ -21317,8 +21317,8 @@ static void voice_loop_start_recording(void)
   if (recording_standby_active) { cancel_recording_standby(); }
 
   const uint32_t bar_ms = voice_loop_bar_ms();
-  // Exact 1-bar recording window + 65ms margin (20ms start trim + 25ms end trim + 8ms crossfade tail)
-  const uint32_t max_dur_ms = std::min<uint32_t>(bar_ms + 65u, voice_loop_max_sec * 1000u);
+  // Exact 1-bar recording window + 140ms margin (65ms start trim + 50ms auto end trim + 24ms Hann overlap tail)
+  const uint32_t max_dur_ms = std::min<uint32_t>(bar_ms + 140u, voice_loop_max_sec * 1000u);
 
   // Stop existing voice loop playback cleanly during overwrite take (preserve old buffer until new take succeeds)
   {
@@ -21378,7 +21378,8 @@ static void voice_loop_start_recording(void)
     return;
   }
 
-  // Tier A (internal mic) or non-headphone Tier B: mute speaker output cleanly WITHOUT calling stopAll or wiping 90s/baseline state!
+  // Tier A (internal mic) or non-headphone Tier B: ramp speaker output smoothly to zero (20ms)
+  // WITHOUT calling stopAll or wiping 90s/baseline state!
   bool mute_out = (!use_external) || (!headphones);
   if (mute_out) {
     sampler_audio_t::setOutputMuted(true);
@@ -21386,6 +21387,8 @@ static void voice_loop_start_recording(void)
     for (uint8_t v = 0; v < external_midi_voice_count; ++v) {
       release_pitched_audio_voice(v, 0, 4);
     }
+    // Wait for the 20ms software ramp-down to hit exact digital silence before M5.Mic touches GPIO14/I2S1
+    M5.delay(24);
   }
 
   bool started_hw = false;
@@ -21463,7 +21466,7 @@ static void voice_loop_start_recording(void)
   update_mode_leds();
 }
 
-static void voice_loop_finish_recording(bool abort_discard)
+static void voice_loop_finish_recording(bool abort_discard, bool manual_stop)
 {
   if (!voice_looper.recording) { return; }
 
@@ -21514,24 +21517,32 @@ static void voice_loop_finish_recording(bool abort_discard)
   int16_t* final_pcm = nullptr;
   uint32_t target_frames = 0;
 
-  if (!abort_discard && cap_buf != nullptr && frames > (cap_rate / 10u)) {
-    // 1. Trim leading/trailing switch-click artifacts (20ms start, 25ms end)
-    const uint32_t start_trim = std::min<uint32_t>(frames / 6u, (cap_rate * 20u) / 1000u);
-    const uint32_t end_trim = std::min<uint32_t>(frames / 6u, (cap_rate * 25u) / 1000u);
-    if (frames > start_trim + end_trim + (cap_rate / 20u)) {
+  if (!abort_discard && cap_buf != nullptr && frames > (cap_rate / 6u)) {
+    // 1. Trim leading V-REC press thump + ES7210 ADC startup transient (65ms)
+    //    and trailing edge/button thump (85ms manual stop, 50ms auto 1-bar stop).
+    const uint32_t start_trim = std::min<uint32_t>(frames / 4u, (cap_rate * 65u) / 1000u);
+    const uint32_t end_trim_ms = manual_stop ? 85u : 50u;
+    const uint32_t end_trim = std::min<uint32_t>(frames / 4u, (cap_rate * end_trim_ms) / 1000u);
+    if (frames > start_trim + end_trim + (cap_rate / 12u)) {
       frames -= (start_trim + end_trim);
       memmove(cap_buf, cap_buf + start_trim, (size_t)frames * sizeof(int16_t));
     }
 
-    // 2. Gentle DC offset removal + peak/RMS measurement
-    int64_t sum = 0;
-    for (uint32_t i = 0; i < frames; ++i) { sum += cap_buf[i]; }
-    const int32_t dc = (int32_t)(sum / (int64_t)frames);
+    // 2. 1st-order ~95 Hz High-Pass Filter (HPF) to eliminate DC drift, ES7210 capacitive
+    //    settling thump, and sub-90 Hz chassis "botsu!" while keeping human voice crisp.
+    const float dt = 1.0f / (float)cap_rate;
+    const float rc = 1.0f / (6.2831853f * 95.0f);
+    const float alpha = rc / (rc + dt);
+    float prev_x = (float)cap_buf[0];
+    float prev_y = 0.0f;
     int32_t peak = 0;
     double sq_sum = 0.0;
     for (uint32_t i = 0; i < frames; ++i) {
-      int32_t s = (int32_t)cap_buf[i] - dc;
-      s = std::clamp<int32_t>(s, INT16_MIN, INT16_MAX);
+      const float x = (float)cap_buf[i];
+      const float y = alpha * (prev_y + x - prev_x);
+      prev_x = x;
+      prev_y = y;
+      const int32_t s = std::clamp<int32_t>((int32_t)lroundf(y), INT16_MIN, INT16_MAX);
       cap_buf[i] = (int16_t)s;
       const int32_t a = s < 0 ? -s : s;
       if (a > peak) { peak = a; }
@@ -21539,14 +21550,15 @@ static void voice_loop_finish_recording(bool abort_discard)
     }
     const float rms = sqrtf((float)(sq_sum / (double)frames));
 
-    if (peak >= 140 && rms >= 18.0f) {
+    // Sensible noise-floor gate so silent takes / faint clicks are never boosted to loud noise
+    if (peak >= 320 && rms >= 45.0f) {
       // 3. Peak/RMS normalization tuned for clean mix headroom (< 24,576 limiter) + soft-knee ceiling
-      const float gain_rms = 3800.0f / rms;
-      const float gain_peak = 18500.0f / (float)peak;
-      float gain = std::min<float>(gain_rms, gain_peak * 1.25f);
-      gain = std::clamp<float>(gain, 0.25f, 12.0f);
-      constexpr float knee = 16000.0f;
-      constexpr float ceiling = 19500.0f;
+      const float gain_rms = 3600.0f / rms;
+      const float gain_peak = 17500.0f / (float)peak;
+      float gain = std::min<float>(gain_rms, gain_peak * 1.20f);
+      gain = std::clamp<float>(gain, 0.25f, 8.0f);
+      constexpr float knee = 15500.0f;
+      constexpr float ceiling = 18500.0f;
       for (uint32_t i = 0; i < frames; ++i) {
         float x = (float)cap_buf[i] * gain;
         const float ax = fabsf(x);
@@ -21564,7 +21576,7 @@ static void voice_loop_finish_recording(bool abort_discard)
       target_frames = (uint32_t)(((uint64_t)snapped_loop_ms * cap_rate + 500u) / 1000u);
       if (target_frames < 256u) { target_frames = 256u; }
 
-      // 5. Fit to exact bar length + 8ms click-free loop-seam crossfade in PSRAM
+      // 5. Fit to exact 1-bar length + 24ms raised-cosine (Hann) click-free loop-seam fade in PSRAM
       const size_t final_bytes = (size_t)target_frames * sizeof(int16_t);
 #if defined(M5UNIFIED_PC_BUILD)
       final_pcm = (int16_t*)malloc(final_bytes);
@@ -21572,32 +21584,34 @@ static void voice_loop_finish_recording(bool abort_discard)
       final_pcm = (int16_t*)heap_caps_malloc(final_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #endif
       if (final_pcm != nullptr) {
-        const uint32_t xfade = std::min<uint32_t>(target_frames / 8u, (cap_rate * 8u) / 1000u);
+        const uint32_t xfade = std::min<uint32_t>(target_frames / 6u, (cap_rate * 24u) / 1000u);
         if (frames >= target_frames) {
           memcpy(final_pcm, cap_buf, final_bytes);
           const uint32_t extra = std::min<uint32_t>(xfade, frames - target_frames);
-          if (extra >= 16u) {
-            // Overlap-add tail into head for a seamless crossfaded loop splice
+          if (extra >= 32u) {
+            // Overlap-add Hann crossfade tail into head for a seamless periodic loop seam
             for (uint32_t i = 0; i < extra; ++i) {
-              const float w = (float)i / (float)extra;
+              const float w = 0.5f * (1.0f - cosf(3.14159265f * (float)i / (float)extra));
               const float v = (float)final_pcm[i] * w + (float)cap_buf[target_frames + i] * (1.0f - w);
               final_pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(v), INT16_MIN, INT16_MAX);
             }
-          } else if (xfade >= 8u) {
+          } else if (xfade >= 16u) {
             for (uint32_t i = 0; i < xfade; ++i) {
-              final_pcm[i] = (int16_t)(((int32_t)final_pcm[i] * (int32_t)i) / (int32_t)xfade);
+              const float w = 0.5f * (1.0f - cosf(3.14159265f * (float)i / (float)xfade));
+              final_pcm[i] = (int16_t)lroundf((float)final_pcm[i] * w);
               const uint32_t tail_idx = target_frames - 1u - i;
-              final_pcm[tail_idx] = (int16_t)(((int32_t)final_pcm[tail_idx] * (int32_t)i) / (int32_t)xfade);
+              final_pcm[tail_idx] = (int16_t)lroundf((float)final_pcm[tail_idx] * w);
             }
           }
         } else {
           memcpy(final_pcm, cap_buf, (size_t)frames * sizeof(int16_t));
           memset(final_pcm + frames, 0, (size_t)(target_frames - frames) * sizeof(int16_t));
-          const uint32_t edge = std::min<uint32_t>(xfade, frames / 4u);
+          const uint32_t edge = std::min<uint32_t>(xfade, frames / 3u);
           for (uint32_t i = 0; i < edge; ++i) {
-            final_pcm[i] = (int16_t)(((int32_t)final_pcm[i] * (int32_t)i) / (int32_t)edge);
+            const float w = 0.5f * (1.0f - cosf(3.14159265f * (float)i / (float)edge));
+            final_pcm[i] = (int16_t)lroundf((float)final_pcm[i] * w);
             const uint32_t tail_idx = frames - 1u - i;
-            final_pcm[tail_idx] = (int16_t)(((int32_t)final_pcm[tail_idx] * (int32_t)i) / (int32_t)edge);
+            final_pcm[tail_idx] = (int16_t)lroundf((float)final_pcm[tail_idx] * w);
           }
         }
 
@@ -21638,18 +21652,20 @@ static void voice_loop_finish_recording(bool abort_discard)
 
   if (cap_buf != nullptr) { free(cap_buf); }
 
-  // Restore audio codec + GPIO0 UART1 MIDI TX + unmute output cleanly for Tier A
+  // Restore audio codec + GPIO0 UART1 MIDI TX + drain ES8388 ADC startup transient BEFORE unmuting
 #if !defined(M5UNIFIED_PC_BUILD)
   if (was_internal) {
     const uint32_t wait_start = M5.millis();
     while (task_i2c.audioCodecRestorePending()
-        && M5.millis() - wait_start < 120u) { M5.delay(1); }
+        && M5.millis() - wait_start < 180u) { M5.delay(1); }
     sampler_audio_t::restoreInputRoute();
     task_midi.restoreInternalMidiOutput();
+    // Drain ES8388 ADC/I2S0 RX settling frames while digital output remains exact 0
+    M5.delay(35);
   }
 #endif
   if (was_muted_out) {
-    sampler_audio_t::setOutputMuted(false);
+    sampler_audio_t::setOutputMuted(false); // Smooth 25ms software ramp-up
     if (was_internal) {
       schedule_internal_synth_restore(30);
     }
@@ -21729,18 +21745,18 @@ static void service_voice_looper(uint32_t now)
       return;
     }
     const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
-    const uint32_t auto_stop_ms = std::min<uint32_t>(voice_looper.rec_bar_ms + 45u, voice_loop_max_sec * 1000u);
+    const uint32_t auto_stop_ms = std::min<uint32_t>(voice_looper.rec_bar_ms + 115u, voice_loop_max_sec * 1000u);
     if (voice_looper.using_internal_mic) {
       voice_loop_feed_mic_queue();
       if (voice_looper.capture_frames >= voice_looper.rec_max_frames || elapsed_ms >= auto_stop_ms) {
-        voice_loop_finish_recording(false);
+        voice_loop_finish_recording(false, false);
         return;
       }
     } else {
       voice_looper.capture_frames = sampler_audio_t::recordingFrames();
       if (voice_looper.capture_frames >= voice_looper.rec_max_frames
        || sampler_audio_t::recordingOverflowed() || elapsed_ms >= auto_stop_ms) {
-        voice_loop_finish_recording(false);
+        voice_loop_finish_recording(false, false);
         return;
       }
     }
@@ -21815,7 +21831,7 @@ static void handle_custom_top_button(int idx, bool press)
         voice_looper.rec_btn_held = false;
         voice_looper.rec_btn_cleared = false;
         voice_looper.rec_btn_ignore_release = true;
-        voice_loop_finish_recording(false);
+        voice_loop_finish_recording(false, true);
       } else if (!voice_looper.has_loop) {
         // Case B: Idle & NO voice recorded -> 0ms press edge immediately starts recording!
         voice_looper.rec_btn_held = false;

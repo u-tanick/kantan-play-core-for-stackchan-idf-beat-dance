@@ -841,13 +841,14 @@ bool sampler_audio_t::getPlaybackPosition(uint8_t voice, uint32_t* frame, uint32
 
 void sampler_audio_t::setOutputMuted(bool muted)
 {
+  if (output_muted == muted) { return; }
   output_muted = muted;
   output_fade_target_q15 = muted ? 0 : 32768;
-  // Recording changes must remain responsive, but unmuting still must not
-  // create an edge at the DAC.  10ms is inaudible in normal operation.
-  output_fade_step_q15 = muted ? 32768
-    : (uint16_t)((32768 + output_sample_rate / 100 - 1) / (output_sample_rate / 100));
-  if (muted) { output_fade_q15 = 0; }
+  // Smooth 20ms ramp-down on mute and 25ms ramp-up on unmute so opening/closing
+  // recording never creates a DAC edge or speaker pop.
+  output_fade_step_q15 = muted
+    ? (uint16_t)((32768 + (output_sample_rate / 50) - 1) / (output_sample_rate / 50))
+    : (uint16_t)((32768 + (output_sample_rate / 40) - 1) / (output_sample_rate / 40));
 }
 
 void sampler_audio_t::setExternalInputMonitor(bool enabled)
@@ -2564,7 +2565,8 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
     int32_t min_level = INT32_MAX;
     int32_t max_level = INT32_MIN;
 
-    if (!output_muted) { mix_voice_block(); beat_preview_bus.mix(mixed_block); }
+    const bool audio_silenced = output_muted && (output_fade_q15 == 0);
+    if (!audio_silenced) { mix_voice_block(); beat_preview_bus.mix(mixed_block); }
 
     int64_t env_beat_pk = 0;
     int64_t env_parts_pk = 0;
@@ -2578,21 +2580,21 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       int64_t deck_l = 0;
       int64_t deck_r = 0;
       read_deck_stream_frame(&deck_l, &deck_r);
-      const mixed_buses_t mixed = output_muted ? mixed_buses_t{} : mixed_block[i / 2];
+      const mixed_buses_t mixed = audio_silenced ? mixed_buses_t{} : mixed_block[i / 2];
       int32_t amy_l = 0;
       int32_t amy_r = 0;
       // Always drain the producer ring, including during a short output mute,
       // so resuming audio cannot replay stale AMY frames.
       sampler_amy_engine::readFrame(&amy_l, &amy_r);
-      int64_t beat_l = output_muted ? 0 : mixed.beat;
-      int64_t beat_r = output_muted ? 0 : mixed.beat;
+      int64_t beat_l = audio_silenced ? 0 : mixed.beat;
+      int64_t beat_r = audio_silenced ? 0 : mixed.beat;
       // The external SAM2695 input is always a musical Part. Beat audio and
       // pattern drums are rendered by explicitly tagged PCM voices.
-      int64_t parts_l = output_muted ? 0 : (int64_t)i2sbuf[i  ] + mixed.parts + amy_l;
-      int64_t parts_r = output_muted ? 0 : (int64_t)i2sbuf[i+1] + mixed.parts + amy_r;
-      int64_t music_l = output_muted ? 0 : deck_l;
-      int64_t music_r = output_muted ? 0 : deck_r;
-      if (!output_muted) {
+      int64_t parts_l = audio_silenced ? 0 : (int64_t)i2sbuf[i  ] + mixed.parts + amy_l;
+      int64_t parts_r = audio_silenced ? 0 : (int64_t)i2sbuf[i+1] + mixed.parts + amy_r;
+      int64_t music_l = audio_silenced ? 0 : deck_l;
+      int64_t music_r = audio_silenced ? 0 : deck_r;
+      if (!audio_silenced) {
         const int64_t ab = beat_l < 0 ? -beat_l : beat_l;
         if (ab > env_beat_pk) env_beat_pk = ab;
         const int64_t apl = parts_l < 0 ? -parts_l : parts_l;
@@ -2621,16 +2623,16 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
       // summed. Preserve the 64-bit bus until process_output_limiter() scales
       // the complete mix; early saturation makes the internal synth vanish
       // behind Beat and Pad-synth layers even though its MIDI Note On arrived.
-      if (!output_muted) { process_master_fx(ll, rr); }
+      if (!audio_silenced) { process_master_fx(ll, rr); }
       int64_t out_l = ((int64_t)(ll >> 8) * shifted_volume * output_gain_q8) >> 8;
       int64_t out_r = ((int64_t)(rr >> 8) * shifted_volume * output_gain_q8) >> 8;
       dry_l = ((dry_l >> 8) * shifted_volume * output_gain_q8) >> 8;
       dry_r = ((dry_r >> 8) * shifted_volume * output_gain_q8) >> 8;
-      const bool delay_wrote_deck = !output_muted && process_master_delay(out_l, out_r);
-      if (!output_muted && target == sampler_audio_t::fx_target_all) {
+      const bool delay_wrote_deck = !audio_silenced && process_master_delay(out_l, out_r);
+      if (!audio_silenced && target == sampler_audio_t::fx_target_all) {
         process_output_limiter(out_l, out_r);
         process_deck_fx(out_l, out_r, delay_wrote_deck);
-      } else if (!output_muted) {
+      } else if (!audio_silenced) {
         process_deck_fx(out_l, out_r, delay_wrote_deck);
         out_l += dry_l;
         out_r += dry_r;
@@ -2649,7 +2651,7 @@ void sampler_audio_t::task_func(sampler_audio_t* me)
         out_r = out_l;
         process_output_limiter(out_l, out_r);
       }
-      const uint16_t fade_gain = (!output_muted || monitor_output)
+      const uint16_t fade_gain = (!audio_silenced || monitor_output)
         ? output_fade_gain_q15() : 0;
       int32_t output_l = apply_output_fade(saturate32(out_l), fade_gain);
       int32_t output_r = apply_output_fade(saturate32(out_r), fade_gain);

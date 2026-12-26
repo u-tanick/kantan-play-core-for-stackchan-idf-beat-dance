@@ -409,6 +409,11 @@ void internal_kanplay_t::restoreAudioCodec(void)
   // data line with the KANTAN base. Reassert the codec clocking and ADC/DAC
   // state after that capture instead of assuming GPIO routing alone is enough.
   const uint8_t output_volume = internal_es8388.getOutVolume();
+  // Disconnect speaker and headphone amplifiers BEFORE resetting ES8388
+  // (reg 0 = 0x80 collapses VMID and causes a loud "botsu" thump if the amp is live).
+  uint8_t amp_off[3] = { 0, 0, (uint8_t)(external_input_enabled ? 1 : 0) };
+  writeRegister(0x40, amp_off, 3);
+  M5.delay(10);
   internal_es8388.init();
   internal_si5351.update(0);
   internal_es8388.unmute();
@@ -421,6 +426,9 @@ void internal_kanplay_t::restoreAudioCodec(void)
   if (external_input_enabled) { input_volume = external_capture_gain; }
   internal_es8388.setExternalInput(external_input_enabled);
   internal_es8388.setInVolume(input_volume);
+  // Let ES8388 VMID and analog DAC bias settle cleanly at digital silence before
+  // reconnecting the speaker/headphone amplifier.
+  M5.delay(25);
   updateAudioRouting();
 }
 
