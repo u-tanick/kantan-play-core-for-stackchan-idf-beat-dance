@@ -1840,7 +1840,7 @@ struct tr909_rhythm_state_t {
   uint8_t hold_step = 0;
   uint32_t hold_press_ms[def::pad::pad_count] = {};
 };
-static constexpr uint32_t manual_hold_auto_ms = 230u; // Natural hold threshold before manual HIT engages beat-synced auto
+static constexpr uint32_t manual_hold_auto_ms = 1000u; // Natural 1.0s hold threshold before manual HIT engages beat-synced auto
 static tr909_rhythm_state_t tr909_rhythm;
 static bool tr909_any_toggle_active(void)
 {
