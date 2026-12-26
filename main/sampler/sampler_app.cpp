@@ -1938,6 +1938,7 @@ static void stop_tr909_rhythm_state(bool stop_grooves = true, bool clear_saved =
 static void stop_tb303_looper_and_legato(bool stop_looper = true, bool clear_saved = false);
 static void stop_ep90s_state(bool stop_toggles = true, bool clear_saved = false);
 static int32_t compute_90s_step_index(uint32_t now, uint32_t* step_ms_out = nullptr);
+static int32_t sync_90s_entry_last_step(uint32_t now);
 static void stop_all_baseline_and_90s(void);
 static void handle_fn1_play_button(bool press);
 static void service_acid_rhythm(uint32_t now);
@@ -25933,7 +25934,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
       }
     }
     int raw_vel = (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100;
-    if (ep_gm_fallback) { raw_vel = (raw_vel * 70 + 50) / 100; }
+    if (ep_gm_fallback) { raw_vel = (raw_vel * 50 + 50) / 100; }
     const uint8_t output_velocity = std::max<int>(1, std::min<int>(127, raw_vel));
     for (uint8_t i = 0; i < note_count; ++i) {
       state.notes[i] = notes[i];
@@ -30014,9 +30015,11 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
         }
         if (was_idle) {
           tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = -1;
+          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
         }
-        if (fill_was_empty) { tr909_rhythm.fill_step = 0; }
+        if (fill_was_empty) {
+          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
+        }
         if (pad == 0) {
           // Crash toggle ON onset: Stack-chan Crash Banzai cue (note 9)
           espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
@@ -30074,7 +30077,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
       }
       if (was_idle) {
         tr909_rhythm.start_msec = now;
-        tr909_rhythm.last_step = -1;
+        tr909_rhythm.last_step = sync_90s_entry_last_step(now);
       }
       service_tr909_rhythm(now);
     } else if (!tr909_any_toggle_active()) {
@@ -32934,6 +32937,26 @@ static int32_t compute_90s_step_index(uint32_t now, uint32_t* step_ms_out)
   return (int32_t)((now - standalone_90s_clock_origin_msec) / step_ms);
 }
 
+static int32_t sync_90s_entry_last_step(uint32_t now)
+{
+  // When locking onto an already-running Baseline loop, fire the current 16th-note
+  // step immediately only if we are right on its grid onset (first 1/3 of step);
+  // otherwise arm last_step to cur_step so the first hit lands strictly on the next
+  // exact 16th-note boundary without an off-grid early/late grace note.
+  if (loop_playing && loop_length_fixed && loop_length_msec > 0) {
+    uint32_t step_ms = 125u;
+    const int32_t cur_step = compute_90s_step_index(now, &step_ms);
+    const uint32_t total_steps = std::max<uint32_t>(16u, bass_grid_steps());
+    const uint32_t pos_ms = loop_pos_ms(now);
+    const uint32_t step_start_ms = (uint32_t)(((uint64_t)cur_step * loop_length_msec) / total_steps);
+    const uint32_t elapsed_in_step = (pos_ms >= step_start_ms) ? (pos_ms - step_start_ms) : 0u;
+    if (elapsed_in_step > (step_ms / 3u)) {
+      return cur_step;
+    }
+  }
+  return -1;
+}
+
 static void service_90s_standalone_tick(int32_t step_index)
 {
   if (loop_playing) { return; }
@@ -33331,7 +33354,7 @@ static void service_tr909_rhythm(uint32_t now)
         }
         if (!tr909_any_toggle_active() && was_hold_empty) {
           tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = -1;
+          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
         }
       }
     }
@@ -33363,9 +33386,12 @@ static void service_tr909_rhythm(uint32_t now)
   };
 
   // Top & Middle Row toggled 909 AUTO loops (automated background playback: live_hit = false)
+  // Phase-lock strictly to global bar step16 (same clock phase as Row 3 & Baseline) instead of
+  // an independent free-running fill_step counter that drifted out of phase on mid-bar toggle.
   const uint8_t fmask = tr909_rhythm.fill_mask;
   if (fmask != 0) {
-    const uint8_t fs = tr909_rhythm.fill_step & 15u;
+    const uint8_t fs = step16;
+    tr909_rhythm.fill_step = fs;
     // Top Row (pads 0..3 -> fill_mask bits 4..7):
     if (fmask & 0x10u) {
       // Pad 0: CRASH AUTO (rhythmic 4th/8th Crash accents)
@@ -33434,7 +33460,6 @@ static void service_tr909_rhythm(uint32_t now)
       if (rim_vel[fs] > 0) { emit_909(10, false, rim_vel[fs]); }
       if (ghost_snare[fs] > 0) { emit_909(9, false, ghost_snare[fs]); }
     }
-    tr909_rhythm.fill_step = (uint8_t)((tr909_rhythm.fill_step + 1u) & 15u);
   }
 
   // Bottom Row 4 Groove Toggles (pads 8..11: 2&4 SNR/CLP, OFF OHH, 16th CHH, 4/4 KICK)
@@ -33461,10 +33486,12 @@ static void service_tr909_rhythm(uint32_t now)
     emit_909(8, false, 127);
   }
 
-  // Manual HIT pads held >= 1000ms: unified beat-synced rhythm/roll ONLY WHILE HELD across 3A / 1-2A / ON
+  // Manual HIT pads held >= 230ms: unified beat-synced rhythm/roll ONLY WHILE HELD across 3A / 1-2A / ON
+  // Phase-locked strictly to global bar step16 so held rolls never drift off-beat by hold latency.
   const uint16_t hmask = tr909_rhythm.hold_auto_mask;
   if (hmask != 0) {
-    const uint8_t hs = tr909_rhythm.hold_step & 15u;
+    const uint8_t hs = step16;
+    tr909_rhythm.hold_step = hs;
     auto emit_roll8_16 = [&](uint8_t sound_pad, uint8_t base_v) {
       if (hs < 8u) {
         if ((hs & 1u) == 0u) { emit_909(sound_pad, true, (uint8_t)std::min<uint32_t>(127u, base_v + hs * 3u)); }
@@ -33509,7 +33536,6 @@ static void service_tr909_rhythm(uint32_t now)
       }
       if ((hmask & (1u << 11)) && ((step16 & 3u) == 0u)) { emit_909(8, true, 127u); }
     }
-    tr909_rhythm.hold_step = (uint8_t)((tr909_rhythm.hold_step + 1u) & 15u);
   }
 }
 
@@ -34290,13 +34316,13 @@ static void handle_fn_button(int fn, bool press)
           tr909_rhythm.fill_mask = tr909_rhythm.saved_fill_mask;
           tr909_rhythm.saved_mask = 0;
           tr909_rhythm.saved_fill_mask = 0;
-          tr909_rhythm.fill_step = 0;
+          tr909_rhythm.fill_step = (uint8_t)(compute_90s_step_index(now) & 15);
           if (!was_any && !loop_playing) {
             standalone_90s_clock_origin_msec = now;
             standalone_90s_last_tick_step = -1;
           }
           tr909_rhythm.start_msec = now;
-          tr909_rhythm.last_step = -1;
+          tr909_rhythm.last_step = sync_90s_entry_last_step(now);
           service_tr909_rhythm(now);
           espnow::enqueueSynthPadHit(BEAT_PART_VOICE_SHOT, 11, 0, 127,
                                      beat_dance_bpm_x10(), beat_dance_flags(true));
@@ -40308,8 +40334,9 @@ static void load_tb303_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // TB-303 volume balance: scale all 5 variants (all 11 pads) cleanly to 70% (0.70x)
-    slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)layer.default_gain_q8 * 70u + 50u) / 100u);
+    // TB-303 volume balance: true linear 50% (0.50x / -6.0 dB) across all 5 variants (all 11 pads)
+    // so dense full-scale acid PCM sits comfortably below the 75% master limiter alongside Baseline.
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(16u, ((uint32_t)layer.default_gain_q8 * 50u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
@@ -40379,8 +40406,9 @@ static void load_ep90s_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // TR-808 EP/Synth volume balance: scale all 4 variants (pads 0..7) cleanly to 70% (0.70x)
-    slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)layer.default_gain_q8 * 70u + 50u) / 100u);
+    // TR-808 EP/Synth volume balance: true linear 50% (0.50x / -6.0 dB) across all 4 variants (pads 0..7)
+    // so hot full-scale EP/Synth chords sit comfortably below the master limiter alongside Baseline.
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(16u, ((uint32_t)layer.default_gain_q8 * 50u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
@@ -40507,8 +40535,10 @@ static void load_tr808_kit_from_sd(void)
     } else if (pad == 7 || pad == 3) {
       slot.volume_q8 = 540u; // 808 HH boosted to 150% (1.50x) with clean headroom (trigger_tr808_pad ceiling 640)
     } else if (pad == 4 || pad == 9 || pad == 11) {
-      // Scale 808 Snare/Clap & Cowbell cleanly to 70% (0.70x) of previous balanced levels
-      slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)slot.volume_q8 * 70u + 50u) / 100u);
+      // Scale 808 Snare/Clap & Cowbell to true linear 50% (0.50x / -6.0 dB) of pre-1b17cbc levels
+      // so simultaneous Snare+Clap (~19.9k peak) stays cleanly below the 24.6k master limiter threshold
+      // while 808 HH (pads 3 & 7) stays untouched at 150% (volume_q8 = 540u).
+      slot.volume_q8 = (uint16_t)std::max<uint32_t>(16u, ((uint32_t)slot.volume_q8 * 50u + 50u) / 100u);
     }
     slot.pitch_q8 = (uint16_t)std::clamp<uint32_t>(item["pitch"] | 256u, 64u, 512u);
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
