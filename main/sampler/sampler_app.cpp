@@ -823,7 +823,7 @@ static constexpr int live_wave_info_bottom_y = 40;
 // Keep enum values stable for saved loop data. This is only the physical/page
 // navigation order: all stock default pages grouped first in exact original order
 // (Drum -> Sample -> Bass -> Melody -> Chord [-> Music when track loaded]),
-// with custom 90s pages (TR-909 -> TB-303 -> EP/90s) placed cleanly at the very end.
+// with custom 90s pages (TB-303 -> TR-808 -> TR-909) placed cleanly at the very end.
 static constexpr performance_page_t performance_page_order[] = {
   performance_page_t::drum,
   performance_page_t::sample,
@@ -831,9 +831,9 @@ static constexpr performance_page_t performance_page_order[] = {
   performance_page_t::melody,
   performance_page_t::chord,
   performance_page_t::music,
-  performance_page_t::tr909,
   performance_page_t::tb303,
   performance_page_t::ep90s,
+  performance_page_t::tr909,
 };
 
 static uint8_t performance_page_count(void)
@@ -25730,7 +25730,7 @@ static void trigger_tr909_pad(uint8_t pad, bool live_performance, uint8_t veloci
     }
   }
 
-  uint16_t volume_q8 = (uint16_t)std::min<uint32_t>(512,
+  uint16_t volume_q8 = (uint16_t)std::min<uint32_t>(640,
     ((uint32_t)slot.volume_q8 * beat_volume + 50) / 100);
   volume_q8 = mixer_scaled_volume_q8(mixer_part_t::beat, volume_q8);
   volume_q8 = (uint16_t)(((uint32_t)volume_q8
@@ -25787,7 +25787,7 @@ static void trigger_tr808_pad(uint8_t pad, bool live_performance, uint8_t veloci
     }
   }
 
-  uint16_t volume_q8 = (uint16_t)std::min<uint32_t>(512,
+  uint16_t volume_q8 = (uint16_t)std::min<uint32_t>(640,
     ((uint32_t)slot.volume_q8 * beat_volume + 50) / 100);
   volume_q8 = mixer_scaled_volume_q8(mixer_part_t::beat, volume_q8);
   volume_q8 = (uint16_t)(((uint32_t)volume_q8
@@ -25932,8 +25932,9 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
         send_sam_midi(0xB0 | channel, 7, ch_vol);
       }
     }
-    const uint8_t output_velocity = std::max<int>(1, std::min<int>(127,
-      (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100));
+    int raw_vel = (volume * (use_velocity ? sanitize_beat_velocity(velocity) : 127)) / 100;
+    if (ep_gm_fallback) { raw_vel = (raw_vel * 70 + 50) / 100; }
+    const uint8_t output_velocity = std::max<int>(1, std::min<int>(127, raw_vel));
     for (uint8_t i = 0; i < note_count; ++i) {
       state.notes[i] = notes[i];
       state.voices[i] = 0xFF;
@@ -33452,7 +33453,7 @@ static void service_tr909_rhythm(uint32_t now)
   }
   if (gmask & 4u) {
     // Col 2 (pad 10): 16th CHH
-    static constexpr uint8_t chh_vel[4] = { 116, 78, 104, 84 };
+    static constexpr uint8_t chh_vel[4] = { 124, 92, 114, 96 };
     emit_909(7, false, chh_vel[step16 & 3u]);
   }
   if ((gmask & 8u) && !suppress_kick && ((step16 & 3u) == 0u)) {
@@ -33503,7 +33504,7 @@ static void service_tr909_rhythm(uint32_t now)
       }
       if ((hmask & (1u << 9)) && ((step16 & 3u) == 2u)) { emit_909(3, true, 118u); }
       if (hmask & (1u << 10)) {
-        static constexpr uint8_t chh_v[4] = { 116, 78, 104, 84 };
+        static constexpr uint8_t chh_v[4] = { 124, 92, 114, 96 };
         emit_909(7, true, chh_v[step16 & 3u]);
       }
       if ((hmask & (1u << 11)) && ((step16 & 3u) == 0u)) { emit_909(8, true, 127u); }
@@ -40059,27 +40060,95 @@ static void load_tr909_kit_from_sd(void)
       const uint32_t mag = v < 0 ? (uint32_t)(-v) : (uint32_t)v;
       if (mag > peak) { peak = mag; }
     }
+    uint32_t out_frames = asset->frames;
     if (peak >= 256u) {
-      uint32_t gain_q16 = (uint32_t)(((uint64_t)tr909_native_peak << 16) / peak);
-      if (gain_q16 > (8u << 16)) { gain_q16 = 8u << 16; }
-      if (gain_q16 != (1u << 16)) {
+      if (pad == 3 || pad == 7) {
+        // TR-909 Bottom Row OHH (slot 3: ~1.60x) and CHH (slot 7: ~2.20x, 1-2 steps above OHH)
+        const float gain_mul = (pad == 7) ? 2.05f : 1.60f;
+        const float soft_ceiling = (pad == 7) ? 26000.0f : 22000.0f;
+        const float inv_peak = 1.0f / (float)peak;
+        const float drive = ((float)tr909_native_peak * gain_mul) / soft_ceiling;
         for (uint32_t i = 0; i < asset->frames; ++i) {
-          const int32_t scaled = (int32_t)(((int64_t)pcm[i] * (int64_t)gain_q16) >> 16);
-          pcm[i] = (int16_t)std::clamp<int32_t>(scaled, -32767, 32767);
+          const float norm = (float)pcm[i] * inv_peak;
+          const float soft = soft_ceiling * tanhf(norm * drive);
+          pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(soft), -32767, 32767);
+        }
+      } else if (pad == 8) {
+        // TR-909 Bottom-Right KICK (slot 8): Deeper, meatier low-end 909+sub body (~2.35x, 1-2 steps above OHH)
+        // Layer crisp original 909 attack + 0.78x pitch-lowered body + 115->48 Hz sub-sine tail + warm harmonic punch.
+        const uint32_t sr = asset->sample_rate > 0 ? asset->sample_rate : sampler_audio_t::sample_rate;
+        const uint32_t target_frames = std::max<uint32_t>(asset->frames, (sr * 340u) / 1000u);
+        int16_t* deep_pcm = audio_pcm_alloc(target_frames * sizeof(int16_t));
+        if (deep_pcm) {
+          const float inv_peak = 1.0f / (float)peak;
+          const float soft_ceiling = 27500.0f;
+          const float drive = ((float)tr909_native_peak * 2.35f) / soft_ceiling;
+          float sub_phase = 0.0f;
+          float hp_prev_x = 0.0f;
+          float hp_prev_y = 0.0f;
+          const uint32_t fade_frames = std::min<uint32_t>((sr * 12u) / 1000u, target_frames / 4u);
+          for (uint32_t i = 0; i < target_frames; ++i) {
+            const float t = (float)i / (float)sr;
+            const float orig = (i < asset->frames) ? ((float)pcm[i] * inv_peak) : 0.0f;
+            // Pitch-lowered (0.78x) copy of original 909 membrane for deeper woody thump
+            const float low_pos = (float)i * 0.78f;
+            const uint32_t li = (uint32_t)low_pos;
+            float low_orig = 0.0f;
+            if (li + 1u < asset->frames) {
+              const float frac = low_pos - (float)li;
+              low_orig = (((float)pcm[li] * (1.0f - frac) + (float)pcm[li + 1u] * frac) * inv_peak);
+            }
+            // Deep 115 Hz -> 48 Hz sub-bass tail with smooth decay
+            const float sub_freq = 48.0f + 67.0f * expf(-t / 0.022f);
+            sub_phase += 6.2831853f * sub_freq / (float)sr;
+            const float sub_env = expf(-t / 0.145f) * (i < 32u ? (float)i / 32.0f : 1.0f);
+            const float sub_sig = sinf(sub_phase) * sub_env;
+            // Blend: crisp attack (first 25ms) + deeper 0.78x body + deep sub tail + warm harmonic punch
+            const float atk_w = 0.58f * expf(-t / 0.028f) + 0.24f;
+            float sig = orig * atk_w + low_orig * 0.62f + sub_sig * 0.72f;
+            sig += 0.24f * (sig * sig) + 0.14f * (sig * sig * sig);
+            if (fade_frames > 0 && i >= target_frames - fade_frames) {
+              sig *= (float)(target_frames - i) / (float)fade_frames;
+            }
+            const float sat = soft_ceiling * tanhf(sig * drive);
+            const float hp = sat - hp_prev_x + 0.9965f * hp_prev_y;
+            hp_prev_x = sat;
+            hp_prev_y = hp;
+            deep_pcm[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(hp), -32767, 32767);
+          }
+          free(pcm);
+          pcm = deep_pcm;
+          out_frames = target_frames;
+        }
+      } else {
+        uint32_t gain_q16 = (uint32_t)(((uint64_t)tr909_native_peak << 16) / peak);
+        if (gain_q16 > (8u << 16)) { gain_q16 = 8u << 16; }
+        if (gain_q16 != (1u << 16)) {
+          for (uint32_t i = 0; i < asset->frames; ++i) {
+            const int32_t scaled = (int32_t)(((int64_t)pcm[i] * (int64_t)gain_q16) >> 16);
+            pcm[i] = (int16_t)std::clamp<int32_t>(scaled, -32767, 32767);
+          }
         }
       }
     }
 
     auto& slot = tr909_slot(pad);
     slot.pcm = pcm;
-    slot.frames = asset->frames;
+    slot.frames = out_frames;
     slot.sample_rate = asset->sample_rate;
     snprintf(slot.name, sizeof(slot.name), "%s", item["name"] | "909");
     snprintf(slot.file_path, sizeof(slot.file_path), "%s", tr909_kit_path);
     slot.volume_q8 = (uint16_t)std::clamp<uint32_t>(item["volume"] | 256u, 64u, 384u);
+    if (pad == 3) {
+      slot.volume_q8 = (uint16_t)std::min<uint32_t>(448u, ((uint32_t)slot.volume_q8 * 112u + 50u) / 100u);
+    } else if (pad == 7) {
+      slot.volume_q8 = (uint16_t)std::max<uint32_t>(330u, ((uint32_t)slot.volume_q8 * 122u + 50u) / 100u);
+    } else if (pad == 8) {
+      slot.volume_q8 = 395u; // Deep 909 Kick: ~2.35x (+7.4 dB), 1-2 steps louder than OHH
+    }
     slot.pitch_q8 = (uint16_t)std::clamp<uint32_t>(item["pitch"] | 256u, 64u, 512u);
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
-    slot.end_frame = std::min<uint32_t>(item["end"] | slot.frames, slot.frames);
+    slot.end_frame = (pad == 8) ? slot.frames : std::min<uint32_t>(item["end"] | slot.frames, slot.frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = slot.frames; }
     slot.reverse = item["reverse"] | false;
     slot.hold_enabled = false;
@@ -40239,8 +40308,8 @@ static void load_tb303_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // Honor each .ktsynth file's original defaultGainQ8 cleanly (no extra runtime RMS boost).
-    slot.volume_q8 = layer.default_gain_q8;
+    // TB-303 volume balance: scale all 5 variants (all 11 pads) cleanly to 70% (0.70x)
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)layer.default_gain_q8 * 70u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
@@ -40310,8 +40379,8 @@ static void load_ep90s_bank_from_sd(void)
     slot.start_frame = std::min<uint32_t>(layer.start_frame, frames);
     slot.end_frame = std::min<uint32_t>(layer.end_frame, frames);
     if (slot.end_frame <= slot.start_frame) { slot.end_frame = frames; }
-    // Honor each .ktsynth file's native defaultGainQ8 cleanly (zero extra gain boost).
-    slot.volume_q8 = layer.default_gain_q8;
+    // TR-808 EP/Synth volume balance: scale all 4 variants (pads 0..7) cleanly to 70% (0.70x)
+    slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)layer.default_gain_q8 * 70u + 50u) / 100u);
     slot.pitch_q8 = 256u;
     slot.base_note = layer.root_note;
     slot.base_note_auto = false;
@@ -40390,8 +40459,8 @@ static void load_tr808_kit_from_sd(void)
         gain_mul = 3.20f;       // 808 Clap (untouched)
         soft_ceiling = 25000.0f;
       } else if (pad == 7 || pad == 3) {
-        gain_mul = 5.60f;       // 808 Closed / Open Hi-Hat: crisp sizzle above EP/90s
-        soft_ceiling = 27500.0f;
+        gain_mul = 7.40f;       // 808 Closed / Open Hi-Hat: boosted 150% (1.50x) crisp sizzle with clean soft-clip
+        soft_ceiling = 29500.0f;
       }
       const float inv_peak = 1.0f / (float)peak;
       const float drive = (8192.0f * gain_mul) / soft_ceiling;
@@ -40434,9 +40503,12 @@ static void load_tr808_kit_from_sd(void)
     snprintf(slot.file_path, sizeof(slot.file_path), "%s", tr808_kit_path);
     slot.volume_q8 = (uint16_t)std::clamp<uint32_t>(item["volume"] | 256u, 64u, 384u);
     if (pad == 8 && slot.volume_q8 < 400u) {
-      slot.volume_q8 = 400u; // Extra playback headroom for 808 Kick thump on small speaker
-    } else if ((pad == 7 || pad == 3) && slot.volume_q8 < 384u) {
-      slot.volume_q8 = 384u; // Extra playback headroom for crisp 808 CHH/OHH sizzle
+      slot.volume_q8 = 400u; // Extra playback headroom for 808 Kick
+    } else if (pad == 7 || pad == 3) {
+      slot.volume_q8 = 540u; // 808 HH boosted to 150% (1.50x) with clean headroom (trigger_tr808_pad ceiling 640)
+    } else if (pad == 4 || pad == 9 || pad == 11) {
+      // Scale 808 Snare/Clap & Cowbell cleanly to 70% (0.70x) of previous balanced levels
+      slot.volume_q8 = (uint16_t)std::max<uint32_t>(32u, ((uint32_t)slot.volume_q8 * 70u + 50u) / 100u);
     }
     slot.pitch_q8 = (uint16_t)std::clamp<uint32_t>(item["pitch"] | 256u, 64u, 512u);
     slot.start_frame = std::min<uint32_t>(item["start"] | 0u, slot.frames);
