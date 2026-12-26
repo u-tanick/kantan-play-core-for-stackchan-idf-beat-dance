@@ -1993,7 +1993,7 @@ struct voice_looper_state_t {
 static voice_looper_state_t voice_looper;
 static constexpr uint32_t voice_loop_clear_hold_ms = 550u;
 static constexpr uint16_t voice_loop_volume_q8 = 232u; // Tuned headroom alongside 303/808/909 + Baseline (< 24,576 limiter)
-static constexpr uint32_t voice_loop_max_sec = 10u;    // Hard ceiling ~10s (~640 KB @ 32 kHz mono PSRAM)
+static constexpr uint32_t voice_loop_max_sec = 5u;     // Hard ceiling 5s (1 bar + trim margin, ~136 KB @ 32 kHz mono PSRAM)
 
 static bool voice_loop_is_audible(void)
 {
@@ -7433,14 +7433,12 @@ static void draw_voice_recording_panel(M5Canvas& c)
   const int h = c.height();
   const uint32_t now = M5.millis();
   const uint32_t bar_ms = std::max<uint32_t>(750u, voice_looper.rec_bar_ms);
-  const uint32_t max_ms = std::min<uint32_t>(bar_ms * 4u, voice_loop_max_sec * 1000u);
   const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
   const uint32_t beat_ms = std::max<uint32_t>(180u, bar_ms / 4u);
   const uint32_t phase_in_bar = voice_loop_clock_phase_ms(now, bar_ms);
   const uint8_t cur_beat = (uint8_t)std::min<uint32_t>(3u, phase_in_bar / beat_ms);
-  const uint8_t cur_bar = (uint8_t)std::min<uint32_t>(4u, (elapsed_ms / bar_ms) + 1u);
 
-  // Prominent pulsing red REC canvas
+  // Prominent pulsing red 1-BAR REC canvas
   c.fillScreen(0x280608u);
   for (int y = 0; y < h; y += 8) {
     c.drawFastHLine(0, y, w, ((y / 8) & 1) ? 0x36080Au : 0x440C10u);
@@ -7455,8 +7453,7 @@ static void draw_voice_recording_panel(M5Canvas& c)
   c.drawString("VOICE REC", 24, 14);
 
   char badge[28];
-  snprintf(badge, sizeof(badge), "BAR %u/4  %s",
-           (unsigned)cur_bar,
+  snprintf(badge, sizeof(badge), "1 BAR  %s",
            voice_looper.using_internal_mic ? "MIC" : (voice_looper.muted_output ? "LINE" : "LIVE"));
   c.setTextDatum(m5gfx::textdatum_t::middle_right);
   c.setTextColor(0xFFE8B0u, 0xC81820u);
@@ -7483,32 +7480,29 @@ static void draw_voice_recording_panel(M5Canvas& c)
     c.drawString(num, bx + box_w / 2, box_y + box_h / 2);
   }
 
-  // Bar progress bar (1 / 2 / 4 bar markers)
+  // Single-bar progress bar (beats 1-2-3-4 -> auto-loop)
   const int prog_x = 14;
   const int prog_w = w - 28;
   const int prog_y = 78;
   const int prog_h = 12;
   c.fillRoundRect(prog_x, prog_y, prog_w, prog_h, 3, 0x1A0608u);
   const int fill_w = (int)std::min<uint64_t>((uint64_t)prog_w,
-    ((uint64_t)elapsed_ms * (uint64_t)prog_w) / std::max<uint32_t>(1u, max_ms));
+    ((uint64_t)elapsed_ms * (uint64_t)prog_w) / std::max<uint32_t>(1u, bar_ms));
   if (fill_w > 2) {
     c.fillRoundRect(prog_x, prog_y, fill_w, prog_h, 3, 0xFF5040u);
   }
   c.drawRoundRect(prog_x, prog_y, prog_w, prog_h, 3, 0xC06060u);
-  // 1-bar, 2-bar, 3-bar tick lines
-  for (uint32_t bar_tick = 1u; bar_tick <= 3u; ++bar_tick) {
-    const uint32_t t_ms = bar_tick * bar_ms;
-    if (t_ms < max_ms) {
-      const int tx = prog_x + (int)(((uint64_t)t_ms * (uint64_t)prog_w) / max_ms);
-      c.drawFastVLine(tx, prog_y + 1, prog_h - 2, 0xFFFFFFu);
-    }
+  // Quarter-note beat 2, 3, 4 tick lines
+  for (uint32_t beat_tick = 1u; beat_tick <= 3u; ++beat_tick) {
+    const int tx = prog_x + (int)((beat_tick * (uint32_t)prog_w) / 4u);
+    c.drawFastVLine(tx, prog_y + 1, prog_h - 2, 0xFFFFFFu);
   }
 
   // Bottom hint
   c.setTextSize(1);
   c.setTextDatum(m5gfx::textdatum_t::middle_center);
   c.setTextColor(0xFFD8D8u, 0x36080Au);
-  c.drawString("PRESS V-REC TO LOOP", w / 2, h - 10);
+  c.drawString("1-2-3-4 -> LOOP  (V-REC: STOP)", w / 2, h - 10);
 }
 
 static void draw_sample_move_panel(M5Canvas& c)
@@ -21305,7 +21299,8 @@ static void voice_loop_start_recording(void)
   if (recording_standby_active) { cancel_recording_standby(); }
 
   const uint32_t bar_ms = voice_loop_bar_ms();
-  const uint32_t max_dur_ms = std::min<uint32_t>(bar_ms * 4u, voice_loop_max_sec * 1000u);
+  // Exact 1-bar recording window + 65ms margin (20ms start trim + 25ms end trim + 8ms crossfade tail)
+  const uint32_t max_dur_ms = std::min<uint32_t>(bar_ms + 65u, voice_loop_max_sec * 1000u);
 
   // Stop existing voice loop playback cleanly during overwrite take (preserve old buffer until new take succeeds)
   {
@@ -21347,7 +21342,9 @@ static void voice_loop_start_recording(void)
 #endif
 
   const uint32_t cap_rate = use_external ? recording_external_sample_rate : recording_internal_sample_rate;
-  const uint32_t max_frames = (uint32_t)(((uint64_t)max_dur_ms * cap_rate) / 1000u) + recording_chunk_frames;
+  const uint32_t rec_target_frames = (uint32_t)(((uint64_t)max_dur_ms * cap_rate) / 1000u);
+  // Keep 3 extra 128ms chunks of headroom for M5.Mic's 2-slot ahead-of-wall-clock DMA queue
+  const uint32_t max_frames = rec_target_frames + recording_chunk_frames * 3u;
   const size_t cap_bytes = (size_t)max_frames * sizeof(int16_t);
 #if defined(M5UNIFIED_PC_BUILD)
   int16_t* cap_buf = (int16_t*)malloc(cap_bytes);
@@ -21420,10 +21417,10 @@ static void voice_loop_start_recording(void)
   voice_looper.capture_pcm = cap_buf;
   voice_looper.capture_capacity = max_frames;
   voice_looper.capture_frames = 0;
-  voice_looper.rec_max_frames = (uint32_t)(((uint64_t)max_dur_ms * cap_rate) / 1000u);
+  voice_looper.rec_max_frames = max_frames;
   voice_looper.rec_bar_ms = bar_ms;
   voice_looper.rec_start_ms = now;
-  voice_looper.rec_start_phase_ms = voice_loop_clock_phase_ms(now, bar_ms * 4u);
+  voice_looper.rec_start_phase_ms = voice_loop_clock_phase_ms(now, bar_ms);
   voice_looper.capture_started_msec = now;
   voice_looper.capture_clock_aligned = false;
   voice_looper.mic_queue_depth = 0;
@@ -21543,16 +21540,9 @@ static void voice_loop_finish_recording(bool abort_discard)
         cap_buf[i] = (int16_t)std::clamp<int32_t>((int32_t)lroundf(x), INT16_MIN, INT16_MAX);
       }
 
-      // 4. Auto-snap duration to nearest 1, 2, or 4 bars at current BPM (within max_sec ceiling)
-      const uint32_t raw_ms = (uint32_t)(((uint64_t)frames * 1000u) / cap_rate) + 45u;
-      if (raw_ms < (bar_ms * 3u) / 2u) {
-        snapped_bars = 1u;
-      } else if (raw_ms < bar_ms * 3u) {
-        snapped_bars = 2u;
-      } else {
-        snapped_bars = (bar_ms * 4u <= voice_loop_max_sec * 1000u) ? 4u : 2u;
-      }
-      snapped_loop_ms = bar_ms * snapped_bars;
+      // 4. Exact 1-bar snap (1-2-3-4 full cycle, 1:1 locked to the 16-step beat grid)
+      snapped_bars = 1u;
+      snapped_loop_ms = bar_ms;
       target_frames = (uint32_t)(((uint64_t)snapped_loop_ms * cap_rate + 500u) / 1000u);
       if (target_frames < 256u) { target_frames = 256u; }
 
@@ -21714,26 +21704,24 @@ static void service_voice_looper(uint32_t now)
     voice_loop_clear(true);
   }
 
-  // 3. Active recording servicing (queue feeding, 4-bar auto-finalize, live beat visual + LED pulse)
+  // 3. Active recording servicing (queue feeding, exact 1-bar auto-finalize, live beat visual + LED pulse)
   if (voice_looper.recording) {
     if (menu_visible || edit_pad >= 0) {
       voice_loop_finish_recording(true);
       return;
     }
+    const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
+    const uint32_t auto_stop_ms = std::min<uint32_t>(voice_looper.rec_bar_ms + 45u, voice_loop_max_sec * 1000u);
     if (voice_looper.using_internal_mic) {
       voice_loop_feed_mic_queue();
-      const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
-      const uint32_t max_ms = std::min<uint32_t>(voice_looper.rec_bar_ms * 4u, voice_loop_max_sec * 1000u);
-      if (voice_looper.capture_frames >= voice_looper.rec_max_frames || elapsed_ms >= max_ms) {
+      if (voice_looper.capture_frames >= voice_looper.rec_max_frames || elapsed_ms >= auto_stop_ms) {
         voice_loop_finish_recording(false);
         return;
       }
     } else {
       voice_looper.capture_frames = sampler_audio_t::recordingFrames();
-      const uint32_t elapsed_ms = now - voice_looper.rec_start_ms;
-      const uint32_t max_ms = std::min<uint32_t>(voice_looper.rec_bar_ms * 4u, voice_loop_max_sec * 1000u);
       if (voice_looper.capture_frames >= voice_looper.rec_max_frames
-       || sampler_audio_t::recordingOverflowed() || elapsed_ms >= max_ms) {
+       || sampler_audio_t::recordingOverflowed() || elapsed_ms >= auto_stop_ms) {
         voice_loop_finish_recording(false);
         return;
       }
