@@ -428,6 +428,48 @@ struct master_half_t {
 static master_half_t master_half;
 static constexpr uint16_t half_wrap_crossfade_frames = 64u;
 
+enum class master_double_state_t : uint8_t { idle, active, releasing };
+struct master_double_t {
+  volatile bool requested = false;
+  volatile uint32_t requested_cycle_frames = output_sample_rate / 2u;
+  uint32_t cycle_frames = output_sample_rate / 2u;
+  uint32_t out_pos = 0;
+  int64_t read_fp = 0;
+  uint16_t fade_frames = 0;
+  master_double_state_t state = master_double_state_t::idle;
+};
+static master_double_t master_double;
+
+enum class master_riser_state_t : uint8_t { idle, active, releasing };
+struct master_riser_t {
+  volatile bool requested = false;
+  volatile uint32_t requested_ramp_frames = output_sample_rate * 3800u / 1000u;
+  uint32_t ramp_frames = output_sample_rate * 3800u / 1000u;
+  uint32_t elapsed_frames = 0;
+  uint32_t grain_phase = 0;
+  int64_t read_a_fp = 0;
+  int64_t read_b_fp = 0;
+  int32_t hp_lp_l = 0;
+  int32_t hp_lp_r = 0;
+  uint16_t fade_frames = 0;
+  master_riser_state_t state = master_riser_state_t::idle;
+};
+static master_riser_t master_riser;
+static constexpr uint32_t riser_grain_frames = 3072u; // 64 ms overlapping dual-head grain
+
+struct master_jet_t {
+  volatile bool requested = false;
+  int16_t* pcm = nullptr; // 512 stereo int16 frames (2 KB in PSRAM, 0 internal DRAM)
+  uint32_t write_idx = 0;
+  uint32_t lfo_phase = 0;
+  uint16_t wet_q15 = 0;
+  bool was_idle = true;
+};
+static master_jet_t master_jet;
+static constexpr uint32_t jet_buf_frames = 512u;
+static constexpr uint32_t jet_buf_mask = jet_buf_frames - 1u;
+static constexpr uint32_t jet_lfo_period_frames = 120000u; // 0.40 Hz classic jet whoosh
+
 struct recorder_t {
   volatile bool active = false;
   volatile bool overflow = false;
@@ -1076,6 +1118,8 @@ void sampler_audio_t::setTapeStop(bool active)
     master_repeat.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1110,6 +1154,8 @@ void sampler_audio_t::setDeckBufferEnabled(bool enabled)
     tape_stop.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1125,6 +1171,8 @@ void sampler_audio_t::setMasterScratch(bool active)
     master_repeat.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1168,6 +1216,8 @@ void sampler_audio_t::setMasterRepeat(bool active, uint32_t lookback_frames)
     master_scratch.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1198,6 +1248,8 @@ void sampler_audio_t::setMasterDelay(bool active)
     master_repeat.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
   }
 }
 
@@ -1213,6 +1265,8 @@ void sampler_audio_t::setMasterDelayFreeze(bool active)
     master_repeat.requested = false;
     master_spinback.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
   }
 }
 
@@ -1230,6 +1284,8 @@ void sampler_audio_t::setMasterSpinback(bool active)
     master_scratch.requested = false;
     master_repeat.requested = false;
     master_half.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1256,6 +1312,8 @@ void sampler_audio_t::setMasterHalfSpeed(bool active)
     master_scratch.requested = false;
     master_repeat.requested = false;
     master_spinback.requested = false;
+    master_double.requested = false;
+    master_riser.requested = false;
     master_delay.requested = false;
     master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
@@ -1265,6 +1323,72 @@ void sampler_audio_t::setMasterHalfSpeed(bool active)
 bool sampler_audio_t::masterHalfSpeedAvailable(void)
 {
   return tape_stop.pcm != nullptr;
+}
+
+void sampler_audio_t::setMasterDoubleSpeedCycleFrames(uint32_t cycle_frames)
+{
+  master_double.requested_cycle_frames = std::clamp<uint32_t>(
+    cycle_frames, output_sample_rate / 4u, 44000u);
+}
+
+void sampler_audio_t::setMasterDoubleSpeed(bool active)
+{
+  master_double.requested = active && tape_stop.pcm != nullptr
+                          && deck_buffer.enabled;
+  if (master_double.requested) {
+    tape_stop.requested = false;
+    master_scratch.requested = false;
+    master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
+    master_riser.requested = false;
+    master_delay.requested = false;
+    master_delay.freeze_requested = false;
+    master_delay.cancel_pending = true;
+  }
+}
+
+bool sampler_audio_t::masterDoubleSpeedAvailable(void)
+{
+  return tape_stop.pcm != nullptr;
+}
+
+void sampler_audio_t::setMasterRiserDurationMs(uint32_t duration_ms)
+{
+  duration_ms = std::clamp<uint32_t>(duration_ms, 1200u, 6000u);
+  master_riser.requested_ramp_frames = (uint32_t)(((uint64_t)output_sample_rate * duration_ms) / 1000u);
+}
+
+void sampler_audio_t::setMasterRiser(bool active)
+{
+  master_riser.requested = active && tape_stop.pcm != nullptr
+                         && deck_buffer.enabled;
+  if (master_riser.requested) {
+    tape_stop.requested = false;
+    master_scratch.requested = false;
+    master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
+    master_double.requested = false;
+    master_delay.requested = false;
+    master_delay.freeze_requested = false;
+    master_delay.cancel_pending = true;
+  }
+}
+
+bool sampler_audio_t::masterRiserAvailable(void)
+{
+  return tape_stop.pcm != nullptr;
+}
+
+void sampler_audio_t::setMasterJet(bool active)
+{
+  master_jet.requested = active && master_jet.pcm != nullptr;
+}
+
+bool sampler_audio_t::masterJetAvailable(void)
+{
+  return master_jet.pcm != nullptr;
 }
 
 bool sampler_audio_t::startRecording(int16_t* buffer, uint32_t capacity_frames, uint32_t initial_frames)
@@ -1714,6 +1838,8 @@ static inline void reset_deck_history_if_pending(void)
   master_spinback.state = master_spinback_state_t::idle;
   master_spinback.window_locked = false;
   master_half.state = master_half_state_t::idle;
+  master_double.state = master_double_state_t::idle;
+  master_riser.state = master_riser_state_t::idle;
   deck_buffer.reset_pending = false;
 }
 
@@ -2297,6 +2423,170 @@ static inline void process_master_half(int64_t& l, int64_t& r)
   }
 }
 
+static inline void process_master_double(int64_t& l, int64_t& r)
+{
+  if (tape_stop.pcm == nullptr || tape_stop.capacity == 0) { return; }
+  if (master_double.requested && (master_double.state == master_double_state_t::idle
+                               || master_double.state == master_double_state_t::releasing)) {
+    const uint32_t req_cycle = master_double.requested_cycle_frames;
+    master_double.cycle_frames = std::clamp<uint32_t>(
+      req_cycle, output_sample_rate / 4u, 44000u);
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    master_double.read_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
+    master_double.out_pos = 0;
+    master_double.fade_frames = 0;
+    master_double.state = master_double_state_t::active;
+  } else if (!master_double.requested && master_double.state == master_double_state_t::active) {
+    master_double.fade_frames = 0;
+    master_double.state = master_double_state_t::releasing;
+  }
+
+  if (master_double.state == master_double_state_t::idle) { return; }
+
+  int64_t wet_l = l;
+  int64_t wet_r = r;
+  if (!read_deck_frame(master_double.read_fp, wet_l, wet_r)) {
+    master_double.state = master_double_state_t::idle;
+    return;
+  }
+
+  // Smoothly crossfade toward next cycle start right before beat-locked cycle wrap
+  if (master_double.state == master_double_state_t::active
+   && master_double.out_pos + half_wrap_crossfade_frames >= master_double.cycle_frames) {
+    const uint32_t pos = master_double.out_pos - (master_double.cycle_frames - half_wrap_crossfade_frames);
+    const uint32_t next_q15 = (pos * 32768u) / half_wrap_crossfade_frames;
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    int64_t next_l = l;
+    int64_t next_r = r;
+    if (read_deck_frame(((int64_t)(deck_buffer.write_frames - 1u - back)) << 16, next_l, next_r)) {
+      wet_l = ((wet_l * (32768u - next_q15)) + (next_l * next_q15)) >> 15;
+      wet_r = ((wet_r * (32768u - next_q15)) + (next_r * next_q15)) >> 15;
+    }
+  }
+
+  uint32_t wet_q15 = 32768u;
+  if (master_double.state == master_double_state_t::active
+   && master_double.fade_frames < deck_crossfade_frames) {
+    wet_q15 = ((uint32_t)master_double.fade_frames++ * 32768u) / deck_crossfade_frames;
+  } else if (master_double.state == master_double_state_t::releasing) {
+    const uint32_t progress = std::min<uint32_t>(master_double.fade_frames++, deck_crossfade_frames);
+    wet_q15 = 32768u - (progress * 32768u) / deck_crossfade_frames;
+    if (progress >= deck_crossfade_frames) {
+      master_double.state = master_double_state_t::idle;
+      wet_q15 = 0;
+    }
+  }
+
+  l = ((l * (32768u - wet_q15)) + (wet_l * wet_q15)) >> 15;
+  r = ((r * (32768u - wet_q15)) + (wet_r * wet_q15)) >> 15;
+
+  // Exact 2.00x double-speed (+1 octave) while live dry transport advances untouched underneath
+  master_double.read_fp += 131072ll;
+  if (++master_double.out_pos >= master_double.cycle_frames) {
+    master_double.out_pos = 0;
+    const uint32_t req_cycle = master_double.requested_cycle_frames;
+    master_double.cycle_frames = std::clamp<uint32_t>(
+      req_cycle, output_sample_rate / 4u, 44000u);
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    master_double.read_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
+  }
+}
+
+static inline void process_master_riser(int64_t& l, int64_t& r)
+{
+  if (tape_stop.pcm == nullptr || tape_stop.capacity == 0) { return; }
+  if (master_riser.requested && (master_riser.state == master_riser_state_t::idle
+                              || master_riser.state == master_riser_state_t::releasing)) {
+    const uint32_t req_ramp = master_riser.requested_ramp_frames;
+    master_riser.ramp_frames = std::clamp<uint32_t>(
+      req_ramp, output_sample_rate, output_sample_rate * 6u);
+    master_riser.elapsed_frames = 0;
+    master_riser.grain_phase = 0;
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(riser_grain_frames, avail);
+    const int64_t start_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
+    master_riser.read_a_fp = start_fp;
+    master_riser.read_b_fp = start_fp;
+    master_riser.hp_lp_l = saturate32(l);
+    master_riser.hp_lp_r = saturate32(r);
+    master_riser.fade_frames = 0;
+    master_riser.state = master_riser_state_t::active;
+  } else if (!master_riser.requested && master_riser.state == master_riser_state_t::active) {
+    master_riser.fade_frames = 0;
+    master_riser.state = master_riser_state_t::releasing;
+  }
+
+  if (master_riser.state == master_riser_state_t::idle) { return; }
+
+  // Smooth ramp progress t in [0, 65536]: playback pitch rises from 1.00x (65536) -> 1.85x (121242)
+  const uint32_t elapsed = std::min<uint32_t>(master_riser.elapsed_frames, master_riser.ramp_frames);
+  if (master_riser.state == master_riser_state_t::active && master_riser.elapsed_frames < master_riser.ramp_frames) {
+    ++master_riser.elapsed_frames;
+  }
+  const uint32_t t_q16 = (uint32_t)(((uint64_t)elapsed << 16) / std::max<uint32_t>(1u, master_riser.ramp_frames));
+  const uint32_t rate_q16 = 65536u + (uint32_t)(((uint64_t)55706u * t_q16) >> 16);
+
+  // Dual overlapping 64ms triangle-windowed grains (180 deg apart -> click-free continuous pitch rise)
+  constexpr uint32_t half_grain = riser_grain_frames / 2u;
+  const uint32_t ph_a = master_riser.grain_phase;
+  const uint32_t ph_b = (ph_a + half_grain) % riser_grain_frames;
+  if (ph_a == 0) {
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(riser_grain_frames, avail);
+    master_riser.read_a_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
+  }
+  if (ph_b == 0) {
+    const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
+    const uint32_t back = std::min<uint32_t>(riser_grain_frames, avail);
+    master_riser.read_b_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
+  }
+
+  int64_t a_l = l, a_r = r, b_l = l, b_r = r;
+  read_deck_frame(master_riser.read_a_fp, a_l, a_r);
+  read_deck_frame(master_riser.read_b_fp, b_l, b_r);
+  const uint32_t tri_a = (ph_a < half_grain) ? ph_a : (riser_grain_frames - ph_a);
+  const uint32_t w_a_q15 = (tri_a * 32768u) / half_grain;
+  const uint32_t w_b_q15 = 32768u - w_a_q15;
+
+  int64_t wet_l = ((a_l * (int64_t)w_a_q15) + (b_l * (int64_t)w_b_q15)) >> 15;
+  int64_t wet_r = ((a_r * (int64_t)w_a_q15) + (b_r * (int64_t)w_b_q15)) >> 15;
+
+  // Subtle resonant HPF tension lift as pitch rises (independent of FIL pad!)
+  const int32_t wl32 = saturate32(wet_l);
+  const int32_t wr32 = saturate32(wet_r);
+  const int hp_shift = 5 - (int)((t_q16 * 3u) >> 16); // cutoff sweeps gently upward
+  master_riser.hp_lp_l = saturate32((int64_t)master_riser.hp_lp_l + (((int64_t)wl32 - master_riser.hp_lp_l) >> hp_shift));
+  master_riser.hp_lp_r = saturate32((int64_t)master_riser.hp_lp_r + (((int64_t)wr32 - master_riser.hp_lp_r) >> hp_shift));
+  const int64_t hp_l = (int64_t)wl32 - master_riser.hp_lp_l;
+  const int64_t hp_r = (int64_t)wr32 - master_riser.hp_lp_r;
+  const uint32_t hp_mix_q15 = (uint32_t)(((uint64_t)t_q16 * 21299u) >> 16); // 0% -> 65% sparkly HPF lift
+  wet_l = ((wet_l * (32768u - hp_mix_q15)) + ((hp_l * 39321ll) >> 15) * (int64_t)hp_mix_q15) >> 15;
+  wet_r = ((wet_r * (32768u - hp_mix_q15)) + ((hp_r * 39321ll) >> 15) * (int64_t)hp_mix_q15) >> 15;
+
+  uint32_t wet_q15 = 32768u;
+  if (master_riser.state == master_riser_state_t::active
+   && master_riser.fade_frames < deck_crossfade_frames) {
+    wet_q15 = ((uint32_t)master_riser.fade_frames++ * 32768u) / deck_crossfade_frames;
+  } else if (master_riser.state == master_riser_state_t::releasing) {
+    const uint32_t progress = std::min<uint32_t>(master_riser.fade_frames++, deck_crossfade_frames);
+    wet_q15 = 32768u - (progress * 32768u) / deck_crossfade_frames;
+    if (progress >= deck_crossfade_frames) {
+      master_riser.state = master_riser_state_t::idle;
+      wet_q15 = 0;
+    }
+  }
+
+  l = ((l * (32768u - wet_q15)) + (wet_l * wet_q15)) >> 15;
+  r = ((r * (32768u - wet_q15)) + (wet_r * wet_q15)) >> 15;
+
+  master_riser.read_a_fp += (int64_t)rate_q16;
+  master_riser.read_b_fp += (int64_t)rate_q16;
+  if (++master_riser.grain_phase >= riser_grain_frames) { master_riser.grain_phase = 0; }
+}
+
 static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed = false)
 {
   if (writer_consumed) { return; }
@@ -2306,6 +2596,8 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
     master_repeat.state = master_repeat_state_t::idle;
     master_spinback.state = master_spinback_state_t::idle;
     master_half.state = master_half_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
     process_tape_stop(l, r);
     return;
   }
@@ -2314,7 +2606,29 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
     master_scratch.state = master_scratch_state_t::idle;
     master_repeat.state = master_repeat_state_t::idle;
     master_half.state = master_half_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
     process_master_spinback(l, r);
+    return;
+  }
+  if (master_riser.requested) {
+    tape_stop.state = tape_stop_state_t::idle;
+    master_scratch.state = master_scratch_state_t::idle;
+    master_repeat.state = master_repeat_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    master_half.state = master_half_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    process_master_riser(l, r);
+    return;
+  }
+  if (master_double.requested) {
+    tape_stop.state = tape_stop_state_t::idle;
+    master_scratch.state = master_scratch_state_t::idle;
+    master_repeat.state = master_repeat_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    master_half.state = master_half_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
+    process_master_double(l, r);
     return;
   }
   if (master_half.requested) {
@@ -2322,6 +2636,8 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
     master_scratch.state = master_scratch_state_t::idle;
     master_repeat.state = master_repeat_state_t::idle;
     master_spinback.state = master_spinback_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
     process_master_half(l, r);
     return;
   }
@@ -2330,6 +2646,8 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
     master_repeat.state = master_repeat_state_t::idle;
     master_spinback.state = master_spinback_state_t::idle;
     master_half.state = master_half_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
     process_master_scratch(l, r);
     return;
   }
@@ -2338,7 +2656,17 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
     master_scratch.state = master_scratch_state_t::idle;
     master_spinback.state = master_spinback_state_t::idle;
     master_half.state = master_half_state_t::idle;
+    master_double.state = master_double_state_t::idle;
+    master_riser.state = master_riser_state_t::idle;
     process_master_repeat(l, r);
+    return;
+  }
+  if (master_riser.state != master_riser_state_t::idle) {
+    process_master_riser(l, r);
+    return;
+  }
+  if (master_double.state != master_double_state_t::idle) {
+    process_master_double(l, r);
     return;
   }
   if (master_half.state != master_half_state_t::idle) {
@@ -2454,19 +2782,80 @@ static inline void process_master_fx(int64_t& l, int64_t& r)
   if (fx[audio_fx_crusher].active) {
     const uint8_t amount = (uint8_t)std::clamp<int>(fx[audio_fx_crusher].param, 0, 100);
     if (amount != 0) {
-      const uint8_t hold_frames = (uint8_t)(1 + (amount * 15u) / 100u);
+      // Punchy retro bitcrush + sample-rate decimation:
+      // At amount=84: hold_frames=16 (3.0 kHz aliasing) + 1.5x pre-drive + 10-bit mid-tread crunch (~5-bit grit)
+      const uint8_t hold_frames = (uint8_t)(1u + (amount * 18u) / 100u);
       if (crusher_hold_remaining == 0) {
-        const uint8_t removed_bits = (uint8_t)((amount * 12u) / 100u);
-        const int32_t mask = removed_bits == 0 ? -1 : ~((1 << removed_bits) - 1);
-        const int32_t pcm_l = saturate32(l) >> 16;
-        const int32_t pcm_r = saturate32(r) >> 16;
-        crusher_hold_l = saturate32((int64_t)(pcm_l & mask) * 65536ll);
-        crusher_hold_r = saturate32((int64_t)(pcm_r & mask) * 65536ll);
+        const uint8_t removed_bits = (uint8_t)std::min<uint32_t>(12u, (amount * 13u) / 100u);
+        const int32_t step = removed_bits == 0 ? 1 : (1 << removed_bits);
+        const int32_t half = step >> 1;
+        const int32_t mask = ~(step - 1);
+        const int32_t raw_l = saturate32(l) >> 16;
+        const int32_t raw_r = saturate32(r) >> 16;
+        const int32_t drv_l = std::clamp<int32_t>((raw_l * 3) >> 1, -32767, 32767);
+        const int32_t drv_r = std::clamp<int32_t>((raw_r * 3) >> 1, -32767, 32767);
+        const int32_t q_l = (drv_l + half) & mask;
+        const int32_t q_r = (drv_r + half) & mask;
+        crusher_hold_l = saturate32(((int64_t)q_l * 3ll / 4ll) * 65536ll);
+        crusher_hold_r = saturate32(((int64_t)q_r * 3ll / 4ll) * 65536ll);
         crusher_hold_remaining = hold_frames;
       }
       l = crusher_hold_l;
       r = crusher_hold_r;
       --crusher_hold_remaining;
+    }
+  }
+
+  // Classic DJ Jet-Plane Flanger (0.4ms..5.5ms swept by 0.40 Hz smooth LFO, 70% metallic feedback)
+  if (master_jet.pcm != nullptr && (master_jet.requested || master_jet.wet_q15 > 0u)) {
+    if (master_jet.requested) {
+      if (master_jet.was_idle) {
+        memset(master_jet.pcm, 0, jet_buf_frames * 2u * sizeof(int16_t));
+        master_jet.write_idx = 0;
+        master_jet.lfo_phase = 0;
+        master_jet.was_idle = false;
+      }
+      master_jet.wet_q15 = (uint16_t)std::min<uint32_t>(32768u, (uint32_t)master_jet.wet_q15 + 68u);
+    } else {
+      master_jet.wet_q15 = master_jet.wet_q15 > 68u ? (uint16_t)(master_jet.wet_q15 - 68u) : 0u;
+      if (master_jet.wet_q15 == 0u) { master_jet.was_idle = true; }
+    }
+    if (master_jet.wet_q15 > 0u) {
+      constexpr uint32_t half_per = jet_lfo_period_frames / 2u;
+      const uint32_t ph = master_jet.lfo_phase;
+      const uint32_t tri = (ph < half_per)
+        ? (uint32_t)(((uint64_t)ph << 16) / half_per)
+        : (uint32_t)(((uint64_t)(jet_lfo_period_frames - ph) << 16) / half_per);
+      // Smoothstep S-curve -> squared for rich metallic jet comb-sweep (0.40 ms .. 5.50 ms)
+      const uint32_t s = (uint32_t)((((uint64_t)tri * tri) >> 16) * (196608u - 2u * tri) >> 16);
+      const uint32_t sq = (uint32_t)(((uint64_t)s * s) >> 16);
+      const uint32_t delay_fp = (19u << 16) + (uint32_t)(((uint64_t)245u * sq)); // 19..264 frames
+      const uint32_t d_int = delay_fp >> 16;
+      const uint32_t d_frac = delay_fp & 0xFFFFu;
+      const uint32_t wi = master_jet.write_idx;
+      const uint32_t idx0 = (wi - d_int) & jet_buf_mask;
+      const uint32_t idx1 = (idx0 - 1u) & jet_buf_mask;
+      const int32_t dl0 = (int32_t)master_jet.pcm[idx0 * 2u];
+      const int32_t dr0 = (int32_t)master_jet.pcm[idx0 * 2u + 1u];
+      const int32_t dl1 = (int32_t)master_jet.pcm[idx1 * 2u];
+      const int32_t dr1 = (int32_t)master_jet.pcm[idx1 * 2u + 1u];
+      const int32_t del_l = dl0 + (int32_t)((((int64_t)dl1 - dl0) * d_frac) >> 16);
+      const int32_t del_r = dr0 + (int32_t)((((int64_t)dr1 - dr0) * d_frac) >> 16);
+      const int32_t in_l = saturate32(l) >> 16;
+      const int32_t in_r = saturate32(r) >> 16;
+      // 70% strong metallic feedback (clamped safely inside int16)
+      const int32_t fb_l = std::clamp<int32_t>(in_l + (int32_t)(((int64_t)del_l * 22938ll) >> 15), -28000, 28000);
+      const int32_t fb_r = std::clamp<int32_t>(in_r + (int32_t)(((int64_t)del_r * 22938ll) >> 15), -28000, 28000);
+      master_jet.pcm[wi * 2u] = (int16_t)fb_l;
+      master_jet.pcm[wi * 2u + 1u] = (int16_t)fb_r;
+      master_jet.write_idx = (wi + 1u) & jet_buf_mask;
+      if (++master_jet.lfo_phase >= jet_lfo_period_frames) { master_jet.lfo_phase = 0; }
+      // Wet flanged output (82% delayed tap mixed into dry, balanced by 0.78x)
+      const int64_t wet_l = ((((int64_t)in_l << 16) + ((((int64_t)del_l << 16) * 26870ll) >> 15)) * 25559ll) >> 15;
+      const int64_t wet_r = ((((int64_t)in_r << 16) + ((((int64_t)del_r << 16) * 26870ll) >> 15)) * 25559ll) >> 15;
+      const uint32_t wq = master_jet.wet_q15;
+      l = ((l * (int64_t)(32768u - wq)) + (wet_l * (int64_t)wq)) >> 15;
+      r = ((r * (int64_t)(32768u - wq)) + (wet_r * (int64_t)wq)) >> 15;
     }
   }
 }
@@ -2688,6 +3077,15 @@ bool sampler_audio_t::start(void)
     tape_stop.pcm = (int16_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
 #endif
     if (tape_stop.pcm != nullptr) { tape_stop.capacity = tape_stop_buffer_frames; }
+  }
+  if (master_jet.pcm == nullptr) {
+    const size_t jet_bytes = (size_t)jet_buf_frames * 2u * sizeof(int16_t);
+#if defined(M5UNIFIED_PC_BUILD)
+    master_jet.pcm = (int16_t*)malloc(jet_bytes);
+#else
+    master_jet.pcm = (int16_t*)heap_caps_malloc(jet_bytes, MALLOC_CAP_SPIRAM);
+#endif
+    if (master_jet.pcm != nullptr) { memset(master_jet.pcm, 0, jet_bytes); }
   }
 
 #if defined (M5UNIFIED_PC_BUILD)

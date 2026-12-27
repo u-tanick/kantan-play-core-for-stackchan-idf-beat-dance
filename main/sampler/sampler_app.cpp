@@ -2359,13 +2359,13 @@ static constexpr uint8_t fx_crusher_index = 3;
 static constexpr uint8_t fx_repeat_index = 4;
 static constexpr uint8_t fx_delay_index = 5;
 static constexpr uint8_t fx_tape_stop_index = 6;
-static constexpr uint8_t fx_hpf_index = 7;
-static constexpr uint8_t fx_echo_freeze_index = 8;
-static constexpr uint8_t fx_spinback_index = 9;
+static constexpr uint8_t fx_riser_index = 7;
+static constexpr uint8_t fx_jet_index = 8;
+static constexpr uint8_t fx_double_speed_index = 9;
 static constexpr uint8_t fx_half_speed_index = 10;
 static uint8_t fx_selected = fx_filter_index;
 // Musical presets for 1-button EFCT DJ board (zero numeric clutter).
-static int8_t fx_param[fx_param_count] = { 0, -28, 55, 58, 0, 1 };
+static int8_t fx_param[fx_param_count] = { 0, -28, 55, 84, 0, 1 };
 static bool fx_touch_screen_pressed = false;
 static uint8_t fx_target_mask = sampler_audio_t::fx_target_all;
 static uint8_t fx_target_pending_mask = 0;
@@ -2430,9 +2430,9 @@ static int8_t fx_index_for_pad_number(uint8_t number)
   if (number == 6) { return fx_gater_index; }
   if (number == 7) { return fx_crusher_index; }
   if (number == 8) { return fx_delay_index; }
-  if (number == 9) { return fx_hpf_index; }
-  if (number == 10) { return fx_echo_freeze_index; }
-  if (number == 11) { return fx_spinback_index; }
+  if (number == 9) { return fx_riser_index; }
+  if (number == 10) { return fx_jet_index; }
+  if (number == 11) { return fx_double_speed_index; }
   if (number == 12) { return fx_half_speed_index; }
   return -1;
 }
@@ -5172,20 +5172,38 @@ static bool play_sample_sustain_voice(int pad, bool auto_release)
   return started;
 }
 
+static bool efct_rep_active(void)
+{
+  return (fx_active_mask & 0x0F00u) != 0;
+}
+
+static int8_t efct_stackchan_speed_mode(void)
+{
+  if (current_mode != sampler_mode_t::mode_fx || efct_rep_active()) { return 0; }
+  if ((fx_active_mask & (1u << 3)) != 0) { return -1; } // P3: HALF 0.5x
+  if ((fx_active_mask & (1u << 2)) != 0) { return +1; } // P2: DOUBLE 2.0x
+  return 0;
+}
+
 static uint16_t beat_dance_bpm_x10(void)
 {
-  uint16_t base = 1200u;
+  uint32_t res = 1200u;
   if (beat_tempo_bpm_x2 > 0) {
-    base = (uint16_t)(beat_tempo_bpm_x2 * 5u);
+    res = (uint32_t)(beat_tempo_bpm_x2 * 5u);
   } else if (loop_length_fixed && loop_length_msec > 0) {
-    base = (uint16_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
+    res = (uint32_t)(infer_pattern_bpm_x2(loop_length_msec) * 5u);
   }
   const uint16_t spd = master_speed_current_q8;
   if (spd != 256u) {
-    const uint32_t scaled = ((uint32_t)base * spd + 128u) >> 8;
-    return (uint16_t)std::clamp<uint32_t>(scaled, 400u, 2400u);
+    res = std::clamp<uint32_t>((res * spd + 128u) >> 8, 400u, 2400u);
   }
-  return base;
+  const int8_t sm = efct_stackchan_speed_mode();
+  if (sm < 0) {
+    res = std::clamp<uint32_t>((res + 1u) / 2u, 400u, 2400u);
+  } else if (sm > 0) {
+    res = std::clamp<uint32_t>(res * 2u, 400u, 2400u);
+  }
+  return (uint16_t)res;
 }
 
 static uint8_t beat_dance_key_mood(void)
@@ -7209,17 +7227,23 @@ static void draw_fx_panel(void)
 
   // Lower Live DJ Status: Glowing chips of ALL active / stacked FX (zero confusing numbers!)
   if (fx_active_mask != 0) {
-    struct fx_chip_t { const char* label; uint32_t color; };
+    struct fx_chip_t { const char* label; uint32_t color; bool paused; };
     fx_chip_t chips[6];
     uint8_t count = 0;
+    const bool rep_on = efct_rep_active();
     static constexpr const char* chip_names[12] = {
-      "HPF", "ECHO FRZ", "SPINBACK", "HALF 0.5x",
+      "RISE", "JET", "DOUBLE", "HALF",
       "FIL", "GATE", "CRUSH", "DLY",
       "REP 4", "REP 2", "REP 1", "REP 0.5"
     };
-    for (uint8_t p = 0; p < 12 && count < 6; ++p) {
+    // Show active REP first when REP temporarily suspends other FX
+    for (uint8_t p = 8; p < 12 && count < 6; ++p) {
       if ((fx_active_mask & (1u << p)) == 0) { continue; }
-      chips[count++] = { chip_names[p], efct_pad_accent_color(pad_display_number(p)) };
+      chips[count++] = { chip_names[p], efct_pad_accent_color(pad_display_number(p)), false };
+    }
+    for (uint8_t p = 0; p < 8 && count < 6; ++p) {
+      if ((fx_active_mask & (1u << p)) == 0) { continue; }
+      chips[count++] = { chip_names[p], efct_pad_accent_color(pad_display_number(p)), rep_on };
     }
     const int gap = 6;
     const int chip_h = 28;
@@ -7231,8 +7255,14 @@ static void draw_fx_panel(void)
     c.setTextSize(1);
     c.setTextDatum(m5gfx::textdatum_t::middle_center);
     for (uint8_t i = 0; i < count; ++i) {
-      c.fillRoundRect(cx, chip_y, chip_w, chip_h, 5, chips[i].color);
-      c.setTextColor(0x08080Cu, chips[i].color);
+      if (chips[i].paused) {
+        c.fillRoundRect(cx, chip_y, chip_w, chip_h, 5, 0x20182Cu);
+        c.drawRoundRect(cx, chip_y, chip_w, chip_h, 5, chips[i].color);
+        c.setTextColor(chips[i].color, 0x20182Cu);
+      } else {
+        c.fillRoundRect(cx, chip_y, chip_w, chip_h, 5, chips[i].color);
+        c.setTextColor(0x08080Cu, chips[i].color);
+      }
       c.drawString(chips[i].label, cx + chip_w / 2, chip_y + chip_h / 2);
       cx += chip_w + gap;
     }
@@ -9586,9 +9616,9 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     case 6:  line1 = "GATE"; break;
     case 7:  line1 = "CRUSH"; break;
     case 8:  line1 = "DLY";  break;
-    case 9:  line1 = "HPF";  break;
-    case 10: line1 = "ECHO"; line2 = "FRZ";  break;
-    case 11: line1 = "SPIN"; line2 = "BACK"; break;
+    case 9:  line1 = "RISE"; break;
+    case 10: line1 = "JET";  break;
+    case 11: line1 = "DBL";  line2 = "2.0x"; break;
     case 12: line1 = "HALF"; line2 = "0.5x"; break;
     default: break;
     }
@@ -33655,15 +33685,23 @@ static void set_mode(sampler_mode_t mode) {
     }
     loop_repeat_set_active(false);
     sampler_audio_t::setMasterDelay(false);
+    sampler_audio_t::setMasterJet(false);
+    sampler_audio_t::setMasterRiser(false);
+    sampler_audio_t::setMasterDoubleSpeed(false);
     sampler_audio_t::setMasterSpinback(false);
     sampler_audio_t::setMasterHalfSpeed(false);
     reset_master_scratch_control(true);
     sampler_audio_t::setTapeStop(false);
+    const int8_t prev_sm = efct_stackchan_speed_mode();
     fx_active_mask = 0;
     fx_pad_active = -1;
     fx_touch_screen_pressed = false;
     fx_fn3_held = false;
     fx_fn3_long_fired = false;
+    if (prev_sm != 0) {
+      espnow::enqueueTick(beat_dance_step_phase(M5.millis()), beat_dance_bpm_x10(),
+                          beat_dance_key_mood(), beat_dance_flags(false));
+    }
     if (mixer_active) { cancel_mixer_gestures(); }
     mixer_active = false;
     if (transient_fx_surface) {
@@ -33720,16 +33758,23 @@ static uint32_t fx_delay_frames(uint8_t grids)
     ((uint64_t)sampler_audio_t::sample_rate * duration_ms) / 1000u);
 }
 
-static bool efct_is_filter_pad(int pad)
+static bool efct_is_rep_pad(int pad)
 {
   const uint8_t n = pad_display_number((uint8_t)pad);
-  return n == 5u || n == 9u; // FIL (P4) or HPF (P0)
+  return n >= 1u && n <= 4u; // P8..P11: REP 4/2/1/0.5
+}
+
+static bool efct_is_non_rep_deck_pad(int pad)
+{
+  const uint8_t n = pad_display_number((uint8_t)pad);
+  // Shared Deck-Buffer non-REP effects: DLY (#8), RISE (#9), DOUBLE (#11), HALF (#12)
+  // Series FX that stack freely with everything: JET (#10), FIL (#5), GATE (#6), CRUSH (#7)
+  return n == 8u || n == 9u || n == 11u || n == 12u;
 }
 
 static bool efct_is_deck_pad(int pad)
 {
-  const uint8_t n = pad_display_number((uint8_t)pad);
-  return (n >= 1u && n <= 4u) || n == 8u || n == 10u || n == 11u || n == 12u;
+  return efct_is_rep_pad(pad) || efct_is_non_rep_deck_pad(pad);
 }
 
 static bool efct_any_deck_pad_active(void)
@@ -33738,6 +33783,12 @@ static bool efct_any_deck_pad_active(void)
     if ((fx_active_mask & (1u << p)) && efct_is_deck_pad(p)) { return true; }
   }
   return false;
+}
+
+static void fx_notify_stackchan_speed_change(uint32_t now)
+{
+  espnow::enqueueTick(beat_dance_step_phase(now), beat_dance_bpm_x10(),
+                      beat_dance_key_mood(), beat_dance_flags(false));
 }
 
 static void fx_set_active(uint8_t index, bool active)
@@ -33761,23 +33812,35 @@ static void fx_set_active(uint8_t index, bool active)
       sampler_audio_t::setMasterHalfSpeedCycleFrames(cycle_frames);
     }
     sampler_audio_t::setMasterHalfSpeed(active);
+    fx_notify_stackchan_speed_change(now);
     request_wave_draw();
     return;
   }
-  if (index == fx_spinback_index) {
+  if (index == fx_double_speed_index) {
     if (active) {
       reset_master_scratch_control(true);
+      // 1-beat beat-locked 2.0x double-speed cycle (+1 octave)
+      const uint32_t beat_ms = std::clamp<uint32_t>(voice_loop_bar_ms() / 4u, 260u, 900u);
+      const uint32_t cycle_frames = (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * beat_ms) / 1000u);
+      sampler_audio_t::setMasterDoubleSpeedCycleFrames(cycle_frames);
     }
-    sampler_audio_t::setMasterSpinback(active);
+    sampler_audio_t::setMasterDoubleSpeed(active);
+    fx_notify_stackchan_speed_change(now);
     request_wave_draw();
     return;
   }
-  if (index == fx_echo_freeze_index) {
+  if (index == fx_riser_index) {
     if (active) {
       reset_master_scratch_control(true);
-      sampler_audio_t::setMasterDelayFrames(fx_delay_frames(2)); // Tight 1/8th hypnotic echo freeze
+      const uint32_t ramp_ms = std::clamp<uint32_t>(voice_loop_bar_ms() * 2u, 1800u, 5200u);
+      sampler_audio_t::setMasterRiserDurationMs(ramp_ms);
     }
-    sampler_audio_t::setMasterDelayFreeze(active);
+    sampler_audio_t::setMasterRiser(active);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_jet_index) {
+    sampler_audio_t::setMasterJet(active);
     request_wave_draw();
     return;
   }
@@ -33792,16 +33855,6 @@ static void fx_set_active(uint8_t index, bool active)
   }
   if (index == fx_repeat_index) {
     loop_repeat_set_active(active);
-    request_wave_draw();
-    return;
-  }
-  if (index == fx_hpf_index) {
-    if (active) {
-      fx_filter_start_ms = now;
-      fx_mod_last_ms = now;
-      fx_param[fx_filter_index] = 28; // Clean HPF bass cut opening, rises to +46
-    }
-    sampler_audio_t::setFx(fx_filter_index, active, fx_param[fx_filter_index]);
     request_wave_draw();
     return;
   }
@@ -33834,7 +33887,7 @@ static void fx_set_active(uint8_t index, bool active)
   }
   if (index == fx_crusher_index) {
     if (active) {
-      fx_param[fx_crusher_index] = 58; // Punchy retro 8-bit bitcrush
+      fx_param[fx_crusher_index] = 84; // Unmistakable punchy retro 8-bit bitcrush (3.0 kHz + 5-bit crunch)
     }
     sampler_audio_t::setFx(fx_crusher_index, active, fx_param[fx_crusher_index]);
     request_wave_draw();
@@ -33842,7 +33895,9 @@ static void fx_set_active(uint8_t index, bool active)
   }
 }
 
-static void fx_clear_all(bool redraw)
+// Temporarily suspend ALL non-REP FX at the DSP layer while ANY REP pad is active,
+// WITHOUT clearing the user's held or latched non-REP bits in fx_active_mask!
+static void fx_suspend_non_rep_dsp(void)
 {
   for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
     sampler_audio_t::setFxActive(i, false);
@@ -33852,8 +33907,43 @@ static void fx_clear_all(bool redraw)
     espnow::enqueueFx(BEAT_FX_GATER, false, 0u, beat_dance_bpm_x10(),
                       beat_dance_flags(false));
   }
-  loop_repeat_set_active(false);
+  sampler_audio_t::setMasterJet(false);
   sampler_audio_t::setMasterDelay(false);
+  sampler_audio_t::setMasterRiser(false);
+  sampler_audio_t::setMasterDoubleSpeed(false);
+  sampler_audio_t::setMasterHalfSpeed(false);
+  sampler_audio_t::setMasterSpinback(false);
+  sampler_audio_t::setTapeStop(false);
+}
+
+// Re-enable every previously active/latched non-REP FX the instant REP finishes!
+static void fx_reapply_non_rep_dsp(void)
+{
+  if (efct_rep_active()) { return; }
+  for (int p = 0; p < 8; ++p) {
+    if ((fx_active_mask & (1u << p)) == 0) { continue; }
+    const int8_t fx = fx_index_for_pad_number(pad_display_number((uint8_t)p));
+    if (fx >= 0) { fx_set_active((uint8_t)fx, true); }
+  }
+  request_wave_draw();
+}
+
+static void fx_clear_all(bool redraw)
+{
+  const int8_t prev_sm = efct_stackchan_speed_mode();
+  for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
+    sampler_audio_t::setFxActive(i, false);
+  }
+  if (espnow_gater_active) {
+    espnow_gater_active = false;
+    espnow::enqueueFx(BEAT_FX_GATER, false, 0u, beat_dance_bpm_x10(),
+                      beat_dance_flags(false));
+  }
+  loop_repeat_set_active(false);
+  sampler_audio_t::setMasterJet(false);
+  sampler_audio_t::setMasterDelay(false);
+  sampler_audio_t::setMasterRiser(false);
+  sampler_audio_t::setMasterDoubleSpeed(false);
   sampler_audio_t::setMasterSpinback(false);
   sampler_audio_t::setMasterHalfSpeed(false);
   sampler_audio_t::setTapeStop(false);
@@ -33861,6 +33951,7 @@ static void fx_clear_all(bool redraw)
   fx_active_mask = 0;
   fx_pad_active = -1;
   fx_touch_screen_pressed = false;
+  if (prev_sm != 0) { fx_notify_stackchan_speed_change(M5.millis()); }
   if (redraw) {
     request_grid_draw();
     request_wave_draw();
@@ -33890,10 +33981,19 @@ static void fx_deactivate_pad(int pad)
   if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   const uint16_t bit = (uint16_t)(1u << pad);
   if ((fx_active_mask & bit) == 0) { return; }
+  const bool was_rep = efct_is_rep_pad(pad);
   fx_active_mask &= (uint16_t)~bit;
   const uint8_t number = pad_display_number((uint8_t)pad);
   const int8_t fx = fx_index_for_pad_number(number);
-  if (fx >= 0) { fx_set_active((uint8_t)fx, false); }
+  if (was_rep) {
+    if (!efct_rep_active()) {
+      loop_repeat_set_active(false);
+      // Automatically restore every held/latched non-REP FX right where it was!
+      fx_reapply_non_rep_dsp();
+    }
+  } else if (!efct_rep_active()) {
+    if (fx >= 0) { fx_set_active((uint8_t)fx, false); }
+  }
   if (fx_pad_active == pad) { fx_pad_active = -1; }
   request_urgent_pad_draw(pad);
   update_pad_led(pad);
@@ -33914,17 +34014,25 @@ static void fx_pad_press(int pad)
     return;
   }
 
-  // Availability checks for Deck Buffer effects
+  // Availability checks
   if (fx == fx_repeat_index && !sampler_audio_t::masterRepeatAvailable()) {
     show_status_message("REPEAT UNAVAILABLE", 1400, false);
     return;
   }
-  if ((fx == fx_delay_index || fx == fx_echo_freeze_index) && !sampler_audio_t::masterDelayAvailable()) {
+  if (fx == fx_delay_index && !sampler_audio_t::masterDelayAvailable()) {
     show_status_message("DELAY UNAVAILABLE", 1400, false);
     return;
   }
-  if (fx == fx_spinback_index && !sampler_audio_t::masterSpinbackAvailable()) {
-    show_status_message("SPINBACK UNAVAILABLE", 1400, false);
+  if (fx == fx_riser_index && !sampler_audio_t::masterRiserAvailable()) {
+    show_status_message("RISE UNAVAILABLE", 1400, false);
+    return;
+  }
+  if (fx == fx_jet_index && !sampler_audio_t::masterJetAvailable()) {
+    show_status_message("JET UNAVAILABLE", 1400, false);
+    return;
+  }
+  if (fx == fx_double_speed_index && !sampler_audio_t::masterDoubleSpeedAvailable()) {
+    show_status_message("DOUBLE UNAVAILABLE", 1400, false);
     return;
   }
   if (fx == fx_half_speed_index && !sampler_audio_t::masterHalfSpeedAvailable()) {
@@ -33937,47 +34045,55 @@ static void fx_pad_press(int pad)
     apply_fx_target(sampler_audio_t::fx_target_all, false);
   }
 
-  // Multi-FX stacking: only deactivate conflicting pads in the SAME exclusive DSP group
-  // (Filter group: HPF <-> FIL; Deck group: ECHO FRZ / SPINBACK / HALF / DLY / REP 4..0.5).
-  // GATE & CRUSH stack freely with Filter AND with any Deck FX!
-  bool preserve_repeat_start = false;
-  if (efct_is_filter_pad(pad)) {
-    for (int other = 0; other < (int)def::pad::pad_count; ++other) {
-      if (other != pad && (fx_active_mask & (1u << other)) && efct_is_filter_pad(other)) {
+  // Case 1: REP pad pressed -> temporarily SUSPEND all non-REP FX at DSP layer without wiping fx_active_mask!
+  if (efct_is_rep_pad(pad)) {
+    const bool was_rep = efct_rep_active();
+    const int8_t prev_sm = efct_stackchan_speed_mode();
+    bool preserve_repeat_start = false;
+    for (int other = 8; other < 12; ++other) {
+      if (other != pad && (fx_active_mask & (1u << other))) {
+        if (loop_repeat_armed || loop_repeat_running) { preserve_repeat_start = true; }
         fx_active_mask &= (uint16_t)~(1u << other);
         request_urgent_pad_draw(other);
         update_pad_led(other);
       }
     }
-  } else if (efct_is_deck_pad(pad)) {
-    for (int other = 0; other < (int)def::pad::pad_count; ++other) {
-      if (other == pad || (fx_active_mask & (1u << other)) == 0 || !efct_is_deck_pad(other)) { continue; }
-      const uint8_t old_num = pad_display_number((uint8_t)other);
-      const int8_t old_fx = fx_index_for_pad_number(old_num);
-      if (fx == fx_repeat_index && old_fx == fx_repeat_index
-       && (loop_repeat_armed || loop_repeat_running)) {
-        preserve_repeat_start = true;
-        fx_active_mask &= (uint16_t)~(1u << other);
-        request_urgent_pad_draw(other);
-        update_pad_led(other);
-      } else {
+    fx_param[fx_repeat_index] = (int8_t)number;
+    fx_active_mask |= bit;
+    fx_pad_active = pad;
+    if (!was_rep) {
+      fx_suspend_non_rep_dsp();
+      if (prev_sm != 0) { fx_notify_stackchan_speed_change(M5.millis()); }
+    }
+    if (preserve_repeat_start) {
+      fx_selected = fx_repeat_index;
+      loop_repeat_update_width_preserving_start();
+      request_wave_draw();
+    } else {
+      fx_set_active(fx_repeat_index, true);
+    }
+    request_urgent_pad_draw(pad);
+    update_pad_led(pad);
+    return;
+  }
+
+  // Case 2: Non-REP pad pressed (P0..P7).
+  // Series FX (JET, FIL, GATE, CRUSH) stack freely with each other AND with any non-REP Deck FX (RISE, DOUBLE, HALF, DLY).
+  // Non-REP Deck FX (RISE, DOUBLE, HALF, DLY) share the Deck Buffer, so activating one replaces only another non-REP Deck FX.
+  if (efct_is_non_rep_deck_pad(pad)) {
+    for (int other = 0; other < 8; ++other) {
+      if (other != pad && (fx_active_mask & (1u << other)) && efct_is_non_rep_deck_pad(other)) {
         fx_deactivate_pad(other);
       }
     }
   }
 
-  if (fx == fx_repeat_index) {
-    // Repeat options are {8, 4, 2, 1, 0.5}; pads #1..#4 map to indices 1..4 (4, 2, 1, 0.5 Grid)
-    fx_param[fx_repeat_index] = (int8_t)number;
-  }
   fx_active_mask |= bit;
   fx_pad_active = pad;
-  if (preserve_repeat_start) {
-    fx_selected = fx_repeat_index;
-    loop_repeat_update_width_preserving_start();
-    request_wave_draw();
-  } else {
+  if (!efct_rep_active()) {
     fx_set_active((uint8_t)fx, true);
+  } else {
+    request_wave_draw();
   }
   request_urgent_pad_draw(pad);
   update_pad_led(pad);
@@ -34129,20 +34245,11 @@ static void service_fx_mixer_motion(uint32_t now)
     update_fn_led(2);
   }
 
-  // Gentle beat-synced background modulation for FIL (smooth LPF wave) and HPF (rising buildup sweep)
-  if ((uint32_t)(now - fx_mod_last_ms) >= 30u) {
+  // Gentle beat-synced background modulation for FIL (smooth LPF wave) when not suspended by REP
+  if (!efct_rep_active() && (uint32_t)(now - fx_mod_last_ms) >= 30u) {
     fx_mod_last_ms = now;
-    const bool hpf_on = (fx_active_mask & (1u << 0)) != 0; // P0 (#9)
     const bool fil_on = (fx_active_mask & (1u << 4)) != 0; // P4 (#5)
-    if (hpf_on) {
-      const uint32_t sweep_ms = std::max<uint32_t>(1200u, voice_loop_bar_ms() * 2u);
-      const float t = std::min<float>(1.0f, (float)(now - fx_filter_start_ms) / (float)sweep_ms);
-      const int8_t target = (int8_t)(26 + (int)lroundf(20.0f * t)); // +26 -> +46 rising HPF tension
-      if (target != fx_param[fx_filter_index]) {
-        fx_param[fx_filter_index] = target;
-        sampler_audio_t::setFxParam(fx_filter_index, target);
-      }
-    } else if (fil_on) {
+    if (fil_on) {
       const uint32_t cycle_ms = std::max<uint32_t>(1400u, voice_loop_bar_ms() * 2u);
       const float phase = (float)((now - fx_filter_start_ms) % cycle_ms) * (6.2831853f / (float)cycle_ms);
       // Smooth breathing LPF wave (-16 .. -44) synced to 2 bars
@@ -34384,15 +34491,15 @@ static bool service_loop_repeat(uint32_t now, uint32_t loop_pos)
 {
   if ((loop_repeat_armed || loop_repeat_running) && !loop_repeat_control_held(now)) {
     loop_repeat_set_active(false);
-    for (int p = 0; p < (int)def::pad::pad_count; ++p) {
-      if ((fx_active_mask & (1u << p)) && pad_display_number((uint8_t)p) <= 4u) {
+    for (int p = 8; p < 12; ++p) {
+      if (fx_active_mask & (1u << p)) {
         fx_active_mask &= (uint16_t)~(1u << p);
         request_pad_draw(p);
         update_pad_led(p);
       }
     }
     fx_pad_active = -1;
-    request_wave_draw();
+    fx_reapply_non_rep_dsp();
     return false;
   }
   if (loop_repeat_armed) {
@@ -34657,7 +34764,9 @@ static void service_90s_standalone_tick(int32_t step_index)
 {
   if (loop_playing) { return; }
   const uint8_t step16 = (uint8_t)(step_index & 15);
-  if ((step16 & 3u) == 0u && step_index != standalone_90s_last_tick_step) {
+  const int8_t sm = efct_stackchan_speed_mode();
+  const uint8_t tick_mask = (sm < 0) ? 7u : (sm > 0) ? 1u : 3u;
+  if ((step16 & tick_mask) == 0u && step_index != standalone_90s_last_tick_step) {
     standalone_90s_last_tick_step = step_index;
     espnow::enqueueTick((uint8_t)(step16 * 4u), beat_dance_bpm_x10(),
                         beat_dance_key_mood(), beat_dance_flags(false));
@@ -35400,11 +35509,17 @@ static void service_loop(uint32_t now)
     resync_audio_beat_at_cycle_head(pos);
   }
   if (loop_length_fixed && loop_length_msec > 0) {
-    static uint8_t prev_beat_quarter = 0xFF;
+    static uint8_t prev_beat_div = 0xFF;
+    static int8_t prev_beat_sm = 0;
+    const int8_t sm = efct_stackchan_speed_mode();
     const uint8_t step64 = (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
-    const uint8_t quarter = step64 >> 4;  // 0..3 (quarter-note / beat boundaries)
-    if (loop_wrapped || quarter != prev_beat_quarter) {
-      prev_beat_quarter = quarter;
+    // 0.5x HALF: 2 ticks/bar (every other beat), 1.0x: 4 ticks/bar, 2.0x DOUBLE: 8 ticks/bar
+    const uint8_t div = (sm < 0) ? (step64 >> 5) : (sm > 0) ? (step64 >> 3) : (step64 >> 4);
+    if (sm != prev_beat_sm) {
+      prev_beat_sm = sm;
+      prev_beat_div = div;
+    } else if (loop_wrapped || div != prev_beat_div) {
+      prev_beat_div = div;
       espnow::enqueueTick(step64, beat_dance_bpm_x10(), beat_dance_key_mood(),
                           beat_dance_flags(false));
     }
