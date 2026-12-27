@@ -332,6 +332,7 @@ static uint32_t beat_pattern_base_length_msec = 0;
 static uint16_t beat_tempo_bpm_x2 = 0;
 static uint16_t beat_tempo_reference_bpm_x2 = 0;
 static uint32_t beat_tempo_reference_base_length_msec = 0;
+static uint16_t song_default_bpm = 120;
 struct builtin_beat_pattern_t {
   const char* token;
   const char* display_name;
@@ -3992,6 +3993,30 @@ static uint32_t transport_bpm_x100()
                            : infer_pattern_bpm_x2(loop_length_msec)) * 50u;
 }
 
+static uint16_t current_display_bpm_whole(void)
+{
+  const uint32_t cur_bpm_x100 = transport_bpm_x100();
+  return (uint16_t)(cur_bpm_x100
+    ? ((cur_bpm_x100 + 50u) / 100u)
+    : (beat_tempo_bpm_x2 ? ((beat_tempo_bpm_x2 + 1u) / 2u) : 120u));
+}
+
+static uint16_t song_default_bpm_whole(void)
+{
+  if (beat_format == beat_format_t::audio && audio_beat.isValid()) {
+    if (audio_beat.source_bpm_x100) {
+      return (uint16_t)((audio_beat.source_bpm_x100 + 50u) / 100u);
+    }
+    if (beat_tempo_reference_bpm_x2) {
+      return (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
+    }
+  }
+  if (beat_tempo_reference_bpm_x2) {
+    return (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
+  }
+  return song_default_bpm ? song_default_bpm : 120u;
+}
+
 // Pitch controls voice rate. Compensate it once in the offline render.
 // Only neutral slices can share a render of their entire parent asset.
 static uint32_t stretch_target_frames(const sample_slot_t& slot, uint32_t bpm)
@@ -4502,6 +4527,7 @@ static void draw_header(bool force = false) {
     int8_t pending_loop_section = -2;
     uint16_t speed_pct = 100;
     uint16_t bpm_whole = 0;
+    bool bpm_is_default = false;
   };
   static header_cache_t cache;
 
@@ -4514,10 +4540,8 @@ static void draw_header(bool force = false) {
   const bool performance_record = performance_record_armed || performance_record_active;
   uint8_t update_status = kp::system_registry->runtime_info.getWiFiOtaProgress();
   const uint16_t speed_pct = master_speed_target_pct;
-  const uint32_t cur_bpm_x100 = transport_bpm_x100();
-  const uint16_t bpm_whole = (uint16_t)(cur_bpm_x100
-    ? ((cur_bpm_x100 + 50u) / 100u)
-    : (beat_tempo_bpm_x2 ? (beat_tempo_bpm_x2 / 2u) : 120u));
+  const uint16_t bpm_whole = current_display_bpm_whole();
+  const bool bpm_is_default = (bpm_whole == song_default_bpm_whole());
   const uint8_t page_count = performance_page_count();
   const performance_page_t marker_page = page_selector_visible
     ? performance_page_at(page_selector_index) : current_page;
@@ -4551,7 +4575,8 @@ static void draw_header(bool force = false) {
                            || cache.update_status != update_status
                            || cache.performance_record != performance_record
                            || cache.speed_pct != speed_pct
-                           || cache.bpm_whole != bpm_whole;
+                           || cache.bpm_whole != bpm_whole
+                           || cache.bpm_is_default != bpm_is_default;
   const bool marker_changed = cache.marker_page != marker_page_value;
   if (!force && cache.valid && !static_changed
    && !marker_changed
@@ -4611,11 +4636,14 @@ static void draw_header(bool force = false) {
       } else {
         snprintf(bpm_label, sizeof(bpm_label), "%uBPM", (unsigned)bpm_whole);
       }
-      d.fillRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, 0x101824u);
-      d.drawRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, 0x4898D8u);
+      const uint32_t bpm_bg = bpm_is_default ? 0x240C10u : 0x101824u;
+      const uint32_t bpm_border = bpm_is_default ? 0xFF3838u : 0x4898D8u;
+      const uint32_t bpm_fg = bpm_is_default ? 0xFF3838u : 0xD8F0FFu;
+      d.fillRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, bpm_bg);
+      d.drawRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, bpm_border);
       d.setFont(&fonts::efontJA_10_b);
       d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(0xD8F0FFu, 0x101824u);
+      d.setTextColor(bpm_fg, bpm_bg);
       d.drawString(bpm_label, bpm_x + bpm_w / 2, header_h / 2);
     }
     if (speed_pct != 100u) {
@@ -4686,6 +4714,7 @@ static void draw_header(bool force = false) {
   cache.pending_loop_section = pending_loop_section;
   cache.speed_pct = speed_pct;
   cache.bpm_whole = bpm_whole;
+  cache.bpm_is_default = bpm_is_default;
   rendered_header_page = current_page;
   rendered_header_mode = current_mode;
 }
@@ -11219,6 +11248,8 @@ static char status_message[96] = { 0 };
 static uint32_t status_message_until = 0;  // 0なら明示的に消すまで表示
 static bool status_message_busy = false;
 static uint32_t status_message_anim_msec = 0;
+static uint32_t status_message_text_color = 0xFFFFFFu;
+static uint32_t status_message_accent_color = 0u;
 static bool performance_status_overlay_drawn = false;
 static bool wifi_setup_active = false;
 // Wi-Fi設定は本体で文字を打たず、スマホへ渡す。AP参加後は同じ領域を
@@ -13848,7 +13879,9 @@ static void service_performance_status_overlay(uint32_t now)
   const int chip_x = (M5.Display.width() - chip_w) / 2;
   const int chip_y = wave_y + (wave_h - chip_h) / 2;
   const uint32_t bg = 0x202030u;
-  const uint32_t accent = performance_page_colors[(uint8_t)current_page];
+  const uint32_t accent = status_message_accent_color
+    ? status_message_accent_color
+    : performance_page_colors[(uint8_t)current_page];
   auto& d = M5.Display;
   d.startWrite();
   d.fillRoundRect(chip_x, chip_y, chip_w, chip_h, 5, bg);
@@ -13878,7 +13911,7 @@ static void service_performance_status_overlay(uint32_t now)
     d.setTextColor(0xFFFFFFu, bg);
     d.drawString(post_chop_prompt_action_text(), M5.Display.width() / 2, chip_y + 56);
   } else {
-    d.setTextColor(0xFFFFFFu, bg);
+    d.setTextColor(status_message_text_color ? status_message_text_color : 0xFFFFFFu, bg);
     d.drawString(status_message, M5.Display.width() / 2, chip_y + chip_h / 2);
   }
   d.endWrite();
@@ -13920,6 +13953,8 @@ static void show_status_message(const char* msg, uint32_t duration_ms = 1600, bo
   snprintf(status_message, sizeof(status_message), "%s", msg ? msg : "");
   status_message_until = duration_ms ? M5.millis() + duration_ms : 0;
   status_message_busy = false;
+  status_message_text_color = 0xFFFFFFu;
+  status_message_accent_color = 0u;
   performance_status_overlay_drawn = false;
   if (!menu_visible) {
     // Cancel a queued Wave strip before it can arrive on Core 0 after the
@@ -13936,6 +13971,8 @@ static void show_loading_message(const char* msg = "LOADING")
   snprintf(status_message, sizeof(status_message), "%s", msg ? msg : "LOADING");
   status_message_until = 0;
   status_message_busy = true;
+  status_message_text_color = 0xFFFFFFu;
+  status_message_accent_color = 0u;
   status_message_anim_msec = M5.millis();
   if (menu_visible) { draw_menu(); }
 }
@@ -14033,6 +14070,8 @@ static void clear_status_message(bool redraw)
   status_message[0] = 0;
   status_message_until = 0;
   status_message_busy = false;
+  status_message_text_color = 0xFFFFFFu;
+  status_message_accent_color = 0u;
   performance_status_overlay_drawn = false;
   if (restore_performance_wave) {
     if (uses_incremental_wave_transfer()) { reset_live_wave(); }
@@ -17320,6 +17359,7 @@ static bool fit_loaded_beat_to_length(uint32_t target_length_msec, uint32_t targ
     beat_tempo_bpm_x2 = infer_pattern_bpm_x2(beat_pattern_base_length_msec);
     beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
     beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
+    song_default_bpm = (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
   } else {
     return false;
   }
@@ -17524,6 +17564,10 @@ static void execute_pending_beat_load(beat_rec_load_mode_t mode)
     show_status_message(ok ? (swing_analyzed ? completion : "Beat Loaded")
                            : (midi_pattern ? "Bad MIDI pattern" : audio_beat_error),
                         1800, false);
+  }
+  if (ok) {
+    song_default_bpm = song_default_bpm_whole();
+    request_header_draw();
   }
   pending_beat_source = pending_beat_source_t::none;
   pending_beat_path[0] = 0;
@@ -25636,6 +25680,7 @@ static bool fit_current_beat_to_music_cycle(uint32_t target_length_msec)
     beat_tempo_bpm_x2 = infer_pattern_bpm_x2(beat_pattern_base_length_msec);
     beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
     beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
+    song_default_bpm = (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
   }
 
   loop_length_msec = target_length_msec;
@@ -29243,6 +29288,7 @@ static void loop_finish_length_capture(uint32_t now)
     beat_tempo_bpm_x2 = infer_pattern_bpm_x2(beat_pattern_base_length_msec);
     beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
     beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
+    song_default_bpm = (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
     audio_beat.loop_repeats = 1;
     if (requested_repeats > 1) { set_beat_repeat(requested_repeats, true); }
   }
@@ -37981,6 +38027,7 @@ static void install_audio_beat_pcm(int16_t* pcm, uint32_t frames, uint32_t sampl
   loop_length_msec = audio_beat_length_ms();
   scale_inactive_loop_sections(previous_loop_length, loop_length_msec);
   loop_length_fixed = true;
+  song_default_bpm = current_display_bpm_whole();
   loop_playing = false;
   loop_prev_pos_ms = 0;
   loop_start_msec = M5.millis();
@@ -38555,6 +38602,7 @@ static bool load_builtin_beat_pattern(uint8_t preset, size_t retained_events,
   beat_tempo_bpm_x2 = pattern.bpm_x2;
   beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
   beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
+  song_default_bpm = (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
   loop_length_msec = beat_pattern_base_length_msec
                    * std::max<uint8_t>(1, audio_beat.loop_repeats);
   loop_length_fixed = true;
@@ -38651,6 +38699,7 @@ static void cycle_builtin_beat_pattern(int direction)
     snprintf(msg, sizeof(msg), "%u/%u %s",
              (unsigned)(next + 1), (unsigned)count, entry.name);
     show_status_message(msg, 1800, false);
+    request_header_draw();
     request_wave_draw();
     request_fn_draw(0);
     request_fn_draw(2);
@@ -39088,18 +39137,31 @@ static void adjust_live_bpm_dial(int8_t delta)
   if (delta == 0 || voice_looper.recording) { return; }
   const uint32_t now = M5.millis();
   const uint32_t old_bar_ms = voice_loop_bar_ms();
-  const uint32_t cur_bpm_x100 = transport_bpm_x100();
-  const int cur_bpm = cur_bpm_x100
-    ? (int)((cur_bpm_x100 + 50u) / 100u)
-    : (beat_tempo_bpm_x2 ? (int)(beat_tempo_bpm_x2 / 2u) : 120);
-  // Crisp 2 BPM per ENC3 detent click across safe 60..200 BPM live performance range
-  const int next_bpm = std::clamp<int>(cur_bpm + (int)delta * 2, 60, 200);
-  const uint16_t target_bpm_x2 = (uint16_t)(next_bpm * 2);
+  const int cur_bpm = (int)current_display_bpm_whole();
+  const int default_bpm = (int)song_default_bpm_whole();
+  // Crisp 2 BPM per ENC3 detent click across safe 60..200 BPM live performance range,
+  // snapping cleanly onto exact default_bpm when crossing it (even for odd default BPMs).
+  int next_bpm = std::clamp<int>(cur_bpm + (int)delta * 2, 60, 200);
+  if (default_bpm >= 60 && default_bpm <= 200) {
+    if (delta > 0 && cur_bpm < default_bpm && next_bpm >= default_bpm) {
+      next_bpm = default_bpm;
+    } else if (delta < 0 && cur_bpm > default_bpm && next_bpm <= default_bpm) {
+      next_bpm = default_bpm;
+    }
+  }
+  const uint16_t target_bpm_x2 =
+    (next_bpm == default_bpm && beat_tempo_reference_bpm_x2
+     && (int)((beat_tempo_reference_bpm_x2 + 1u) / 2u) == default_bpm)
+    ? beat_tempo_reference_bpm_x2
+    : (uint16_t)(next_bpm * 2);
 
   if (!apply_tap_tempo_bpm_x2(target_bpm_x2)) {
     // Standalone 90s / free jam with no fixed loop loaded yet: update beat tempo directly
+    // while preserving the initial default BPM reference.
+    if (!beat_tempo_reference_bpm_x2) {
+      beat_tempo_reference_bpm_x2 = (uint16_t)(default_bpm * 2);
+    }
     beat_tempo_bpm_x2 = target_bpm_x2;
-    beat_tempo_reference_bpm_x2 = target_bpm_x2;
   }
 
   const uint32_t new_bar_ms = voice_loop_bar_ms();
@@ -39136,11 +39198,22 @@ static void adjust_live_bpm_dial(int8_t delta)
   espnow::enqueueTick(beat_dance_step_phase(now), beat_dance_bpm_x10(),
                       beat_dance_key_mood(), beat_dance_flags(false));
 
-  const uint32_t applied_bpm_x100 = transport_bpm_x100();
-  const int shown_bpm = applied_bpm_x100 ? (int)((applied_bpm_x100 + 50u) / 100u) : next_bpm;
-  char msg[20];
-  snprintf(msg, sizeof(msg), "BPM %d", shown_bpm);
+  const uint16_t shown_bpm = current_display_bpm_whole();
+  const bool at_default = (shown_bpm == song_default_bpm_whole());
+  char msg[24];
+  if (at_default) {
+    snprintf(msg, sizeof(msg), "BPM %u (DEF)", (unsigned)shown_bpm);
+  } else {
+    snprintf(msg, sizeof(msg), "BPM %u", (unsigned)shown_bpm);
+  }
   show_status_message(msg, 1100, false);
+  if (at_default) {
+    status_message_text_color = 0xFF3838u;
+    status_message_accent_color = 0xFF3838u;
+  } else {
+    status_message_text_color = 0x80E8FFu;
+    status_message_accent_color = 0x4898D8u;
+  }
   request_header_draw();
   request_wave_draw();
 }
@@ -40115,6 +40188,7 @@ static bool load_midi_beat_file(const char* path, const char* display_name,
   beat_tempo_bpm_x2 = pattern.bpm_x2;
   beat_tempo_reference_bpm_x2 = beat_tempo_bpm_x2;
   beat_tempo_reference_base_length_msec = beat_pattern_base_length_msec;
+  song_default_bpm = (uint16_t)((beat_tempo_reference_bpm_x2 + 1u) / 2u);
   loop_length_msec = beat_pattern_base_length_msec
                    * std::max<uint8_t>(1, audio_beat.loop_repeats);
   loop_length_fixed = true;
@@ -43267,6 +43341,7 @@ static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
   if (beat_format == beat_format_t::pattern && loop_length_fixed) {
     ensure_pattern_tempo_metadata();
   }
+  song_default_bpm = song_default_bpm_whole();
   loop_quantize_enabled = loop["quantize"] | loop_quantize_enabled;
   loop_quantize_option_index = std::min<uint8_t>(
     loop["noteGridIndex"] | loop_quantize_option_index,
