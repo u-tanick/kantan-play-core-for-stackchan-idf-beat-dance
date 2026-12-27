@@ -1951,7 +1951,8 @@ struct voice_looper_state_t {
   uint32_t frames = 0;                  // Exact sample frames matching bars * bar_ms
   uint32_t sample_rate = 32000;         // 32000 (Tier A internal ES7210 mic) or 48000 (Tier B external I2S0 RX)
   uint8_t bars = 0;                     // Snapped bar count: 1, 2, or 4
-  uint32_t loop_ms = 0;                 // Exact musical loop duration in ms at recording BPM
+  uint32_t loop_ms = 0;                 // Current musical loop duration in ms (tracks live BPM)
+  uint32_t orig_loop_ms = 0;            // Original recorded loop duration in ms (for live BPM playback rate ratio)
   bool has_loop = false;                // True when a valid recorded voice buffer is resident in PSRAM
   bool playing = false;                 // True when voice loop is actively sounding
   bool muted = false;                   // True when V-MUTE is engaged (buffer preserved)
@@ -2898,6 +2899,7 @@ static bool begin_tap_tempo(void);
 static void finish_tap_tempo(bool commit);
 static void service_tap_tempo(uint32_t now);
 static void tap_tempo_adjust(int delta);
+static void adjust_live_bpm_dial(int8_t delta);
 static void tap_tempo_hit(uint32_t now);
 static void tap_tempo_toggle_preview(void);
 static bool tap_tempo_stop_playback(void);
@@ -4499,6 +4501,7 @@ static void draw_header(bool force = false) {
     uint8_t loop_section_count = 255;
     int8_t pending_loop_section = -2;
     uint16_t speed_pct = 100;
+    uint16_t bpm_whole = 0;
   };
   static header_cache_t cache;
 
@@ -4511,6 +4514,10 @@ static void draw_header(bool force = false) {
   const bool performance_record = performance_record_armed || performance_record_active;
   uint8_t update_status = kp::system_registry->runtime_info.getWiFiOtaProgress();
   const uint16_t speed_pct = master_speed_target_pct;
+  const uint32_t cur_bpm_x100 = transport_bpm_x100();
+  const uint16_t bpm_whole = (uint16_t)(cur_bpm_x100
+    ? ((cur_bpm_x100 + 50u) / 100u)
+    : (beat_tempo_bpm_x2 ? (beat_tempo_bpm_x2 / 2u) : 120u));
   const uint8_t page_count = performance_page_count();
   const performance_page_t marker_page = page_selector_visible
     ? performance_page_at(page_selector_index) : current_page;
@@ -4543,7 +4550,8 @@ static void draw_header(bool force = false) {
                            || cache.pending_loop_section != pending_loop_section
                            || cache.update_status != update_status
                            || cache.performance_record != performance_record
-                           || cache.speed_pct != speed_pct;
+                           || cache.speed_pct != speed_pct
+                           || cache.bpm_whole != bpm_whole;
   const bool marker_changed = cache.marker_page != marker_page_value;
   if (!force && cache.valid && !static_changed
    && !marker_changed
@@ -4594,11 +4602,27 @@ static void draw_header(bool force = false) {
       d.setTextColor(0xFFD040u, header_background);
       d.drawString("UP!", 117, header_h / 2);
     }
+    {
+      char bpm_label[12];
+      const int bpm_x = (loop_section_count > 1) ? 142 : 120;
+      const int bpm_w = (loop_section_count > 1) ? 32 : 44;
+      if (loop_section_count > 1) {
+        snprintf(bpm_label, sizeof(bpm_label), "%u", (unsigned)bpm_whole);
+      } else {
+        snprintf(bpm_label, sizeof(bpm_label), "%uBPM", (unsigned)bpm_whole);
+      }
+      d.fillRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, 0x101824u);
+      d.drawRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, 0x4898D8u);
+      d.setFont(&fonts::efontJA_10_b);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(0xD8F0FFu, 0x101824u);
+      d.drawString(bpm_label, bpm_x + bpm_w / 2, header_h / 2);
+    }
     if (speed_pct != 100u) {
       char spd_label[12];
       snprintf(spd_label, sizeof(spd_label), "x%u.%02u",
                (unsigned)(speed_pct / 100u), (unsigned)(speed_pct % 100u));
-      const int spd_x = (loop_section_count > 1) ? 148 : 122;
+      const int spd_x = (loop_section_count > 1) ? 176 : 167;
       d.fillRoundRect(spd_x, 3, 40, header_h - 6, 3, 0x201808u);
       d.drawRoundRect(spd_x, 3, 40, header_h - 6, 3, 0xFFD040u);
       d.setFont(&fonts::efontJA_10_b);
@@ -4661,6 +4685,7 @@ static void draw_header(bool force = false) {
   cache.loop_section_count = loop_section_count;
   cache.pending_loop_section = pending_loop_section;
   cache.speed_pct = speed_pct;
+  cache.bpm_whole = bpm_whole;
   rendered_header_page = current_page;
   rendered_header_mode = current_mode;
 }
@@ -21127,11 +21152,34 @@ static void voice_loop_feed_mic_queue(void)
 #endif
 }
 
+static int32_t voice_loop_tempo_rate_q16(void)
+{
+  if (voice_looper.orig_loop_ms == 0u || voice_looper.loop_ms == 0u) { return 65536; }
+  const uint64_t r = (((uint64_t)voice_looper.orig_loop_ms << 16) + voice_looper.loop_ms / 2u)
+                     / voice_looper.loop_ms;
+  return (int32_t)std::clamp<uint64_t>(r, 32768u, 131072u);
+}
+
+static void voice_loop_sync_to_tempo(uint32_t now)
+{
+  if (!voice_looper.has_loop || voice_looper.orig_loop_ms == 0u || voice_looper.bars == 0u) { return; }
+  const uint32_t new_loop_ms = std::max<uint32_t>(500u, voice_loop_bar_ms() * (uint32_t)voice_looper.bars);
+  voice_looper.loop_ms = new_loop_ms;
+  if (voice_looper.playing && !voice_looper.muted) {
+    sampler_audio_t::setVoicePlaybackRateQ16(voice_loop_voice, voice_loop_tempo_rate_q16());
+    voice_looper.last_sync_check_ms = now;
+  }
+}
+
 static void voice_loop_launch_playback(uint32_t now)
 {
   if (!voice_looper.has_loop || !voice_looper.pcm || voice_looper.frames == 0
    || voice_looper.loop_ms == 0 || voice_looper.muted) { return; }
   voice_looper.stop_voice_at_ms = 0;
+  // Sync voice loop duration to current live BPM before launching
+  if (voice_looper.orig_loop_ms > 0u && voice_looper.bars > 0u) {
+    voice_looper.loop_ms = std::max<uint32_t>(500u, voice_loop_bar_ms() * (uint32_t)voice_looper.bars);
+  }
   // Ensure a valid beat/bar clock anchor exists even if everything else is stopped
   if (!loop_playing && standalone_90s_clock_origin_msec == 0) {
     standalone_90s_clock_origin_msec = now;
@@ -21144,6 +21192,7 @@ static void voice_loop_launch_playback(uint32_t now)
   sampler_audio_t::play(voice_loop_voice, voice_looper.pcm, voice_looper.frames,
                         voice_looper.sample_rate, true /*loop*/, false /*reverse*/,
                         0u, 256u, start_frame);
+  sampler_audio_t::setVoicePlaybackRateQ16(voice_loop_voice, voice_loop_tempo_rate_q16());
   sampler_audio_t::setVoiceVolumeQ8(voice_loop_voice, voice_loop_volume_q8);
   voice_looper.playing = true;
   voice_looper.last_sync_check_ms = now;
@@ -21595,6 +21644,7 @@ static void voice_loop_finish_recording(bool abort_discard, bool manual_stop)
       voice_looper.sample_rate = cap_rate;
       voice_looper.bars = snapped_bars;
       voice_looper.loop_ms = snapped_loop_ms;
+      voice_looper.orig_loop_ms = snapped_loop_ms;
       voice_looper.has_loop = true;
       voice_looper.muted = false;
       voice_loop_launch_playback(now);
@@ -33353,9 +33403,8 @@ static void begin_master_scratch_motion(int8_t direction,
 
 static void sync_deck_buffer_enabled(void)
 {
-  const bool need = (current_mode == sampler_mode_t::mode_fx)
-                 || (loop_section_count <= 1 && sampler_audio_t::masterScratchAvailable());
-  sampler_audio_t::setDeckBufferEnabled(need);
+  // Deck Buffer is only required in EFCT mode (ENC3 is now dedicated to live pitch-preserving BPM).
+  sampler_audio_t::setDeckBufferEnabled(current_mode == sampler_mode_t::mode_fx);
 }
 
 static bool master_scratch_context_allowed(void)
@@ -35843,23 +35892,16 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
   if (edit_pad >= 0) {
     if (edit_chop_page) { adjust_manual_chop_count(delta); }
     else { edit_value_add(delta); }
+  } else if (encoder == 2) {
+    // Left-side jog dial (ENC3): 100% dedicated to pitch-preserving live BPM control across all live modes.
+    adjust_live_bpm_dial(delta);
   } else if (current_mode == sampler_mode_t::mode_fx) {
-    if (encoder == 2 && !efct_any_deck_pad_active()) {
-      // Left jog dial (ENC3) owns Master DJ Scratch when no Deck FX pad is active.
-      trigger_master_scratch_jog(delta, M5.millis());
-    } else if (encoder == 1) {
+    if (encoder == 1) {
       // Bottom-right dial (ENC2) always adjusts latched Master Turntable Speed/Pitch in EFCT too.
       adjust_master_speed_dial(delta);
     }
   } else {
-    if (encoder == 2) {
-      if (loop_section_count > 1) {
-        request_loop_section(delta);
-      } else {
-        // Single-section performance default: left jog dial (ENC3) drives Master DJ Scratch.
-        trigger_master_scratch_jog(delta, M5.millis());
-      }
-    } else if (performance_knob_enc2_swap_active()) {
+    if (performance_knob_enc2_swap_active()) {
       // Bottom-right dial (ENC2) adjusts latched Master Turntable Speed/Pitch during live performance.
       adjust_master_speed_dial(delta);
     } else {
@@ -38916,8 +38958,8 @@ static bool apply_pattern_tempo_bpm_x2(uint16_t requested_bpm_x2)
     return false;
   }
 
-  const uint16_t minimum = std::max<uint16_t>(1, beat_tempo_reference_bpm_x2 / 2u);
-  const uint16_t maximum = std::min<uint16_t>(960, beat_tempo_reference_bpm_x2 * 2u);
+  const uint16_t minimum = std::min<uint16_t>(120u, std::max<uint16_t>(1, beat_tempo_reference_bpm_x2 / 2u));
+  const uint16_t maximum = std::max<uint16_t>(400u, std::min<uint16_t>(960, beat_tempo_reference_bpm_x2 * 2u));
   const uint16_t bpm_x2 = std::clamp<uint16_t>(requested_bpm_x2, minimum, maximum);
   if (bpm_x2 == beat_tempo_bpm_x2) { return true; }
 
@@ -39020,6 +39062,10 @@ static bool apply_audio_tempo_bpm_x2(uint16_t requested_bpm_x2)
   loop_length_msec = new_length;
   loop_prev_pos_ms = std::min<uint32_t>(new_length - 1u,
     (uint32_t)(((uint64_t)old_position * new_length) / old_length));
+  if (loop_playing) {
+    loop_start_msec = M5.millis() - loop_prev_pos_ms;
+    sampler_audio_t::setVoicePlaybackRateQ16(audio_beat_voice, audio_beat_tempo_q16());
+  }
   follow_key_to_audio_tempo(previous_tempo_q8, audio_beat.tempo_q8);
   sampler_audio_t::setFxQuantizeStepMs(loop_quantize_step_ms(new_length));
   refresh_sample_grid_loop_intervals();
@@ -39035,6 +39081,68 @@ static bool apply_tap_tempo_bpm_x2(uint16_t requested_bpm_x2)
     return apply_audio_tempo_bpm_x2(requested_bpm_x2);
   }
   return apply_pattern_tempo_bpm_x2(requested_bpm_x2);
+}
+
+static void adjust_live_bpm_dial(int8_t delta)
+{
+  if (delta == 0 || voice_looper.recording) { return; }
+  const uint32_t now = M5.millis();
+  const uint32_t old_bar_ms = voice_loop_bar_ms();
+  const uint32_t cur_bpm_x100 = transport_bpm_x100();
+  const int cur_bpm = cur_bpm_x100
+    ? (int)((cur_bpm_x100 + 50u) / 100u)
+    : (beat_tempo_bpm_x2 ? (int)(beat_tempo_bpm_x2 / 2u) : 120);
+  // Crisp 2 BPM per ENC3 detent click across safe 60..200 BPM live performance range
+  const int next_bpm = std::clamp<int>(cur_bpm + (int)delta * 2, 60, 200);
+  const uint16_t target_bpm_x2 = (uint16_t)(next_bpm * 2);
+
+  if (!apply_tap_tempo_bpm_x2(target_bpm_x2)) {
+    // Standalone 90s / free jam with no fixed loop loaded yet: update beat tempo directly
+    beat_tempo_bpm_x2 = target_bpm_x2;
+    beat_tempo_reference_bpm_x2 = target_bpm_x2;
+  }
+
+  const uint32_t new_bar_ms = voice_loop_bar_ms();
+  // Preserve exact fractional bar phase on standalone 90s clock (TR-909 / TB-303 / TR-808 / Voice)
+  if (!loop_playing && standalone_90s_clock_origin_msec != 0u && old_bar_ms > 0u && new_bar_ms > 0u) {
+    loop_clock_lock_t lock;
+    const uint32_t old_phase = (now - standalone_90s_clock_origin_msec) % old_bar_ms;
+    const uint32_t new_phase = (uint32_t)(((uint64_t)old_phase * new_bar_ms) / old_bar_ms);
+    standalone_90s_clock_origin_msec = now - new_phase;
+  }
+
+  // Keep Step 5 Voice Loop smoothly rate-locked to the new 1-bar duration with zero glitch
+  voice_loop_sync_to_tempo(now);
+
+  // Keep active tempo-synced EFCT engines (GATE / DLY / SP-UP / SP-DWN) locked to the new BPM
+  sampler_audio_t::setFxQuantizeStepMs(efct_grid_step_ms());
+  if (current_mode == sampler_mode_t::mode_fx && !efct_rep_active()) {
+    if (fx_active_mask & (1u << 7)) {
+      sampler_audio_t::setMasterDelayFrames(fx_delay_frames(3));
+    }
+    if (fx_active_mask & (1u << 3)) {
+      const uint32_t bar_clamped = std::min<uint32_t>(new_bar_ms, 1800u);
+      sampler_audio_t::setMasterHalfSpeedCycleFrames(
+        (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * bar_clamped) / 1000u));
+    }
+    if (fx_active_mask & (1u << 2)) {
+      const uint32_t half_bar_ms = std::clamp<uint32_t>(new_bar_ms / 2u, 400u, 1550u);
+      sampler_audio_t::setMasterDoubleSpeedCycleFrames(
+        (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * half_bar_ms) / 1000u));
+    }
+  }
+
+  // Immediately push new BPM (respecting SP-UP 1.5x / SP-DWN 0.5x & ENC2 speed) to Stack-chan
+  espnow::enqueueTick(beat_dance_step_phase(now), beat_dance_bpm_x10(),
+                      beat_dance_key_mood(), beat_dance_flags(false));
+
+  const uint32_t applied_bpm_x100 = transport_bpm_x100();
+  const int shown_bpm = applied_bpm_x100 ? (int)((applied_bpm_x100 + 50u) / 100u) : next_bpm;
+  char msg[20];
+  snprintf(msg, sizeof(msg), "BPM %d", shown_bpm);
+  show_status_message(msg, 1100, false);
+  request_header_draw();
+  request_wave_draw();
 }
 
 static bool begin_pending_tempo_scope(uint16_t original_bpm_x2,
