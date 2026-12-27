@@ -4636,9 +4636,9 @@ static void draw_header(bool force = false) {
       } else {
         snprintf(bpm_label, sizeof(bpm_label), "%uBPM", (unsigned)bpm_whole);
       }
-      const uint32_t bpm_bg = bpm_is_default ? 0x240C10u : 0x101824u;
-      const uint32_t bpm_border = bpm_is_default ? 0xFF3838u : 0x4898D8u;
-      const uint32_t bpm_fg = bpm_is_default ? 0xFF3838u : 0xD8F0FFu;
+      const uint32_t bpm_bg = bpm_is_default ? 0x0C2414u : 0x101824u;
+      const uint32_t bpm_border = bpm_is_default ? 0x38FF68u : 0x4898D8u;
+      const uint32_t bpm_fg = bpm_is_default ? 0x38FF68u : 0xD8F0FFu;
       d.fillRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, bpm_bg);
       d.drawRoundRect(bpm_x, 3, bpm_w, header_h - 6, 3, bpm_border);
       d.setFont(&fonts::efontJA_10_b);
@@ -39208,8 +39208,8 @@ static void adjust_live_bpm_dial(int8_t delta)
   }
   show_status_message(msg, 1100, false);
   if (at_default) {
-    status_message_text_color = 0xFF3838u;
-    status_message_accent_color = 0xFF3838u;
+    status_message_text_color = 0x38FF68u;
+    status_message_accent_color = 0x38FF68u;
   } else {
     status_message_text_color = 0x80E8FFu;
     status_message_accent_color = 0x4898D8u;
