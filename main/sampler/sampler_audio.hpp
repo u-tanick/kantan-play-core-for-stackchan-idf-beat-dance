@@ -183,7 +183,14 @@ public:
   // back through the limiter, then lets the tail decay after button release.
   static void setMasterDelayFrames(uint32_t delay_frames);
   static void setMasterDelay(bool active);
+  static void setMasterDelayFreeze(bool active);
   static bool masterDelayAvailable(void);
+  // One-button DJ Vinyl Spinback & Beat-Locked 0.5x Half-Time on the shared Deck Buffer (0 extra RAM).
+  static void setMasterSpinback(bool active);
+  static bool masterSpinbackAvailable(void);
+  static void setMasterHalfSpeedCycleFrames(uint32_t cycle_frames);
+  static void setMasterHalfSpeed(bool active);
+  static bool masterHalfSpeedAvailable(void);
 
   // I2S入力(マイク/ライン)をPCM16 monoで呼び出し元バッファへ録音する。
   // buffer は stopRecording() まで有効であること。

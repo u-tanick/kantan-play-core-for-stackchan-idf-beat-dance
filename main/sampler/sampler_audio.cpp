@@ -382,20 +382,51 @@ static constexpr uint16_t repeat_wrap_crossfade_frames = 32u;
 enum class master_delay_state_t : uint8_t { idle, active, releasing };
 struct master_delay_t {
   volatile bool requested = false;
+  volatile bool freeze_requested = false;
   volatile bool cancel_pending = false;
   volatile uint32_t requested_frames = output_sample_rate / 4u;
   uint32_t delay_frames = output_sample_rate / 4u;
   uint32_t previous_frames = output_sample_rate / 4u;
   uint16_t transition_frames = 0;
+  uint16_t dry_fade_q15 = 32768;
+  int64_t fb_lp_l = 0;
+  int64_t fb_lp_r = 0;
   uint32_t release_frames = 0;
   uint32_t release_limit_frames = 0;
   master_delay_state_t state = master_delay_state_t::idle;
 };
 static master_delay_t master_delay;
-static constexpr uint16_t delay_wet_q15 = 16384;       // 50%
-static constexpr uint16_t delay_feedback_q15 = 13107;  // 40%
+static constexpr uint16_t delay_wet_q15 = 18350;              // ~56% dub wet
+static constexpr uint16_t delay_feedback_q15 = 15728;         // ~48% crisp feedback
+static constexpr uint16_t delay_freeze_wet_q15 = 29491;       // ~90% frozen space echo
+static constexpr uint16_t delay_freeze_feedback_q15 = 31457;  // ~96% infinite warm tail
 static constexpr uint16_t delay_transition_frames = output_sample_rate * 10u / 1000u;
 static constexpr uint32_t delay_max_tail_frames = output_sample_rate * 2u;
+
+enum class master_spinback_state_t : uint8_t { idle, spinning, stopped, releasing };
+struct master_spinback_t {
+  volatile bool requested = false;
+  int64_t read_fp = 0;
+  uint32_t elapsed_frames = 0;
+  uint16_t fade_frames = 0;
+  bool window_locked = false;
+  master_spinback_state_t state = master_spinback_state_t::idle;
+};
+static master_spinback_t master_spinback;
+static constexpr uint32_t spinback_total_frames = output_sample_rate * 480u / 1000u;
+
+enum class master_half_state_t : uint8_t { idle, active, releasing };
+struct master_half_t {
+  volatile bool requested = false;
+  volatile uint32_t requested_cycle_frames = output_sample_rate * 1900u / 1000u;
+  uint32_t cycle_frames = output_sample_rate;
+  uint32_t out_pos = 0;
+  int64_t read_fp = 0;
+  uint16_t fade_frames = 0;
+  master_half_state_t state = master_half_state_t::idle;
+};
+static master_half_t master_half;
+static constexpr uint16_t half_wrap_crossfade_frames = 64u;
 
 struct recorder_t {
   volatile bool active = false;
@@ -1043,7 +1074,10 @@ void sampler_audio_t::setTapeStop(bool active)
   if (active) {
     master_scratch.requested = false;
     master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
     master_delay.requested = false;
+    master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
   }
 }
@@ -1074,7 +1108,10 @@ void sampler_audio_t::setDeckBufferEnabled(bool enabled)
     master_scratch.requested = false;
     master_repeat.requested = false;
     tape_stop.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
     master_delay.requested = false;
+    master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
   }
 }
@@ -1086,7 +1123,10 @@ void sampler_audio_t::setMasterScratch(bool active)
   if (active) {
     tape_stop.requested = false;
     master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
     master_delay.requested = false;
+    master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
   }
 }
@@ -1126,7 +1166,10 @@ void sampler_audio_t::setMasterRepeat(bool active, uint32_t lookback_frames)
   if (active) {
     tape_stop.requested = false;
     master_scratch.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
     master_delay.requested = false;
+    master_delay.freeze_requested = false;
     master_delay.cancel_pending = true;
   }
 }
@@ -1145,6 +1188,7 @@ void sampler_audio_t::setMasterDelayFrames(uint32_t delay_frames)
 
 void sampler_audio_t::setMasterDelay(bool active)
 {
+  master_delay.freeze_requested = false;
   master_delay.requested = active && tape_stop.pcm != nullptr
                          && deck_buffer.enabled;
   if (active) {
@@ -1152,10 +1196,73 @@ void sampler_audio_t::setMasterDelay(bool active)
     tape_stop.requested = false;
     master_scratch.requested = false;
     master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
+  }
+}
+
+void sampler_audio_t::setMasterDelayFreeze(bool active)
+{
+  const bool ok = active && tape_stop.pcm != nullptr && deck_buffer.enabled;
+  master_delay.freeze_requested = ok;
+  master_delay.requested = ok;
+  if (ok) {
+    master_delay.cancel_pending = false;
+    tape_stop.requested = false;
+    master_scratch.requested = false;
+    master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_half.requested = false;
   }
 }
 
 bool sampler_audio_t::masterDelayAvailable(void)
+{
+  return tape_stop.pcm != nullptr;
+}
+
+void sampler_audio_t::setMasterSpinback(bool active)
+{
+  master_spinback.requested = active && tape_stop.pcm != nullptr
+                            && deck_buffer.enabled;
+  if (master_spinback.requested) {
+    tape_stop.requested = false;
+    master_scratch.requested = false;
+    master_repeat.requested = false;
+    master_half.requested = false;
+    master_delay.requested = false;
+    master_delay.freeze_requested = false;
+    master_delay.cancel_pending = true;
+  }
+}
+
+bool sampler_audio_t::masterSpinbackAvailable(void)
+{
+  return tape_stop.pcm != nullptr;
+}
+
+void sampler_audio_t::setMasterHalfSpeedCycleFrames(uint32_t cycle_frames)
+{
+  master_half.requested_cycle_frames = std::clamp<uint32_t>(
+    cycle_frames, output_sample_rate / 4u, 88000u);
+}
+
+void sampler_audio_t::setMasterHalfSpeed(bool active)
+{
+  master_half.requested = active && tape_stop.pcm != nullptr
+                        && deck_buffer.enabled;
+  if (master_half.requested) {
+    tape_stop.requested = false;
+    master_scratch.requested = false;
+    master_repeat.requested = false;
+    master_spinback.requested = false;
+    master_delay.requested = false;
+    master_delay.freeze_requested = false;
+    master_delay.cancel_pending = true;
+  }
+}
+
+bool sampler_audio_t::masterHalfSpeedAvailable(void)
 {
   return tape_stop.pcm != nullptr;
 }
@@ -1604,6 +1711,9 @@ static inline void reset_deck_history_if_pending(void)
   master_scratch.motion_request_seen = master_scratch.motion_request;
   master_repeat.state = master_repeat_state_t::idle;
   tape_stop.state = tape_stop_state_t::idle;
+  master_spinback.state = master_spinback_state_t::idle;
+  master_spinback.window_locked = false;
+  master_half.state = master_half_state_t::idle;
   deck_buffer.reset_pending = false;
 }
 
@@ -1612,11 +1722,11 @@ static inline void write_deck_frame(int64_t l, int64_t r)
   if (!deck_buffer.enabled || !tape_stop.pcm || tape_stop.capacity == 0) { return; }
   reset_deck_history_if_pending();
   // A real record keeps the same groove under the hand. Freeze the captured
-  // Scratch window until the gesture fully rejoins the live mix, otherwise a
-  // long or repeated rub would eventually overwrite the sound being moved.
-  if (master_scratch.requested) { return; }
-  if (master_scratch.window_locked) {
+  // Scratch/Spinback window until the gesture rejoins the live mix.
+  if (master_scratch.requested || master_spinback.requested) { return; }
+  if (master_scratch.window_locked || master_spinback.window_locked) {
     master_scratch.window_locked = false;
+    master_spinback.window_locked = false;
     // The writer skipped time while the dry transport continued. Only frames
     // written from this point are contiguous enough for the next Scratch.
     deck_buffer.recent_frames = 0;
@@ -1699,8 +1809,15 @@ static inline bool process_master_delay(int64_t& l, int64_t& r)
     master_delay.transition_frames = 0;
     master_delay.release_frames = 0;
     master_delay.release_limit_frames = 0;
-    deck_buffer.reset_pending = true;
-    reset_deck_history_if_pending();
+    master_delay.dry_fade_q15 = 32768;
+    master_delay.fb_lp_l = 0;
+    master_delay.fb_lp_r = 0;
+    if (!master_delay.freeze_requested) {
+      // Normal Delay starts from a clean tap; Echo Freeze preserves the live
+      // Deck Buffer history so the sound freezes immediately at 0ms!
+      deck_buffer.reset_pending = true;
+      reset_deck_history_if_pending();
+    }
     master_delay.state = master_delay_state_t::active;
   } else if (!master_delay.requested
           && master_delay.state == master_delay_state_t::active) {
@@ -1757,13 +1874,32 @@ static inline bool process_master_delay(int64_t& l, int64_t& r)
 
   const int64_t dry_l = l;
   const int64_t dry_r = r;
-  const bool accept_input = master_delay.state == master_delay_state_t::active;
-  const int64_t feedback_l = (delayed_l * delay_feedback_q15) >> 15;
-  const int64_t feedback_r = (delayed_r * delay_feedback_q15) >> 15;
-  write_deck_frame((accept_input ? dry_l : 0) + feedback_l,
-                   (accept_input ? dry_r : 0) + feedback_r);
-  l = dry_l + ((delayed_l * delay_wet_q15) >> 15);
-  r = dry_r + ((delayed_r * delay_wet_q15) >> 15);
+  const bool frozen = (master_delay.state == master_delay_state_t::active)
+                   && master_delay.freeze_requested;
+  if (frozen) {
+    master_delay.dry_fade_q15 = master_delay.dry_fade_q15 > 64u
+      ? (uint16_t)(master_delay.dry_fade_q15 - 64u) : 0u;
+    // Warm gentle space-echo damping on the frozen tail (~7.6 kHz rolloff)
+    master_delay.fb_lp_l += (delayed_l - master_delay.fb_lp_l) >> 1;
+    master_delay.fb_lp_r += (delayed_r - master_delay.fb_lp_r) >> 1;
+    const int64_t feedback_l = (master_delay.fb_lp_l * delay_freeze_feedback_q15) >> 15;
+    const int64_t feedback_r = (master_delay.fb_lp_r * delay_freeze_feedback_q15) >> 15;
+    write_deck_frame(feedback_l, feedback_r);
+    l = ((dry_l * master_delay.dry_fade_q15) >> 15) + ((delayed_l * delay_freeze_wet_q15) >> 15);
+    r = ((dry_r * master_delay.dry_fade_q15) >> 15) + ((delayed_r * delay_freeze_wet_q15) >> 15);
+  } else {
+    if (master_delay.dry_fade_q15 < 32768u) {
+      master_delay.dry_fade_q15 = (uint16_t)std::min<uint32_t>(
+        32768u, (uint32_t)master_delay.dry_fade_q15 + 64u);
+    }
+    const bool accept_input = master_delay.state == master_delay_state_t::active;
+    const int64_t feedback_l = (delayed_l * delay_feedback_q15) >> 15;
+    const int64_t feedback_r = (delayed_r * delay_feedback_q15) >> 15;
+    write_deck_frame((accept_input ? dry_l : 0) + feedback_l,
+                     (accept_input ? dry_r : 0) + feedback_r);
+    l = ((dry_l * master_delay.dry_fade_q15) >> 15) + ((delayed_l * delay_wet_q15) >> 15);
+    r = ((dry_r * master_delay.dry_fade_q15) >> 15) + ((delayed_r * delay_wet_q15) >> 15);
+  }
   if (master_delay.state == master_delay_state_t::releasing) {
     ++master_delay.release_frames;
   }
@@ -2034,6 +2170,133 @@ static inline void process_tape_stop(int64_t& l, int64_t& r)
   if (elapsed >= tape_stop.ramp_frames) { tape_stop.state = tape_stop_state_t::stopped; }
 }
 
+static inline void process_master_spinback(int64_t& l, int64_t& r)
+{
+  if (tape_stop.pcm == nullptr || tape_stop.capacity == 0) { return; }
+  if (master_spinback.requested && (master_spinback.state == master_spinback_state_t::idle
+                                 || master_spinback.state == master_spinback_state_t::releasing)) {
+    master_spinback.state = master_spinback_state_t::spinning;
+    master_spinback.read_fp = ((int64_t)deck_buffer.write_frames - 1) << 16;
+    master_spinback.elapsed_frames = 0;
+    master_spinback.fade_frames = 0;
+    master_spinback.window_locked = true;
+  } else if (!master_spinback.requested && master_spinback.state != master_spinback_state_t::idle
+             && master_spinback.state != master_spinback_state_t::releasing) {
+    master_spinback.state = master_spinback_state_t::releasing;
+    master_spinback.fade_frames = 0;
+  }
+
+  if (master_spinback.state == master_spinback_state_t::idle) { return; }
+  if (master_spinback.state == master_spinback_state_t::releasing) {
+    const uint32_t progress = std::min<uint32_t>(master_spinback.fade_frames++, deck_crossfade_frames);
+    const int32_t dry_q15 = (int32_t)((progress * 32768u) / deck_crossfade_frames);
+    l = (l * dry_q15) >> 15;
+    r = (r * dry_q15) >> 15;
+    if (progress >= deck_crossfade_frames) { master_spinback.state = master_spinback_state_t::idle; }
+    return;
+  }
+  if (master_spinback.state == master_spinback_state_t::stopped) {
+    l = 0;
+    r = 0;
+    return;
+  }
+
+  int64_t wet_l = 0;
+  int64_t wet_r = 0;
+  if (!read_deck_frame(master_spinback.read_fp, wet_l, wet_r)) {
+    master_spinback.state = master_spinback_state_t::stopped;
+    l = 0;
+    r = 0;
+    return;
+  }
+
+  const uint32_t elapsed = std::min<uint32_t>(master_spinback.elapsed_frames++, spinback_total_frames);
+  const uint32_t remaining = spinback_total_frames - elapsed;
+  // Classic DJ backspin: fast -2.6x rewind decelerating smoothly to 0
+  const uint32_t rate_q16 = (uint32_t)(((uint64_t)170394u * remaining * remaining)
+    / ((uint64_t)spinback_total_frames * spinback_total_frames));
+  master_spinback.read_fp -= (int64_t)rate_q16;
+
+  // 4ms entry fade-in and 40ms tail fade-out for zero clicks
+  constexpr uint32_t in_frames = output_sample_rate * 4u / 1000u;
+  constexpr uint32_t out_frames = output_sample_rate * 40u / 1000u;
+  uint32_t gain_q15 = 32768u;
+  if (elapsed < in_frames) {
+    gain_q15 = (elapsed * 32768u) / in_frames;
+  }
+  if (remaining < out_frames) {
+    const uint32_t tail_q15 = (remaining * 32768u) / out_frames;
+    if (tail_q15 < gain_q15) { gain_q15 = tail_q15; }
+  }
+  l = (wet_l * (int64_t)gain_q15) >> 15;
+  r = (wet_r * (int64_t)gain_q15) >> 15;
+  if (elapsed >= spinback_total_frames) {
+    master_spinback.state = master_spinback_state_t::stopped;
+  }
+}
+
+static inline void process_master_half(int64_t& l, int64_t& r)
+{
+  if (tape_stop.pcm == nullptr || tape_stop.capacity == 0) { return; }
+  if (master_half.requested && (master_half.state == master_half_state_t::idle
+                             || master_half.state == master_half_state_t::releasing)) {
+    const uint32_t req_cycle = master_half.requested_cycle_frames;
+    master_half.cycle_frames = std::clamp<uint32_t>(
+      req_cycle, output_sample_rate / 4u, 88000u);
+    master_half.read_fp = ((int64_t)deck_buffer.write_frames - 1) << 16;
+    master_half.out_pos = 0;
+    master_half.fade_frames = 0;
+    master_half.state = master_half_state_t::active;
+  } else if (!master_half.requested && master_half.state == master_half_state_t::active) {
+    master_half.fade_frames = 0;
+    master_half.state = master_half_state_t::releasing;
+  }
+
+  if (master_half.state == master_half_state_t::idle) { return; }
+
+  int64_t wet_l = l;
+  int64_t wet_r = r;
+  if (!read_deck_frame(master_half.read_fp, wet_l, wet_r)) {
+    master_half.state = master_half_state_t::idle;
+    return;
+  }
+
+  // Smoothly crossfade back toward live write head right before beat-locked cycle wrap
+  if (master_half.state == master_half_state_t::active
+   && master_half.out_pos + half_wrap_crossfade_frames >= master_half.cycle_frames) {
+    const uint32_t pos = master_half.out_pos - (master_half.cycle_frames - half_wrap_crossfade_frames);
+    const uint32_t dry_q15 = (pos * 32768u) / half_wrap_crossfade_frames;
+    wet_l = ((wet_l * (32768u - dry_q15)) + (l * dry_q15)) >> 15;
+    wet_r = ((wet_r * (32768u - dry_q15)) + (r * dry_q15)) >> 15;
+  }
+
+  uint32_t wet_q15 = 32768u;
+  if (master_half.state == master_half_state_t::active
+   && master_half.fade_frames < deck_crossfade_frames) {
+    wet_q15 = ((uint32_t)master_half.fade_frames++ * 32768u) / deck_crossfade_frames;
+  } else if (master_half.state == master_half_state_t::releasing) {
+    const uint32_t progress = std::min<uint32_t>(master_half.fade_frames++, deck_crossfade_frames);
+    wet_q15 = 32768u - (progress * 32768u) / deck_crossfade_frames;
+    if (progress >= deck_crossfade_frames) {
+      master_half.state = master_half_state_t::idle;
+      wet_q15 = 0;
+    }
+  }
+
+  l = ((l * (32768u - wet_q15)) + (wet_l * wet_q15)) >> 15;
+  r = ((r * (32768u - wet_q15)) + (wet_r * wet_q15)) >> 15;
+
+  // Exact 0.50x half-speed (-1 octave) while live dry transport keeps advancing underneath
+  master_half.read_fp += 32768ll;
+  if (++master_half.out_pos >= master_half.cycle_frames) {
+    master_half.out_pos = 0;
+    const uint32_t req_cycle = master_half.requested_cycle_frames;
+    master_half.cycle_frames = std::clamp<uint32_t>(
+      req_cycle, output_sample_rate / 4u, 88000u);
+    master_half.read_fp = ((int64_t)deck_buffer.write_frames - 1) << 16;
+  }
+}
+
 static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed = false)
 {
   if (writer_consumed) { return; }
@@ -2041,19 +2304,49 @@ static inline void process_deck_fx(int64_t& l, int64_t& r, bool writer_consumed 
   if (tape_stop.requested) {
     master_scratch.state = master_scratch_state_t::idle;
     master_repeat.state = master_repeat_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    master_half.state = master_half_state_t::idle;
     process_tape_stop(l, r);
+    return;
+  }
+  if (master_spinback.requested) {
+    tape_stop.state = tape_stop_state_t::idle;
+    master_scratch.state = master_scratch_state_t::idle;
+    master_repeat.state = master_repeat_state_t::idle;
+    master_half.state = master_half_state_t::idle;
+    process_master_spinback(l, r);
+    return;
+  }
+  if (master_half.requested) {
+    tape_stop.state = tape_stop_state_t::idle;
+    master_scratch.state = master_scratch_state_t::idle;
+    master_repeat.state = master_repeat_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    process_master_half(l, r);
     return;
   }
   if (master_scratch.requested) {
     tape_stop.state = tape_stop_state_t::idle;
     master_repeat.state = master_repeat_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    master_half.state = master_half_state_t::idle;
     process_master_scratch(l, r);
     return;
   }
   if (master_repeat.requested || master_repeat.state != master_repeat_state_t::idle) {
     tape_stop.state = tape_stop_state_t::idle;
     master_scratch.state = master_scratch_state_t::idle;
+    master_spinback.state = master_spinback_state_t::idle;
+    master_half.state = master_half_state_t::idle;
     process_master_repeat(l, r);
+    return;
+  }
+  if (master_half.state != master_half_state_t::idle) {
+    process_master_half(l, r);
+    return;
+  }
+  if (master_spinback.state != master_spinback_state_t::idle) {
+    process_master_spinback(l, r);
     return;
   }
   if (master_scratch.state != master_scratch_state_t::idle) {

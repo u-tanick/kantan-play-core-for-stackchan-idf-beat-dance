@@ -2359,13 +2359,24 @@ static constexpr uint8_t fx_crusher_index = 3;
 static constexpr uint8_t fx_repeat_index = 4;
 static constexpr uint8_t fx_delay_index = 5;
 static constexpr uint8_t fx_tape_stop_index = 6;
+static constexpr uint8_t fx_hpf_index = 7;
+static constexpr uint8_t fx_echo_freeze_index = 8;
+static constexpr uint8_t fx_spinback_index = 9;
+static constexpr uint8_t fx_half_speed_index = 10;
 static uint8_t fx_selected = fx_filter_index;
-// Filter opens at a clearly audible medium low-pass; Gater/Crusher start at
-// an obvious centre effect; Delay defaults to 2 Grid.
-static int8_t fx_param[fx_param_count] = { 0, -25, 50, 50, 0, 1 };
+// Musical presets for 1-button EFCT DJ board (zero numeric clutter).
+static int8_t fx_param[fx_param_count] = { 0, -28, 55, 58, 0, 1 };
 static bool fx_touch_screen_pressed = false;
-static uint8_t fx_target_mask = sampler_audio_t::fx_target_live;
+static uint8_t fx_target_mask = sampler_audio_t::fx_target_all;
 static uint8_t fx_target_pending_mask = 0;
+static uint16_t fx_active_mask = 0;
+static bool fx_latch_mode = false;
+static bool fx_fn3_held = false;
+static bool fx_fn3_long_fired = false;
+static uint32_t fx_fn3_press_ms = 0;
+static constexpr uint32_t fx_fn3_clear_hold_ms = 450;
+static uint32_t fx_filter_start_ms = 0;
+static uint32_t fx_mod_last_ms = 0;
 // A PCM loop can have a fractional-millisecond duration. The transport is
 // millisecond based, so a narrow tolerance eventually seeks an otherwise
 // seamless voice at a cycle boundary. Correct only meaningful divergence.
@@ -2419,7 +2430,10 @@ static int8_t fx_index_for_pad_number(uint8_t number)
   if (number == 6) { return fx_gater_index; }
   if (number == 7) { return fx_crusher_index; }
   if (number == 8) { return fx_delay_index; }
-  if (number == 12) { return fx_tape_stop_index; }
+  if (number == 9) { return fx_hpf_index; }
+  if (number == 10) { return fx_echo_freeze_index; }
+  if (number == 11) { return fx_spinback_index; }
+  if (number == 12) { return fx_half_speed_index; }
   return -1;
 }
 static constexpr const char* sample_repeat_grid_labels[] = { "8 Grid", "4 Grid", "2 Grid", "1 Grid", "0.5 Grid" };
@@ -3097,7 +3111,7 @@ static void set_mode(sampler_mode_t mode);
 static void set_performance_page(performance_page_t page);
 static bool page_selector_confirm(bool defer_visual_restore = false);
 [[maybe_unused]] static void move_performance_page(int direction);
-static uint32_t fx_delay_frames(void);
+static uint32_t fx_delay_frames(uint8_t grids = 3);
 static void sync_deck_buffer_enabled(void);
 static void trigger_master_scratch_jog(int8_t delta, uint32_t now);
 static void service_master_scratch(uint32_t now);
@@ -3319,6 +3333,26 @@ static constexpr uint32_t fx_control_colors[] = {
   0x40D0A0u,  // Delay
 };
 static constexpr uint32_t fx_tape_stop_color = 0xB070E8u;
+static constexpr uint32_t fx_hpf_color = 0xFF8838u;
+static constexpr uint32_t fx_echo_freeze_color = 0x68A8FFu;
+static constexpr uint32_t fx_spinback_color = 0xFF4C78u;
+static constexpr uint32_t fx_half_speed_color = 0xB070E8u;
+
+static uint32_t efct_pad_accent_color(uint8_t number)
+{
+  if (number >= 1 && number <= 4) { return fx_control_colors[fx_repeat_index]; }
+  switch (number) {
+  case 5:  return fx_control_colors[fx_filter_index];
+  case 6:  return fx_control_colors[fx_gater_index];
+  case 7:  return fx_control_colors[fx_crusher_index];
+  case 8:  return fx_control_colors[fx_delay_index];
+  case 9:  return fx_hpf_color;
+  case 10: return fx_echo_freeze_color;
+  case 11: return fx_spinback_color;
+  case 12: return fx_half_speed_color;
+  default: return 0x606068u;
+  }
+}
 
 // Melody / BassのスケールPadは、音階上の役割を色で示す。ルートと
 // 5度はキーが変わっても同じ役割なので、スケール表へ色を持たせず
@@ -3705,33 +3739,9 @@ static uint32_t pad_led_surface_color(int pad)
   const auto& color = pad_colors(pad);
   if (current_mode == sampler_mode_t::mode_fx) {
     const uint8_t number = pad_display_number((uint8_t)pad);
-    if (mixer_active) {
-      const mixer_part_t mapped = mixer_part_for_pad_number(number);
-      if (mapped != mixer_part_t::count) {
-        const uint8_t part = (uint8_t)mapped;
-        return active_mix().muted[part] ? 0x141418u : scale_rgb24(mixer_part_colors[part], 1, 5);
-      }
-      if (number >= 9 && number <= 12) {
-        return active_mix().scene == (int8_t)(number - 9) ? 0x80D0FFu : 0x08080Cu;
-      }
-      if (number == 8) { return loop_section_count > 1 ? mixer_apply_bg : 0x08080Cu; }
-      return pad_off_background(color);
-    }
-    if (number >= 1 && number <= 4) {
-      return fx_pad_active == pad ? fx_control_colors[fx_repeat_index] : 0x18181Eu;
-    }
-    if (number == 5) { return fx_pad_active == pad ? fx_control_colors[fx_filter_index] : 0x18181Eu; }
-    if (number == 6) { return fx_pad_active == pad ? fx_control_colors[fx_gater_index] : 0x18181Eu; }
-    if (number == 7) { return fx_pad_active == pad ? fx_control_colors[fx_crusher_index] : 0x18181Eu; }
-    if (number == 8) { return fx_pad_active == pad ? fx_control_colors[fx_delay_index] : 0x18181Eu; }
-    if (number == 9 || number == 10) {
-      const uint8_t bit = fx_target_bits_for_pad_number(number);
-      const uint8_t shown_mask = fx_target_pending_mask ? fx_target_pending_mask
-                                                        : fx_target_mask;
-      return fx_target_group_enabled(shown_mask, bit) ? 0x503868u : 0x0C0810u;
-    }
-    if (number == 12) { return fx_pad_active == pad ? fx_tape_stop_color : 0x18181Eu; }
-    return pad_off_background(empty_color);
+    const bool on = (fx_active_mask & (1u << pad)) != 0;
+    const uint32_t accent = efct_pad_accent_color(number);
+    return on ? accent : scale_rgb24(accent, 1, 7);
   }
   if (current_page == performance_page_t::music) {
     const uint8_t number = pad_display_number((uint8_t)pad);
@@ -3801,15 +3811,14 @@ static void update_fn_led(int fn) {
   }
   if (fn == 1 && (current_page == performance_page_t::melody
                || current_page == performance_page_t::bass
-               || current_page == performance_page_t::chord
-               || (current_page == performance_page_t::tb303 && current_mode != sampler_mode_t::mode_play)
-               || (current_page == performance_page_t::ep90s && current_mode != sampler_mode_t::mode_play))
+               || current_page == performance_page_t::chord)
       && performance_page_part_muted(current_page)) { active = true; }
   if (fn == 1 && current_page == performance_page_t::music
    && active_mix().muted[(uint8_t)mixer_part_t::music]) { active = true; }
   const auto action = fn_action_style(fn);
   uint32_t surface = action.label ? action.bg : active ? fn_color.bg_hi : fn_color.bg;
-  if (!action.label && fn == 1 && current_mode == sampler_mode_t::mode_play) {
+  if (!action.label && fn == 1
+   && (current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_fx)) {
     const bool m_active = (current_page == performance_page_t::tr909 && tr909_free_mode != free_mode_t::all_hit && tr909_any_toggle_active())
                        || (current_page == performance_page_t::tb303 && !tb303_free && tb303_looper.active_mask != 0)
                        || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && ep90s_any_toggle_active());
@@ -3818,6 +3827,9 @@ static void update_fn_led(int fn) {
                         || (current_page == performance_page_t::ep90s && ep90s_free_mode != free_mode_t::all_hit && !ep90s_any_toggle_active() && ep90s_any_toggle_saved());
     if (m_active) { surface = active ? 0xFF5860u : 0xC82C34u; }
     else if (m_restore) { surface = active ? 0x60FF88u : 0x28D85Cu; }
+  }
+  if (!action.label && fn == 2 && current_mode == sampler_mode_t::mode_fx) {
+    surface = fx_latch_mode ? (active ? 0xF080FFu : 0xB830E0u) : (active ? 0x585080u : 0x28243Cu);
   }
   kp::system_registry->rgbled_control.setColor(fn_to_button(fn), led_from_rgb24(surface));
 }
@@ -3836,33 +3848,23 @@ static void update_mode_leds(void) {
     }
     return;
   }
-  if (is_custom_90s_page(current_page)) {
-    const uint32_t fx_c = mode_info[(int)sampler_mode_t::mode_fx].led_color;
-    const uint32_t play_c = mode_info[(int)sampler_mode_t::mode_play].led_color;
-    const auto dim = [](uint32_t c) {
-      return led_rgb(((c >> 16) & 0xFF) >> 4, ((c >> 8) & 0xFF) >> 4, (c & 0xFF) >> 4);
-    };
-    kp::system_registry->rgbled_control.setColor(
-      15, current_mode == sampler_mode_t::mode_fx ? fx_c : dim(fx_c));
-    kp::system_registry->rgbled_control.setColor(
-      16, current_mode == sampler_mode_t::mode_play ? play_c : dim(play_c));
-    kp::system_registry->rgbled_control.setColor(
-      17, voice_looper.has_loop ? led_rgb(140, 32, 24) : led_rgb(20, 4, 4));
-    uint32_t vm_led = led_rgb(10, 10, 14);
-    if (voice_looper.has_loop) {
-      vm_led = voice_looper.muted ? led_rgb(255, 24, 24) : led_rgb(32, 255, 48);
-    }
-    kp::system_registry->rgbled_control.setColor(18, vm_led);
-    return;
+  // Global top-row 4 buttons across ALL pages: [EFCT] [PLAY] [V-REC] [V-MUTE]
+  const uint32_t fx_c = mode_info[(int)sampler_mode_t::mode_fx].led_color;
+  const uint32_t play_c = mode_info[(int)sampler_mode_t::mode_play].led_color;
+  const auto dim = [](uint32_t c) {
+    return led_rgb(((c >> 16) & 0xFF) >> 4, ((c >> 8) & 0xFF) >> 4, (c & 0xFF) >> 4);
+  };
+  kp::system_registry->rgbled_control.setColor(
+    15, current_mode == sampler_mode_t::mode_fx ? fx_c : dim(fx_c));
+  kp::system_registry->rgbled_control.setColor(
+    16, current_mode != sampler_mode_t::mode_fx ? play_c : dim(play_c));
+  kp::system_registry->rgbled_control.setColor(
+    17, voice_looper.has_loop ? led_rgb(140, 32, 24) : led_rgb(20, 4, 4));
+  uint32_t vm_led = led_rgb(10, 10, 14);
+  if (voice_looper.has_loop) {
+    vm_led = voice_looper.muted ? led_rgb(255, 24, 24) : led_rgb(32, 255, 48);
   }
-  for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
-    bool active = (i == (int)current_mode);
-    uint32_t color = mode_info[i].led_color;
-    if (!active) {  // 非選択モードは減光
-      color = led_rgb(((color >> 16) & 0xFF) >> 4, ((color >> 8) & 0xFF) >> 4, (color & 0xFF) >> 4);
-    }
-    kp::system_registry->rgbled_control.setColor(15 + i, color);
-  }
+  kp::system_registry->rgbled_control.setColor(18, vm_led);
 }
 
 static void update_all_leds(void) {
@@ -7165,124 +7167,85 @@ static void draw_fx_panel(void)
   auto& c = wave_canvas;
   const int w = c.width();
   const int h = c.height();
-  if (mixer_active) {
-    c.fillScreen(0x0A0C10u);
-    c.setFont(&fonts::efontJA_16_b);
-    c.setTextSize(2);
-    c.setTextDatum(m5gfx::textdatum_t::top_center);
-    c.setTextColor(0xE8E8F0u, 0x0A0C10u);
-    char title[12];
-    snprintf(title, sizeof(title), "MIXER  S%u", (unsigned)current_loop_section + 1);
-    c.drawString(title, w / 2, 3);
-    c.setTextSize(1);
-    c.setTextDatum(m5gfx::textdatum_t::top_left);
-    for (uint8_t position = 0; position < mixer_part_count; ++position) {
-      const uint8_t part = (uint8_t)mixer_panel_parts[position];
-      const uint8_t pad_number = mixer_part_pad_numbers[part];
-      // Use one shared three-column grid for both rows. P1/P2/P3 fill the
-      // lower row, while P5/P6 occupy the first two cells of the upper row.
-      // This keeps every fader the same width without a vacant fourth column.
-      const int row = pad_number >= 5 ? 0 : 1;
-      const int col = pad_number >= 5 ? pad_number - 5 : pad_number - 1;
-      const int column_w = w / 3;
-      const int x = 5 + col * column_w;
-      const int y = 30 + row * 35;
-      const int bar_w = column_w - 12;
-      uint32_t color = active_mix().muted[part] ? 0x606068u : mixer_part_colors[part];
-      c.setTextColor(color, 0x0A0C10u);
-      c.drawString(mixer_part_labels[part], x, y);
-      (void)bar_w;
-      paint_mixer_meter(c, part);
-    }
-    if (mixer_notice[0] && (int32_t)(mixer_notice_until_msec - M5.millis()) > 0) {
-      c.setTextDatum(m5gfx::textdatum_t::bottom_center);
-      c.setTextColor(0xFFFFFFu, 0x0A0C10u);
-      c.drawString(mixer_notice, w / 2, h - 2);
-    }
-    push_wave_canvas();
-    return;
-  }
-  const uint8_t active_number = fx_pad_active >= 0
-    ? pad_display_number((uint8_t)fx_pad_active) : 0;
-  if (active_number == 12) {
-    c.fillScreen(0x140A1Au);
-    c.setFont(&fonts::efontJA_16_b);
-    c.setTextSize(2);
-    c.setTextDatum(m5gfx::textdatum_t::middle_center);
-    c.setTextColor(fx_tape_stop_color, 0x140A1Au);
-    c.drawString("TAPE STOP", w / 2, h / 2 - 10);
-    c.setTextSize(1);
-    c.setTextColor(0xD0C0E0u, 0x140A1Au);
-    c.drawString("RELEASE TO RETURN", w / 2, h / 2 + 20);
-    push_wave_canvas();
-    return;
-  }
-  const int8_t active_fx = fx_index_for_pad_number(active_number);
-  if (active_fx == fx_filter_index || active_fx == fx_gater_index
-   || active_fx == fx_crusher_index || active_fx == fx_delay_index) {
-    static constexpr const char* labels[] = { "", "FILTER", "GATER", "CRUSHER", "REPEAT", "DELAY" };
-    const uint32_t color = fx_control_colors[active_fx];
-    c.fillScreen(0x100818u);
-    c.setFont(&fonts::efontJA_16_b);
-    c.setTextSize(2);
-    c.setTextDatum(m5gfx::textdatum_t::top_center);
-    c.setTextColor(color, 0x100818u);
-    c.drawString(labels[active_fx], w / 2, 2);
-    const int track_x = w - 38;
-    const int track_y = 31;
-    const int track_h = h - 42;
-    c.drawRect(track_x, track_y, 18, track_h, 0x707078u);
-    float position = 0.5f;
-    if (active_fx == fx_filter_index) {
-      const int p = fx_param[active_fx];
-      position = p <= -25 ? (p + 50) / 50.0f
-               : p <= 0 ? 0.5f + (p + 25) / 125.0f
-                        : 0.7f + p * (0.3f / 50.0f);
-    } else if (active_fx == fx_delay_index) {
-      static constexpr float positions[] = { 0.08f, 0.5f, 0.75f, 0.94f };
-      position = positions[std::min<uint8_t>((uint8_t)fx_param[active_fx], 3)];
-    } else {
-      position = std::clamp<float>(fx_param[active_fx] / 100.0f, 0.0f, 1.0f);
-    }
-    const int marker_y = track_y + track_h - 1
-      - (int)lroundf(position * (track_h - 2));
-    c.fillRect(track_x + 2, marker_y - 2, 14, 5, color);
-    c.setTextSize(1);
-    c.setTextDatum(m5gfx::textdatum_t::middle_center);
-    c.setTextColor(0xFFFFFFu, 0x100818u);
-    char value[16];
-    if (active_fx == fx_delay_index) {
-      snprintf(value, sizeof(value), "%s GRID", delay_grid_labels[
-        std::min<uint8_t>((uint8_t)fx_param[active_fx], 3)]);
-    } else {
-      snprintf(value, sizeof(value), "%d", (int)fx_param[active_fx]);
-    }
-    c.drawString(value, (w - 48) / 2, 58);
-    c.setTextColor(0xA8A0B0u, 0x100818u);
-    c.drawString("TOUCH / TILT", (w - 48) / 2, h - 13);
-    push_wave_canvas();
-    return;
-  }
   c.fillScreen(0x100818u);
+
+  // Top Header: Large bold "EFCT" title + HOLD/LATCH badge (left) + Voice Loop pill (right)
   c.setFont(&fonts::efontJA_16_b);
   c.setTextSize(2);
-  c.setTextDatum(m5gfx::textdatum_t::middle_center);
-  c.setTextColor(0xD8B8F0u, 0x100818u);
-  c.drawString("FX", w / 2, h / 2 - 12);
-  c.drawFastHLine(28, h / 2 + 8, w - 56, 0x50405Cu);
+  c.setTextDatum(m5gfx::textdatum_t::top_center);
+  c.setTextColor(0xE8C8FFu, 0x100818u);
+  c.drawString("EFCT", w / 2, 6);
 
-  // FX target state is useful at rest, but parameter bars are intentionally
-  // omitted: every held effect starts from its musical default and the idle
-  // encoders now belong to Part selection.
-  c.setTextSize(1);
-  const uint8_t left_bits = fx_target_bits_for_pad_number(9);
-  const uint8_t right_bits = fx_target_bits_for_pad_number(10);
-  c.setTextColor(fx_target_group_enabled(fx_target_mask, left_bits)
-    ? 0xE8D8FFu : 0x584868u, 0x100818u);
-  c.drawString(fx_target_label_for_pad_number(9), w / 2 - 38, h / 2 + 28);
-  c.setTextColor(fx_target_group_enabled(fx_target_mask, right_bits)
-    ? 0xE8D8FFu : 0x584868u, 0x100818u);
-  c.drawString(fx_target_label_for_pad_number(10), w / 2 + 38, h / 2 + 28);
+  // Left Mode Pill (HOLD vs LATCH)
+  {
+    const uint32_t pill_bg = fx_latch_mode ? 0xB830E0u : 0x28243Cu;
+    const uint32_t pill_fg = fx_latch_mode ? 0xFFFFFFu : 0xB8B0D0u;
+    c.fillRoundRect(6, 10, 56, 20, 4, pill_bg);
+    c.setFont(&fonts::efontJA_10_b);
+    c.setTextSize(1);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    c.setTextColor(pill_fg, pill_bg);
+    c.drawString(fx_latch_mode ? "LATCH" : "HOLD", 6 + 28, 20);
+  }
+
+  // Right Voice Loop Pill if recorded
+  if (voice_looper.has_loop) {
+    const uint32_t pill_bg = voice_looper.muted ? button_red : button_green;
+    const uint32_t pill_fg = voice_looper.muted ? 0xFFFFFFu : 0x08080Cu;
+    char vbadge[12];
+    if (voice_looper.muted) { snprintf(vbadge, sizeof(vbadge), "V:MUTE"); }
+    else { snprintf(vbadge, sizeof(vbadge), "V:%uB", (unsigned)voice_looper.bars); }
+    const int pw = voice_looper.muted ? 54 : 42;
+    const int px = w - pw - 6;
+    c.fillRoundRect(px, 10, pw, 20, 4, pill_bg);
+    c.setFont(&fonts::efontJA_10_b);
+    c.setTextSize(1);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    c.setTextColor(pill_fg, pill_bg);
+    c.drawString(vbadge, px + pw / 2, 20);
+  }
+
+  c.drawFastHLine(16, 42, w - 32, 0x504068u);
+
+  // Lower Live DJ Status: Glowing chips of ALL active / stacked FX (zero confusing numbers!)
+  if (fx_active_mask != 0) {
+    struct fx_chip_t { const char* label; uint32_t color; };
+    fx_chip_t chips[6];
+    uint8_t count = 0;
+    static constexpr const char* chip_names[12] = {
+      "HPF", "ECHO FRZ", "SPINBACK", "HALF 0.5x",
+      "FIL", "GATE", "CRUSH", "DLY",
+      "REP 4", "REP 2", "REP 1", "REP 0.5"
+    };
+    for (uint8_t p = 0; p < 12 && count < 6; ++p) {
+      if ((fx_active_mask & (1u << p)) == 0) { continue; }
+      chips[count++] = { chip_names[p], efct_pad_accent_color(pad_display_number(p)) };
+    }
+    const int gap = 6;
+    const int chip_h = 28;
+    const int chip_y = 58;
+    const int chip_w = std::min<int>(136, (w - 16 - (int)(count - 1u) * gap) / (int)count);
+    const int total_w = (int)count * chip_w + (int)(count - 1u) * gap;
+    int cx = (w - total_w) / 2;
+    c.setFont(count >= 4 ? &fonts::efontJA_10_b : &fonts::efontJA_16_b);
+    c.setTextSize(1);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    for (uint8_t i = 0; i < count; ++i) {
+      c.fillRoundRect(cx, chip_y, chip_w, chip_h, 5, chips[i].color);
+      c.setTextColor(0x08080Cu, chips[i].color);
+      c.drawString(chips[i].label, cx + chip_w / 2, chip_y + chip_h / 2);
+      cx += chip_w + gap;
+    }
+  } else {
+    c.setFont(&fonts::efontJA_10_b);
+    c.setTextSize(1);
+    c.setTextDatum(m5gfx::textdatum_t::middle_center);
+    c.setTextColor(0xB8A8D0u, 0x100818u);
+    c.drawString(fx_latch_mode
+      ? "TAP PADS TO LATCH  (Fn3 HOLD: CLR)"
+      : "HOLD PADS FOR LIVE FX  (Fn3: LATCH)",
+      w / 2, h / 2 + 22);
+  }
   push_wave_canvas();
 }
 
@@ -8786,7 +8749,7 @@ static void draw_wave(void) {
     c.setTextSize(2);
     c.setTextColor(accent, background);
     c.drawString(title, w / 2, 17);
-    if (voice_looper.has_loop && is_custom_90s_page(current_page)) {
+    if (voice_looper.has_loop) {
       const uint32_t pill_bg = voice_looper.muted ? button_red : button_green;
       const uint32_t pill_fg = voice_looper.muted ? 0xFFFFFFu : 0x08080Cu;
       char vbadge[12];
@@ -8960,65 +8923,49 @@ static void draw_tabs(void) {
   // only the rounded buttons leaves selector pixels in their corners/gutters.
   d.fillRect(0, wave_y + wave_h, d.width(),
              tab_y + tab_h - (wave_y + wave_h), 0x101018u);
-  if (is_custom_90s_page(current_page)) {
-    static constexpr const char* const custom_tab_labels[4] = { "EFCT", "PLAY", "V-REC", "V-MUTE" };
-    const bool rec_blink = voice_looper.recording && (((M5.millis() / 220u) & 1u) == 0u);
-    for (int i = 0; i < 4; ++i) {
-      const int x = i * tab_w;
-      uint32_t bg = 0x282830u;
-      uint32_t fg = 0x9090A0u;
-      if (i == 0) {
-        if (current_mode == sampler_mode_t::mode_fx) {
-          bg = mode_info[(int)sampler_mode_t::mode_fx].screen_color;
-          fg = 0x000000u;
-        }
-      } else if (i == 1) {
-        if (current_mode == sampler_mode_t::mode_play) {
-          bg = mode_info[(int)sampler_mode_t::mode_play].screen_color;
-          fg = 0x000000u;
-        }
-      } else if (i == 2) {
-        if (voice_looper.recording) {
-          bg = rec_blink ? 0xFF2828u : 0xB81418u;
-          fg = 0xFFFFFFu;
-        } else if (voice_looper.has_loop) {
-          bg = 0x5C2228u;
-          fg = 0xFFE0E0u;
-        }
-      } else if (i == 3) {
-        if (!voice_looper.has_loop) {
-          bg = 0x282830u;
-          fg = 0x707080u;
-        } else if (voice_looper.muted) {
-          bg = button_red;
-          fg = 0xFFFFFFu;
-        } else {
-          bg = button_green;
-          fg = 0x000000u;
-        }
-      }
-      d.fillRoundRect(x + 2, tab_y, tab_w - 4, tab_h, 4, bg);
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(fg, bg);
-      d.drawString(custom_tab_labels[i], x + tab_w / 2, tab_y + tab_h / 2);
-    }
-    d.endWrite();
-    return;
-  }
-  for (int i = 0; i < tab_count; ++i) {
-    const auto& info = mode_info[i];
-    const bool active = (i == (int)current_mode);
+  // Global top-row 4 buttons across ALL pages: [EFCT] [PLAY] [V-REC] [V-MUTE]
+  static constexpr const char* const custom_tab_labels[4] = { "EFCT", "PLAY", "V-REC", "V-MUTE" };
+  const bool rec_blink = voice_looper.recording && (((M5.millis() / 220u) & 1u) == 0u);
+  for (int i = 0; i < 4; ++i) {
     const int x = i * tab_w;
-    d.fillRoundRect(x + 2, tab_y, tab_w - 4, tab_h, 4, active ? info.screen_color : 0x282830u);
+    uint32_t bg = 0x282830u;
+    uint32_t fg = 0x9090A0u;
+    if (i == 0) {
+      if (current_mode == sampler_mode_t::mode_fx) {
+        bg = mode_info[(int)sampler_mode_t::mode_fx].screen_color;
+        fg = 0x000000u;
+      }
+    } else if (i == 1) {
+      if (current_mode != sampler_mode_t::mode_fx) {
+        bg = mode_info[(int)sampler_mode_t::mode_play].screen_color;
+        fg = 0x000000u;
+      }
+    } else if (i == 2) {
+      if (voice_looper.recording) {
+        bg = rec_blink ? 0xFF2828u : 0xB81418u;
+        fg = 0xFFFFFFu;
+      } else if (voice_looper.has_loop) {
+        bg = 0x5C2228u;
+        fg = 0xFFE0E0u;
+      }
+    } else if (i == 3) {
+      if (!voice_looper.has_loop) {
+        bg = 0x282830u;
+        fg = 0x707080u;
+      } else if (voice_looper.muted) {
+        bg = button_red;
+        fg = 0xFFFFFFu;
+      } else {
+        bg = button_green;
+        fg = 0x000000u;
+      }
+    }
+    d.fillRoundRect(x + 2, tab_y, tab_w - 4, tab_h, 4, bg);
     d.setFont(&fonts::efontJA_16_b);
     d.setTextSize(1);
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
-    d.setTextColor(active ? 0x000000u : 0x9090A0u);
-    int tx = x + tab_w / 2;
-    int ty = tab_y + tab_h / 2;
-    d.drawString(info.name, tx, ty);
+    d.setTextColor(fg, bg);
+    d.drawString(custom_tab_labels[i], x + tab_w / 2, tab_y + tab_h / 2);
   }
   d.endWrite();
 }
@@ -9627,115 +9574,28 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
   }
   if (current_mode == sampler_mode_t::mode_fx) {
     const uint8_t number = pad_display_number((uint8_t)pad);
-    if (mixer_active) {
-      const mixer_part_t mapped_part = mixer_part_for_pad_number(number);
-      if (mapped_part != mixer_part_t::count) {
-        const uint8_t part = (uint8_t)mapped_part;
-        const uint32_t color = mixer_part_colors[part];
-        const uint32_t bg = active_mix().muted[part] ? 0x141418u : scale_rgb24(color, 1, 5);
-        d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::top_center);
-        d.setTextColor(active_mix().muted[part] ? 0x707078u : color, bg);
-        d.drawString(mixer_part_labels[part], x + pad_w / 2, y + 5);
-        char value[8];
-        snprintf(value, sizeof(value), active_mix().muted[part] ? "MUTE" : "%u%%",
-                 (unsigned)active_mix().volume[part]);
-        d.setTextDatum(m5gfx::textdatum_t::bottom_center);
-        d.drawString(value, x + pad_w / 2, y + cell_h - 5);
-        const bool held = pads[pad].pressed;
-        d.drawRoundRect(x, y, pad_w, cell_h, 6, held ? 0xFFFFFFu : color);
-        return;
-      }
-      if (number == 8) {
-        const bool enabled = loop_section_count > 1;
-        const uint32_t bg = enabled ? mixer_apply_bg : 0x101014u;
-        const uint32_t color = !enabled ? 0x505058u : pads[pad].pressed ? 0xFFFFFFu : mixer_apply_color;
-        d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
-        d.drawRoundRect(x, y, pad_w, cell_h, 6, enabled ? color : 0x282830u);
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(1);
-        d.setTextDatum(m5gfx::textdatum_t::middle_center);
-        d.setTextColor(color, bg);
-        d.drawString("APPLY", x + pad_w / 2, y + cell_h / 2 - 8);
-        d.drawString("S1-S4", x + pad_w / 2, y + cell_h / 2 + 8);
-        return;
-      }
-      if (number >= 9 && number <= 12) {
-        const uint8_t scene = number - 9;
-        const bool valid = mixer_snapshot[scene].valid;
-        const bool selected = pads[pad].pressed;
-        const bool applied = active_mix().scene == (int8_t)scene;
-        static constexpr uint32_t scene_color = 0x80D0FFu;
-        const uint32_t bg = applied ? scene_color : 0x08080Cu;
-        const uint32_t text = applied ? 0x08080Cu
-          : valid ? scene_color : 0x909098u;
-        const uint32_t frame = selected ? 0xFFFFFFu
-          : valid ? scene_color : 0x202028u;
-        d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, bg);
-        d.setFont(&fonts::efontJA_16_b);
-        d.setTextSize(2);
-        d.setTextDatum(m5gfx::textdatum_t::middle_center);
-        d.setTextColor(text, bg);
-        char label[2] = { (char)('A' + scene), 0 };
-        d.drawString(label, x + pad_w / 2, y + cell_h / 2);
-        d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
-        if (valid || selected || applied) {
-          d.drawRoundRect(x + 1, y + 1, pad_w - 2, cell_h - 2, 5, frame);
-        }
-        return;
-      }
-      d.drawRoundRect(x, y, pad_w, cell_h, 6, 0x282830u);
-      return;
-    }
     const char* line1 = "";
     const char* line2 = "";
-    uint32_t accent = 0x606068u;
+    const uint32_t accent = efct_pad_accent_color(number);
     switch (number) {
-    case 1: line1 = "REP"; line2 = "4"; accent = fx_control_colors[fx_repeat_index]; break;
-    case 2: line1 = "REP"; line2 = "2"; accent = fx_control_colors[fx_repeat_index]; break;
-    case 3: line1 = "REP"; line2 = "1"; accent = fx_control_colors[fx_repeat_index]; break;
-    case 4: line1 = "REP"; line2 = "0.5"; accent = fx_control_colors[fx_repeat_index]; break;
-    case 5: line1 = "FIL"; accent = fx_control_colors[fx_filter_index]; break;
-    case 6: line1 = "GATE"; accent = fx_control_colors[fx_gater_index]; break;
-    case 7: line1 = "CRUSH"; accent = fx_control_colors[fx_crusher_index]; break;
-    case 8: line1 = "DLY"; line2 = delay_grid_labels[std::min<uint8_t>(
-      (uint8_t)fx_param[fx_delay_index], (uint8_t)delay_grid_option_count - 1u)];
-      accent = fx_control_colors[fx_delay_index]; break;
-    case 9: line1 = fx_target_label_for_pad_number(9); break;
-    case 10: line1 = fx_target_label_for_pad_number(10); break;
-    case 12: line1 = "TAPE"; line2 = "STOP"; accent = fx_tape_stop_color; break;
+    case 1:  line1 = "REP";  line2 = "4";    break;
+    case 2:  line1 = "REP";  line2 = "2";    break;
+    case 3:  line1 = "REP";  line2 = "1";    break;
+    case 4:  line1 = "REP";  line2 = "0.5";  break;
+    case 5:  line1 = "FIL";  break;
+    case 6:  line1 = "GATE"; break;
+    case 7:  line1 = "CRUSH"; break;
+    case 8:  line1 = "DLY";  break;
+    case 9:  line1 = "HPF";  break;
+    case 10: line1 = "ECHO"; line2 = "FRZ";  break;
+    case 11: line1 = "SPIN"; line2 = "BACK"; break;
+    case 12: line1 = "HALF"; line2 = "0.5x"; break;
     default: break;
     }
-    if (number == 9 || number == 10) {
-      const uint8_t bit = fx_target_bits_for_pad_number(number);
-      const uint8_t shown_mask = fx_target_pending_mask ? fx_target_pending_mask
-                                                        : fx_target_mask;
-      const bool enabled = fx_target_group_enabled(shown_mask, bit);
-      const bool pressed = pads[pad].pressed;
-      const uint32_t background = enabled ? (pressed ? 0xF0E8FFu : 0xD0C0ECu)
-                                          : 0x18121Eu;
-      const uint32_t text = enabled ? 0x160C20u : 0xB8A0D0u;
-      const uint32_t frame = pressed ? 0xFFFFFFu : enabled ? 0xE8D8FFu : 0x584868u;
-      d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, background);
-      d.setFont(&fonts::efontJA_16_b);
-      d.setTextSize(1);
-      d.setTextDatum(m5gfx::textdatum_t::middle_center);
-      d.setTextColor(text, background);
-      d.drawString(line1, x + pad_w / 2, y + cell_h / 2);
-      d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
-      if (enabled || pressed) {
-        d.drawRoundRect(x + 1, y + 1, pad_w - 2, cell_h - 2, 5, frame);
-      }
-      return;
-    }
-    const bool selected = fx_pad_active == pad;
-    const bool assigned = line1[0] != 0;
-    const uint32_t background = assigned ? (selected ? accent : 0x18181Eu)
-                                         : pad_off_background(empty_color);
-    const uint32_t text = assigned ? (selected ? 0x08080Cu : accent) : 0x606068u;
-    const uint32_t frame = assigned ? (selected ? 0xFFFFFFu : accent) : 0x282830u;
+    const bool selected = (fx_active_mask & (1u << pad)) != 0;
+    const uint32_t background = selected ? accent : 0x18181Eu;
+    const uint32_t text = selected ? 0x08080Cu : accent;
+    const uint32_t frame = selected ? 0xFFFFFFu : accent;
     d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, background);
     d.setFont(&fonts::efontJA_16_b);
     d.setTextSize(1);
@@ -10215,7 +10075,8 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
   const bool custom_90s_fn2_page = (current_page == performance_page_t::tr909
                                  || current_page == performance_page_t::tb303
                                  || current_page == performance_page_t::ep90s);
-  const bool custom_90s_fn2_mute = fn == 1 && current_mode == sampler_mode_t::mode_play
+  const bool custom_90s_fn2_mute = fn == 1
+      && (current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_fx)
       && custom_90s_fn2_page && edit_pad < 0
       && !post_chop_prompt_active && !post_chop_fn2_engaged && !post_chop_fn3_engaged;
   const bool custom_90s_fn2_active = custom_90s_fn2_mute
@@ -10246,6 +10107,10 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
     } else {
       bg = free_on ? 0x625098u : 0x242432u;
     }
+  }
+  if (fn == 2 && current_mode == sampler_mode_t::mode_fx && edit_pad < 0
+   && !post_chop_prompt_active && !post_chop_fn2_engaged && !post_chop_fn3_engaged) {
+    bg = fx_latch_mode ? (active ? 0xD858FFu : 0xA028C8u) : (active ? 0x484068u : 0x242432u);
   }
   d.fillRoundRect(x, y, fn_w, cell_h, 6, bg);
 
@@ -10330,7 +10195,12 @@ static void draw_fn_content(m5gfx::LovyanGFX& d, int fn, int origin_x = 0, int o
     } else if (fn == 1) {
       draw_icon(d, icon_t::mute, cx, cy, s, color, bg);
     } else {
-      draw_mixer_faders(d, cx, cy, active ? 0xFFFFFFu : 0xC8A8FFu, bg);
+      d.setFont(&fonts::efontJA_10_b);
+      d.setTextSize(1);
+      d.setTextDatum(m5gfx::textdatum_t::middle_center);
+      d.setTextColor(fx_latch_mode ? 0xFFFFFFu : 0xC8B8E8u, bg);
+      d.drawString(fx_latch_mode ? "LATCH" : "HOLD", cx, cy - 7);
+      d.drawString(fx_latch_mode ? "ON" : "MODE", cx, cy + 7);
     }
     break; }
   case sampler_mode_t::mode_rec:
@@ -17888,7 +17758,7 @@ static void reset_sampler_preferences(void)
     sampler_audio_t::setFx(i, false, fx_param[i]);
   }
   fx_selected = fx_filter_index;
-  fx_target_mask = sampler_audio_t::fx_target_live;
+  fx_target_mask = sampler_audio_t::fx_target_all;
   fx_target_pending_mask = 0;
   sampler_audio_t::setFxTargetMask(fx_target_mask);
   sampler_audio_t::setMasterDelay(false);
@@ -31530,6 +31400,9 @@ static bool toggle_current_pad_mute(int pad)
 
 static bool handle_mute_pad_gesture(int pad)
 {
+  if (current_mode == sampler_mode_t::mode_fx) {
+    return false;
+  }
   if (!fn_pressed[1]
    || (!common_fn_mode() && current_mode != sampler_mode_t::mode_rec)) {
     return false;
@@ -32550,8 +32423,7 @@ static void pad_press(int pad, uint8_t velocity) {
     return;
   }
   if (current_mode == sampler_mode_t::mode_fx) {
-    if (mixer_active) { mixer_pad_press(pad); }
-    else { fx_pad_press(pad); }
+    fx_pad_press(pad);
     return;
   }
   if (current_page == performance_page_t::music) {
@@ -32742,10 +32614,7 @@ static void pad_release(int pad) {
     return;
   }
   if (current_mode == sampler_mode_t::mode_fx) {
-    if (mixer_active) { mixer_pad_release(pad); }
-    else { fx_pad_release(pad); }
-    // FX controls change both their frame and their filled role surface.
-    // Do not let the normal Pad-frame path overwrite that palette on release.
+    fx_pad_release(pad);
     request_pad_draw(pad);
     return;
   }
@@ -33759,6 +33628,10 @@ static void set_mode(sampler_mode_t mode) {
     // after entering FX mode; Master Speed/Pitch stays active across all modes.
     set_pad_repeat_mode(pad_repeat_mode_t::none);
     cancel_live_pitch_bend_levers();
+    mixer_active = false;
+    fx_target_mask = sampler_audio_t::fx_target_all;
+    fx_target_pending_mask = 0;
+    sampler_audio_t::setFxTargetMask(fx_target_mask);
     sampler_audio_t::setDeckBufferEnabled(true);
   }
   cancel_sample_move();
@@ -33771,7 +33644,7 @@ static void set_mode(sampler_mode_t mode) {
   const bool leaving_fx = current_mode == sampler_mode_t::mode_fx
                        && mode != sampler_mode_t::mode_fx;
   if (leaving_fx) {
-    const bool transient_fx_surface = mixer_active || fx_pad_active >= 0;
+    const bool transient_fx_surface = mixer_active || fx_active_mask != 0 || fx_pad_active >= 0;
     for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
       sampler_audio_t::setFxActive(i, false);
     }
@@ -33782,13 +33655,15 @@ static void set_mode(sampler_mode_t mode) {
     }
     loop_repeat_set_active(false);
     sampler_audio_t::setMasterDelay(false);
+    sampler_audio_t::setMasterSpinback(false);
+    sampler_audio_t::setMasterHalfSpeed(false);
     reset_master_scratch_control(true);
     sampler_audio_t::setTapeStop(false);
+    fx_active_mask = 0;
     fx_pad_active = -1;
     fx_touch_screen_pressed = false;
-    if (fx_target_pending_mask != 0) {
-      apply_fx_target(fx_target_pending_mask, false);
-    }
+    fx_fn3_held = false;
+    fx_fn3_long_fired = false;
     if (mixer_active) { cancel_mixer_gestures(); }
     mixer_active = false;
     if (transient_fx_surface) {
@@ -33829,241 +33704,313 @@ static void volume_add(int diff) {
   request_header_draw();
 }
 
-static uint32_t fx_delay_frames(void)
+static uint32_t efct_grid_step_ms(void)
 {
-  const uint8_t index = std::min<uint8_t>(
-    (uint8_t)fx_param[fx_delay_index], (uint8_t)delay_grid_option_count - 1u);
-  const uint32_t step_ms = loop_quantize_step_ms(
-    loop_display_length_ms(M5.millis()));
-  const uint64_t duration_twice_ms = (uint64_t)step_ms * delay_half_steps[index];
+  if (loop_playing && loop_length_fixed && loop_length_msec != 0) {
+    return loop_quantize_step_ms(loop_length_msec);
+  }
+  return std::max<uint32_t>(1u, voice_loop_bar_ms() / 16u);
+}
+
+static uint32_t fx_delay_frames(uint8_t grids)
+{
+  const uint32_t step_ms = efct_grid_step_ms();
+  const uint64_t duration_ms = (uint64_t)step_ms * std::max<uint8_t>(1u, grids);
   return (uint32_t)std::max<uint64_t>(1,
-    ((uint64_t)sampler_audio_t::sample_rate * duration_twice_ms) / 2000u);
+    ((uint64_t)sampler_audio_t::sample_rate * duration_ms) / 1000u);
+}
+
+static bool efct_is_filter_pad(int pad)
+{
+  const uint8_t n = pad_display_number((uint8_t)pad);
+  return n == 5u || n == 9u; // FIL (P4) or HPF (P0)
+}
+
+static bool efct_is_deck_pad(int pad)
+{
+  const uint8_t n = pad_display_number((uint8_t)pad);
+  return (n >= 1u && n <= 4u) || n == 8u || n == 10u || n == 11u || n == 12u;
+}
+
+static bool efct_any_deck_pad_active(void)
+{
+  for (int p = 0; p < (int)def::pad::pad_count; ++p) {
+    if ((fx_active_mask & (1u << p)) && efct_is_deck_pad(p)) { return true; }
+  }
+  return false;
 }
 
 static void fx_set_active(uint8_t index, bool active)
 {
-  if (index > fx_tape_stop_index) { return; }
-  if (active && index <= fx_crusher_index) { fx_selected = index; }
-  if (active && index == fx_delay_index) { fx_selected = fx_delay_index; }
+  const uint32_t now = M5.millis();
   if (index == fx_tape_stop_index) {
     if (active) {
-      // Tape Stop and Scratch share one Deck Buffer. The most recent gesture
-      // wins, and the other reader is released before this Pad becomes active.
       reset_master_scratch_control(true);
-      // Tape Stop reacts immediately, but its brake length follows two
-      // musical Note Grids whenever a real loop/Audio Beat has established one.
-      // Free play has no trustworthy grid, so keep the deliberate 660ms feel.
-      uint32_t duration_ms = 660;
-      if (loop_length_fixed && loop_length_msec != 0) {
-        duration_ms = loop_quantize_step_ms(loop_length_msec) * 2u;
-      }
+      const uint32_t duration_ms = efct_grid_step_ms() * 2u;
       sampler_audio_t::setTapeStopDurationMs(duration_ms);
     }
     sampler_audio_t::setTapeStop(active);
     request_wave_draw();
     return;
   }
+  if (index == fx_half_speed_index) {
+    if (active) {
+      reset_master_scratch_control(true);
+      const uint32_t bar_ms = std::min<uint32_t>(voice_loop_bar_ms(), 1800u);
+      const uint32_t cycle_frames = (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * bar_ms) / 1000u);
+      sampler_audio_t::setMasterHalfSpeedCycleFrames(cycle_frames);
+    }
+    sampler_audio_t::setMasterHalfSpeed(active);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_spinback_index) {
+    if (active) {
+      reset_master_scratch_control(true);
+    }
+    sampler_audio_t::setMasterSpinback(active);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_echo_freeze_index) {
+    if (active) {
+      reset_master_scratch_control(true);
+      sampler_audio_t::setMasterDelayFrames(fx_delay_frames(2)); // Tight 1/8th hypnotic echo freeze
+    }
+    sampler_audio_t::setMasterDelayFreeze(active);
+    request_wave_draw();
+    return;
+  }
   if (index == fx_delay_index) {
     if (active) {
       reset_master_scratch_control(true);
-      sampler_audio_t::setMasterDelayFrames(fx_delay_frames());
+      sampler_audio_t::setMasterDelayFrames(fx_delay_frames(3)); // Dotted 1/8th dub delay
     }
     sampler_audio_t::setMasterDelay(active);
-  } else if (index == fx_repeat_index) {
-    loop_repeat_set_active(active);
-  } else {
-    sampler_audio_t::setFx(index, active, fx_param[index]);
-    if (index == fx_gater_index) {
-      if (active) {
-        // Period alone is not enough for a musical gate: anchor its phase to
-        // the current Beat/Rec Loop position instead of the pad press time.
-        const uint32_t phase_ms = loop_playing && loop_length_fixed
-                               && loop_length_msec != 0
-          ? loop_pos_ms(M5.millis()) : 0;
-        sampler_audio_t::setFxGaterTransportPhaseMs(phase_ms);
-      }
-      if (active != espnow_gater_active) {
-        espnow_gater_active = active;
-        const uint8_t val = (uint8_t)std::clamp<int>(fx_param[fx_gater_index], 0, 100);
-        espnow::enqueueFx(BEAT_FX_GATER, active, val, beat_dance_bpm_x10(),
-                          beat_dance_flags(active));
-      }
-    }
+    request_wave_draw();
+    return;
   }
-  // Fn labels do not depend on momentary FX state. Redrawing all three here
-  // delayed the pressed Pad feedback and the next audio gesture.
-  request_wave_draw();
+  if (index == fx_repeat_index) {
+    loop_repeat_set_active(active);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_hpf_index) {
+    if (active) {
+      fx_filter_start_ms = now;
+      fx_mod_last_ms = now;
+      fx_param[fx_filter_index] = 28; // Clean HPF bass cut opening, rises to +46
+    }
+    sampler_audio_t::setFx(fx_filter_index, active, fx_param[fx_filter_index]);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_filter_index) {
+    if (active) {
+      fx_filter_start_ms = now;
+      fx_mod_last_ms = now;
+      fx_param[fx_filter_index] = -30; // Smooth resonant LPF auto-sweep center
+    }
+    sampler_audio_t::setFx(fx_filter_index, active, fx_param[fx_filter_index]);
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_gater_index) {
+    if (active) {
+      fx_param[fx_gater_index] = 55; // Crisp 16th-note trance gate
+      sampler_audio_t::setFxQuantizeStepMs(efct_grid_step_ms());
+      const uint32_t bar_ms = voice_loop_bar_ms();
+      const uint32_t phase_ms = voice_loop_clock_phase_ms(now, bar_ms);
+      sampler_audio_t::setFxGaterTransportPhaseMs(phase_ms);
+    }
+    sampler_audio_t::setFx(fx_gater_index, active, fx_param[fx_gater_index]);
+    if (active != espnow_gater_active) {
+      espnow_gater_active = active;
+      espnow::enqueueFx(BEAT_FX_GATER, active, active ? 55u : 0u, beat_dance_bpm_x10(),
+                        beat_dance_flags(active));
+    }
+    request_wave_draw();
+    return;
+  }
+  if (index == fx_crusher_index) {
+    if (active) {
+      fx_param[fx_crusher_index] = 58; // Punchy retro 8-bit bitcrush
+    }
+    sampler_audio_t::setFx(fx_crusher_index, active, fx_param[fx_crusher_index]);
+    request_wave_draw();
+    return;
+  }
+}
+
+static void fx_clear_all(bool redraw)
+{
+  for (uint8_t i = fx_filter_index; i <= fx_crusher_index; ++i) {
+    sampler_audio_t::setFxActive(i, false);
+  }
+  if (espnow_gater_active) {
+    espnow_gater_active = false;
+    espnow::enqueueFx(BEAT_FX_GATER, false, 0u, beat_dance_bpm_x10(),
+                      beat_dance_flags(false));
+  }
+  loop_repeat_set_active(false);
+  sampler_audio_t::setMasterDelay(false);
+  sampler_audio_t::setMasterSpinback(false);
+  sampler_audio_t::setMasterHalfSpeed(false);
+  sampler_audio_t::setTapeStop(false);
+  reset_master_scratch_control(true);
+  fx_active_mask = 0;
+  fx_pad_active = -1;
+  fx_touch_screen_pressed = false;
+  if (redraw) {
+    request_grid_draw();
+    request_wave_draw();
+    update_all_leds();
+  }
 }
 
 static void apply_fx_target(uint8_t mask, bool announce)
 {
-  mask &= sampler_audio_t::fx_target_all;
-  if (mask == 0) { mask = sampler_audio_t::fx_target_all; }
-  fx_target_mask = mask;
+  (void)mask;
+  (void)announce;
+  // Always route ALL active audio (Baseline + 909/808/303 + Voice Loop + Music) through EFCT.
+  fx_target_mask = sampler_audio_t::fx_target_all;
   fx_target_pending_mask = 0;
-  sampler_audio_t::setFxTargetMask(mask);
-  request_pad_draw(display_order_to_pad(8));
-  request_pad_draw(display_order_to_pad(9));
-  if (!announce) { return; }
-  const bool music_present = sampler_music_player_t::hasTrack();
-  const char* label = music_present
-    ? mask == sampler_audio_t::fx_target_all ? "LIVE + MUSIC"
-      : mask == sampler_audio_t::fx_target_live ? "LIVE"
-      : mask == sampler_audio_t::fx_target_music ? "MUSIC" : "LIVE + MUSIC"
-    : mask == sampler_audio_t::fx_target_live ? "BEAT + PARTS"
-      : mask == sampler_audio_t::fx_target_beat ? "BEAT" : "PARTS";
-  char message[28];
-  snprintf(message, sizeof(message), "FX TARGET: %s", label);
-  show_status_message(message, 1500, false);
+  sampler_audio_t::setFxTargetMask(fx_target_mask);
 }
 
 static void normalize_fx_target_for_music_presence(bool present)
 {
-  uint8_t mask = fx_target_mask & sampler_audio_t::fx_target_all;
-  if (present) {
-    const uint8_t live = mask & sampler_audio_t::fx_target_live;
-    const bool music = (mask & sampler_audio_t::fx_target_music) != 0u;
-    // Old projects only knew BEAT/PARTS. Preserve a single old selection as
-    // LIVE, while the old combined selection naturally becomes both decks.
-    if (!music) {
-      mask = live == sampler_audio_t::fx_target_live
-        ? sampler_audio_t::fx_target_all : sampler_audio_t::fx_target_live;
-    } else {
-      mask = live ? sampler_audio_t::fx_target_all
-                  : sampler_audio_t::fx_target_music;
-    }
-  } else {
-    mask &= sampler_audio_t::fx_target_live;
-    if (mask == 0u) { mask = sampler_audio_t::fx_target_live; }
-  }
-  apply_fx_target(mask, false);
+  (void)present;
+  apply_fx_target(sampler_audio_t::fx_target_all, false);
   request_wave_draw();
+}
+
+static void fx_deactivate_pad(int pad)
+{
+  if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  const uint16_t bit = (uint16_t)(1u << pad);
+  if ((fx_active_mask & bit) == 0) { return; }
+  fx_active_mask &= (uint16_t)~bit;
+  const uint8_t number = pad_display_number((uint8_t)pad);
+  const int8_t fx = fx_index_for_pad_number(number);
+  if (fx >= 0) { fx_set_active((uint8_t)fx, false); }
+  if (fx_pad_active == pad) { fx_pad_active = -1; }
+  request_urgent_pad_draw(pad);
+  update_pad_led(pad);
 }
 
 static void fx_pad_press(int pad)
 {
+  if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
   const uint8_t number = pad_display_number((uint8_t)pad);
-  if (number == 9 || number == 10) {
-    // Target controls are release-edge toggles. This keeps their interaction
-    // visibly different from the hold-to-apply FX pads above them.
-    request_urgent_pad_draw(pad);
+  const int8_t fx = fx_index_for_pad_number(number);
+  if (fx < 0) { return; }
+
+  // LATCH mode: tapping an already-active pad toggles it OFF cleanly!
+  const uint16_t bit = (uint16_t)(1u << pad);
+  if (fx_latch_mode && (fx_active_mask & bit) != 0) {
+    fx_deactivate_pad(pad);
+    request_wave_draw();
     return;
   }
-  int fx = -1;
-  int repeat_index = -1;
-  if (number >= 1 && number <= 4) {
-    if (!sampler_audio_t::masterRepeatAvailable()) {
-      show_status_message("REPEAT UNAVAILABLE", 1800, false);
-      return;
-    }
-    fx = fx_repeat_index;
-    // Repeat options are {8, 4, 2, 1, 0.5}; pads expose 4 through 0.5.
-    repeat_index = number;
-  } else if (number == 5) {
-    fx = fx_filter_index;
-  } else if (number == 6) {
-    fx = fx_gater_index;
-  } else if (number == 7) {
-    fx = fx_crusher_index;
-  } else if (number == 8) {
-    if (!sampler_audio_t::masterDelayAvailable()) {
-      show_status_message("DELAY UNAVAILABLE", 1800, false);
-      return;
-    }
-    fx = fx_delay_index;
-  } else if (number == 12) {
-    if (!sampler_audio_t::tapeStopAvailable()) {
-      show_status_message("TAPE STOP UNAVAILABLE", 1800, false);
-      return;
-    }
-    fx = fx_tape_stop_index;
-  }
-  if (fx < 0) { return; }
-  motion_yaw_end(motion_yaw_owner_t::fx);
 
+  // Availability checks for Deck Buffer effects
+  if (fx == fx_repeat_index && !sampler_audio_t::masterRepeatAvailable()) {
+    show_status_message("REPEAT UNAVAILABLE", 1400, false);
+    return;
+  }
+  if ((fx == fx_delay_index || fx == fx_echo_freeze_index) && !sampler_audio_t::masterDelayAvailable()) {
+    show_status_message("DELAY UNAVAILABLE", 1400, false);
+    return;
+  }
+  if (fx == fx_spinback_index && !sampler_audio_t::masterSpinbackAvailable()) {
+    show_status_message("SPINBACK UNAVAILABLE", 1400, false);
+    return;
+  }
+  if (fx == fx_half_speed_index && !sampler_audio_t::masterHalfSpeedAvailable()) {
+    show_status_message("HALF UNAVAILABLE", 1400, false);
+    return;
+  }
+
+  // Ensure ALL audio buses (Baseline + 909/808/303 + Voice + Music) route through EFCT
+  if (fx_target_mask != sampler_audio_t::fx_target_all) {
+    apply_fx_target(sampler_audio_t::fx_target_all, false);
+  }
+
+  // Multi-FX stacking: only deactivate conflicting pads in the SAME exclusive DSP group
+  // (Filter group: HPF <-> FIL; Deck group: ECHO FRZ / SPINBACK / HALF / DLY / REP 4..0.5).
+  // GATE & CRUSH stack freely with Filter AND with any Deck FX!
   bool preserve_repeat_start = false;
-  if (fx_pad_active >= 0) {
-    const uint8_t old_number = pad_display_number((uint8_t)fx_pad_active);
-    const int8_t old_fx = fx_index_for_pad_number(old_number);
-    preserve_repeat_start = fx == fx_repeat_index && old_fx == fx_repeat_index
-      && (loop_repeat_armed || loop_repeat_running);
-    if (fx_pad_active != pad) {
-      if (!preserve_repeat_start && old_fx >= 0) { fx_set_active((uint8_t)old_fx, false); }
-      request_urgent_pad_draw(fx_pad_active);
+  if (efct_is_filter_pad(pad)) {
+    for (int other = 0; other < (int)def::pad::pad_count; ++other) {
+      if (other != pad && (fx_active_mask & (1u << other)) && efct_is_filter_pad(other)) {
+        fx_active_mask &= (uint16_t)~(1u << other);
+        request_urgent_pad_draw(other);
+        update_pad_led(other);
+      }
+    }
+  } else if (efct_is_deck_pad(pad)) {
+    for (int other = 0; other < (int)def::pad::pad_count; ++other) {
+      if (other == pad || (fx_active_mask & (1u << other)) == 0 || !efct_is_deck_pad(other)) { continue; }
+      const uint8_t old_num = pad_display_number((uint8_t)other);
+      const int8_t old_fx = fx_index_for_pad_number(old_num);
+      if (fx == fx_repeat_index && old_fx == fx_repeat_index
+       && (loop_repeat_armed || loop_repeat_running)) {
+        preserve_repeat_start = true;
+        fx_active_mask &= (uint16_t)~(1u << other);
+        request_urgent_pad_draw(other);
+        update_pad_led(other);
+      } else {
+        fx_deactivate_pad(other);
+      }
     }
   }
-  if (repeat_index >= 0) { fx_param[fx_repeat_index] = (int8_t)repeat_index; }
-  fx_pad_active = pad;
-  const bool motion_effect = fx == fx_filter_index || fx == fx_gater_index
-                          || fx == fx_crusher_index || fx == fx_delay_index;
-  if (motion_effect) {
-    // Each touch effect starts at an audible centre. Motion then replaces the
-    // touch position over the same +/-60-degree up/down tilt gesture.
-    fx_param[fx] = fx == fx_filter_index ? -25
-                 : fx == fx_delay_index ? 1 : 50;
-    fx_selected = (uint8_t)fx;
+
+  if (fx == fx_repeat_index) {
+    // Repeat options are {8, 4, 2, 1, 0.5}; pads #1..#4 map to indices 1..4 (4, 2, 1, 0.5 Grid)
+    fx_param[fx_repeat_index] = (int8_t)number;
   }
+  fx_active_mask |= bit;
+  fx_pad_active = pad;
   if (preserve_repeat_start) {
-    // Switching Repeat 4 -> 2 (or similar) changes only its window width.
-    // The quantized start position chosen by the first button stays fixed.
     fx_selected = fx_repeat_index;
     loop_repeat_update_width_preserving_start();
     request_wave_draw();
   } else {
     fx_set_active((uint8_t)fx, true);
   }
-  if (motion_effect) { fx_motion_pitch_begin(M5.millis()); }
   request_urgent_pad_draw(pad);
+  update_pad_led(pad);
 }
 
 static void fx_pad_release(int pad)
 {
-  const uint8_t number = pad_display_number((uint8_t)pad);
-  if (number == 9 || number == 10) {
-    const uint8_t bit = fx_target_bits_for_pad_number(number);
-    const uint8_t base = fx_target_pending_mask ? fx_target_pending_mask
-                                                : fx_target_mask;
-    uint8_t next = fx_target_group_enabled(base, bit)
-      ? (uint8_t)(base & ~bit) : (uint8_t)(base | bit);
-    if (next == 0) {
-      show_status_message("KEEP ONE FX TARGET", 1600, false);
-      request_urgent_pad_draw(pad);
-      return;
-    }
-    if (fx_pad_active >= 0) {
-      fx_target_pending_mask = next;
-      show_status_message("FX TARGET QUEUED", 1200, false);
-    } else {
-      apply_fx_target(next, true);
-    }
-    request_urgent_pad_draw(pad);
-    return;
-  }
-  if (fx_pad_active != pad) { return; }
-  const int8_t fx = fx_index_for_pad_number(number);
-  if (fx >= 0) { fx_set_active((uint8_t)fx, false); }
-  fx_touch_screen_pressed = false;
-  motion_yaw_end(motion_yaw_owner_t::fx);
-  fx_pad_active = -1;
-  request_urgent_pad_draw(pad);
-  if (fx_target_pending_mask != 0) {
-    const uint8_t pending = fx_target_pending_mask;
-    fx_target_pending_mask = 0;
-    apply_fx_target(pending, true);
-  }
+  if (pad < 0 || pad >= (int)def::pad::pad_count) { return; }
+  if (fx_latch_mode) { return; } // LATCH mode keeps pads active until tapped again or Fn3 clear
+  fx_deactivate_pad(pad);
+  request_wave_draw();
 }
 
-// FX Repeat is a hold effect.  The normal release edge handles it first, but
-// this also recovers if a very busy audio frame ever loses that edge.
+// FX Repeat guard: in HOLD mode recover if a busy frame ever misses a release edge;
+// in LATCH mode keep Repeat running as long as a Repeat pad bit is set in fx_active_mask.
 static bool loop_repeat_control_held(uint32_t now)
 {
-  if (fx_pad_active < 0 || fx_pad_active >= (int)def::pad::pad_count
-   || pad_display_number((uint8_t)fx_pad_active) > 4
-   || kp::system_registry == nullptr) {
+  int rep_pad = -1;
+  for (int p = 0; p < (int)def::pad::pad_count; ++p) {
+    if ((fx_active_mask & (1u << p)) && pad_display_number((uint8_t)p) <= 4u) {
+      rep_pad = p;
+      break;
+    }
+  }
+  if (rep_pad < 0 || kp::system_registry == nullptr) {
     loop_repeat_release_confirm_msec = 0;
     return false;
   }
-  const int button = pad_to_button((uint8_t)fx_pad_active);
+  if (fx_latch_mode) {
+    loop_repeat_release_confirm_msec = 0;
+    return true;
+  }
+  const int button = pad_to_button((uint8_t)rep_pad);
   const bool held = button >= 0
     && (kp::system_registry->internal_input.getButtonBitmask() & (1u << button));
   if (held) {
@@ -34157,66 +34104,55 @@ static void fx_set_touch_position(uint8_t index, float position)
 
 static int8_t active_touch_fx_index(void)
 {
-  if (current_mode != sampler_mode_t::mode_fx || mixer_active || fx_pad_active < 0) {
-    return -1;
-  }
-  const int8_t index = fx_index_for_pad_number(
-    pad_display_number((uint8_t)fx_pad_active));
-  return index == fx_filter_index || index == fx_gater_index
-      || index == fx_crusher_index || index == fx_delay_index ? index : -1;
+  // Step 5.5: EFCT uses clean 1-button musical presets / auto-modulation with zero touch slider clutter.
+  return -1;
 }
 
 static void handle_fx_touch(int y, bool pressed)
 {
-  const int8_t index = active_touch_fx_index();
-  if (index < 0) { fx_touch_screen_pressed = false; return; }
-  fx_touch_screen_pressed = pressed;
-  if (!pressed) {
-    // Establish a fresh zero angle after direct screen control. Otherwise the
-    // integrated motion value could jump back to its pre-touch position.
-    fx_motion_pitch_begin(M5.millis());
-    return;
-  }
-  const int height = std::max<int>(1, M5.Display.height() - 1);
-  y = std::clamp<int>(y, 0, height);
-  fx_set_touch_position((uint8_t)index, 1.0f - (float)y / height);
+  (void)y;
+  (void)pressed;
+  fx_touch_screen_pressed = false;
 }
 
 static void service_fx_mixer_motion(uint32_t now)
 {
-  float angle = 0.0f;
-  if (motion_yaw_owner == motion_yaw_owner_t::mixer) {
-    if (!mixer_active || mixer_held_part < 0) {
-      motion_yaw_end(motion_yaw_owner_t::mixer);
-      return;
-    }
-    if (!motion_yaw_update(motion_yaw_owner_t::mixer, now, &angle)) { return; }
-    // Three degrees is one existing mixer increment (5%). Using the existing
-    // path preserves mute-to-fade-in behaviour and all part gain clamping.
-    const int step = (int)(angle / 3.0f);
-    if (step != motion_yaw_last_step) {
-      mixer_volume_add(step - motion_yaw_last_step);
-      motion_yaw_last_step = step;
-    }
-    return;
+  if (current_mode != sampler_mode_t::mode_fx) { return; }
+
+  // Fn3 450ms long-press clears all active/latched EFCT immediately
+  if (fx_fn3_held && !fx_fn3_long_fired
+   && (uint32_t)(now - fx_fn3_press_ms) >= fx_fn3_clear_hold_ms) {
+    fx_fn3_long_fired = true;
+    fx_clear_all(true);
+    show_status_message("EFCT CLEARED", 1000, false);
+    request_fn_draw(2);
+    update_fn_led(2);
   }
 
-  if (motion_yaw_owner != motion_yaw_owner_t::fx) { return; }
-  if (fx_pad_active < 0) {
-    motion_yaw_end(motion_yaw_owner_t::fx);
-    return;
+  // Gentle beat-synced background modulation for FIL (smooth LPF wave) and HPF (rising buildup sweep)
+  if ((uint32_t)(now - fx_mod_last_ms) >= 30u) {
+    fx_mod_last_ms = now;
+    const bool hpf_on = (fx_active_mask & (1u << 0)) != 0; // P0 (#9)
+    const bool fil_on = (fx_active_mask & (1u << 4)) != 0; // P4 (#5)
+    if (hpf_on) {
+      const uint32_t sweep_ms = std::max<uint32_t>(1200u, voice_loop_bar_ms() * 2u);
+      const float t = std::min<float>(1.0f, (float)(now - fx_filter_start_ms) / (float)sweep_ms);
+      const int8_t target = (int8_t)(26 + (int)lroundf(20.0f * t)); // +26 -> +46 rising HPF tension
+      if (target != fx_param[fx_filter_index]) {
+        fx_param[fx_filter_index] = target;
+        sampler_audio_t::setFxParam(fx_filter_index, target);
+      }
+    } else if (fil_on) {
+      const uint32_t cycle_ms = std::max<uint32_t>(1400u, voice_loop_bar_ms() * 2u);
+      const float phase = (float)((now - fx_filter_start_ms) % cycle_ms) * (6.2831853f / (float)cycle_ms);
+      // Smooth breathing LPF wave (-16 .. -44) synced to 2 bars
+      const int8_t target = (int8_t)(-30 + (int)lroundf(14.0f * cosf(phase)));
+      if (target != fx_param[fx_filter_index]) {
+        fx_param[fx_filter_index] = target;
+        sampler_audio_t::setFxParam(fx_filter_index, target);
+      }
+    }
   }
-  const int8_t index = fx_index_for_pad_number(
-    pad_display_number((uint8_t)fx_pad_active));
-  if (index != fx_filter_index && index != fx_gater_index
-   && index != fx_crusher_index && index != fx_delay_index) {
-    motion_yaw_end(motion_yaw_owner_t::fx);
-    return;
-  }
-  if (fx_touch_screen_pressed) { return; }
-  if (!fx_motion_pitch_update(now, &angle)) { return; }
-  const float position = (std::clamp<float>(angle, -60.0f, 60.0f) + 60.0f) / 120.0f;
-  fx_set_touch_position((uint8_t)index, position);
 }
 
 static bool loop_event_crossed(uint32_t prev_pos, uint32_t pos, uint32_t event_pos)
@@ -34232,14 +34168,14 @@ static bool loop_event_crossed(uint32_t prev_pos, uint32_t pos, uint32_t event_p
 static uint32_t loop_repeat_width_ms(void)
 {
   uint8_t index = std::min<uint8_t>((uint8_t)fx_param[fx_repeat_index], (uint8_t)(sizeof(loop_repeat_half_steps) / sizeof(loop_repeat_half_steps[0]) - 1));
-  return std::max<uint32_t>(1, ((uint64_t)loop_quantize_step_ms(loop_length_msec) * loop_repeat_half_steps[index]) / 2);
+  return std::max<uint32_t>(1, ((uint64_t)efct_grid_step_ms() * loop_repeat_half_steps[index]) / 2);
 }
 
 static uint32_t loop_repeat_capture_width_ms(void)
 {
   // FX pads expose at most 4 Grid. Capture that full range once so switching
   // 4 -> 2 -> 4 changes only the read window and never moves its anchor.
-  const uint32_t four_grid = loop_quantize_step_ms(loop_length_msec) * 4u;
+  const uint32_t four_grid = efct_grid_step_ms() * 4u;
   return std::max<uint32_t>(loop_repeat_width_ms(), four_grid);
 }
 
@@ -34278,18 +34214,18 @@ static void start_fx_repeat(uint32_t elapsed_ms)
 
 static void loop_repeat_set_active(bool active)
 {
-  const bool loop_source = loop_playing && loop_length_fixed && loop_length_msec != 0;
-  const bool music_source = !loop_playing && sampler_music_player_t::isPlaying();
-  if (!active || (!loop_source && !music_source)) {
+  if (!active) {
     sampler_audio_t::setMasterRepeat(false);
     loop_repeat_armed = false;
     loop_repeat_running = false;
     loop_repeat_release_confirm_msec = 0;
     return;
   }
+  const bool loop_source = loop_playing && loop_length_fixed && loop_length_msec != 0;
   loop_repeat_length_ms = loop_repeat_width_ms();
   apply_master_repeat_width();
-  if (music_source) {
+  if (!loop_source) {
+    // Works seamlessly for standalone TR-909/TB-303/TR-808/Voice Loop AND Music playback!
     start_fx_repeat(0);
   } else {
     const uint32_t edge = performance_event_time();
@@ -34448,7 +34384,15 @@ static bool service_loop_repeat(uint32_t now, uint32_t loop_pos)
 {
   if ((loop_repeat_armed || loop_repeat_running) && !loop_repeat_control_held(now)) {
     loop_repeat_set_active(false);
+    for (int p = 0; p < (int)def::pad::pad_count; ++p) {
+      if ((fx_active_mask & (1u << p)) && pad_display_number((uint8_t)p) <= 4u) {
+        fx_active_mask &= (uint16_t)~(1u << p);
+        request_pad_draw(p);
+        update_pad_led(p);
+      }
+    }
     fx_pad_active = -1;
+    request_wave_draw();
     return false;
   }
   if (loop_repeat_armed) {
@@ -35771,21 +35715,11 @@ static void process_encoder_delta(uint8_t encoder, int8_t delta)
     if (edit_chop_page) { adjust_manual_chop_count(delta); }
     else { edit_value_add(delta); }
   } else if (current_mode == sampler_mode_t::mode_fx) {
-    if (mixer_active && mixer_held_part >= 0) {
-      mixer_volume_add(delta);
-    } else if (!mixer_active && fx_pad_active >= 0) {
-      const int8_t active_fx = fx_index_for_pad_number(
-        pad_display_number((uint8_t)fx_pad_active));
-      if (active_fx == fx_filter_index || active_fx == fx_gater_index
-       || active_fx == fx_crusher_index || active_fx == fx_delay_index) {
-        fx_selected = (uint8_t)active_fx;
-        fx_param_add(delta);
-      }
-    } else if (encoder == 2 && !any_performance_pad_pressed()) {
-      // Left jog dial (ENC3) owns Master DJ Scratch in FX mode when no FX/mixer pad is held.
+    if (encoder == 2 && !efct_any_deck_pad_active()) {
+      // Left jog dial (ENC3) owns Master DJ Scratch when no Deck FX pad is active.
       trigger_master_scratch_jog(delta, M5.millis());
-    } else if (encoder == 1 && !any_performance_pad_pressed()) {
-      // Bottom-right dial (ENC2) adjusts latched Master Turntable Speed/Pitch in EFCT/FX mode too.
+    } else if (encoder == 1) {
+      // Bottom-right dial (ENC2) always adjusts latched Master Turntable Speed/Pitch in EFCT too.
       adjust_master_speed_dial(delta);
     }
   } else {
@@ -36169,8 +36103,8 @@ static void handle_fn_button(int fn, bool press)
     request_fn_draw(fn);
     return;
   }
-  if (current_mode == sampler_mode_t::mode_play && fn == 1
-   && current_page == performance_page_t::tr909) {
+  if ((current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_fx)
+   && fn == 1 && current_page == performance_page_t::tr909) {
     const uint32_t now = performance_event_time();
     if (press) {
       const char* toast = nullptr;
@@ -36288,8 +36222,8 @@ static void handle_fn_button(int fn, bool press)
     request_fn_draw(fn);
     return;
   }
-  if (current_mode == sampler_mode_t::mode_play && fn == 1
-   && current_page == performance_page_t::ep90s) {
+  if ((current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_fx)
+   && fn == 1 && current_page == performance_page_t::ep90s) {
     const uint32_t now = performance_event_time();
     if (press) {
       const char* toast = nullptr;
@@ -36414,8 +36348,8 @@ static void handle_fn_button(int fn, bool press)
     request_fn_draw(fn);
     return;
   }
-  if (current_mode == sampler_mode_t::mode_play && fn == 1
-   && current_page == performance_page_t::tb303) {
+  if ((current_mode == sampler_mode_t::mode_play || current_mode == sampler_mode_t::mode_fx)
+   && fn == 1 && current_page == performance_page_t::tb303) {
     const uint32_t now = performance_event_time();
     if (press) {
       const char* toast = nullptr;
@@ -36521,8 +36455,38 @@ static void handle_fn_button(int fn, bool press)
     return;
   }
   if (current_mode == sampler_mode_t::mode_fx && fn == 2) {
-    if (press) { mixer_set_active(!mixer_active); }
+    const uint32_t now = M5.millis();
+    if (press) {
+      fx_fn3_held = true;
+      fx_fn3_long_fired = false;
+      fx_fn3_press_ms = now;
+    } else if (fx_fn3_held) {
+      const bool was_long = fx_fn3_long_fired;
+      const bool held_long = (uint32_t)(now - fx_fn3_press_ms) >= fx_fn3_clear_hold_ms;
+      fx_fn3_held = false;
+      fx_fn3_long_fired = false;
+      if (!was_long) {
+        if (held_long) {
+          fx_clear_all(true);
+          show_status_message("EFCT CLEARED", 1000, false);
+        } else {
+          fx_latch_mode = !fx_latch_mode;
+          if (!fx_latch_mode && fx_active_mask != 0) {
+            // Switching LATCH -> HOLD releases any latched pads not currently held down
+            for (int p = 0; p < (int)def::pad::pad_count; ++p) {
+              if ((fx_active_mask & (1u << p)) && !pads[p].pressed) {
+                fx_deactivate_pad(p);
+              }
+            }
+          }
+          show_status_message(fx_latch_mode ? "EFCT: LATCH MODE" : "EFCT: HOLD MODE", 1100, false);
+          request_wave_draw();
+          update_all_leds();
+        }
+      }
+    }
     request_fn_draw(fn);
+    update_fn_led(fn);
     return;
   }
   if (current_mode == sampler_mode_t::mode_sound && fn == 0) {
@@ -36838,23 +36802,11 @@ static void process_bitmask(uint32_t bitmask, uint32_t event_msec) {
     }
   }
 
-  // 上段4ボタン: カスタムページ(TB-303/TR-808/TR-909)は EFCT/PLAY/V-REC/V-MUTE、純正ページは SOUND/PLAY/REC/FX
-  if (is_custom_90s_page(current_page) || voice_looper.rec_btn_held || voice_looper.rec_btn_ignore_release) {
-    for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
-      const uint32_t mask = bb::SUB_1 << i;
-      if (0 == ((pressed_edge | released_edge) & mask)) { continue; }
-      if (is_custom_90s_page(current_page) || i == 2) {
-        handle_custom_top_button(i, (pressed_edge & mask) != 0);
-      } else if (pressed_edge & mask) {
-        set_mode((sampler_mode_t)i);
-      }
-    }
-  } else {
-    for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
-      if (pressed_edge & (bb::SUB_1 << i)) {
-        set_mode((sampler_mode_t)i);
-      }
-    }
+  // 上段4ボタン: 全ページ共通で [EFCT] [PLAY] [V-REC] [V-MUTE]
+  for (int i = 0; i < (int)sampler_mode_t::mode_max; ++i) {
+    const uint32_t mask = bb::SUB_1 << i;
+    if (0 == ((pressed_edge | released_edge) & mask)) { continue; }
+    handle_custom_top_button(i, (pressed_edge & mask) != 0);
   }
 
   if (pressed_edge & bb::ENC1_PUSH) { stop_all_audio(); }
@@ -36941,28 +36893,22 @@ static void process_touch(uint32_t value) {
     if (touch_mode_tab >= 0) {
       const int8_t released_tab = touch_mode_tab;
       touch_mode_tab = -1;
-      if (is_custom_90s_page(current_page) || released_tab == 2) {
-        handle_custom_top_button(released_tab, false);
-      }
+      handle_custom_top_button(released_tab, false);
     }
     if (touch_pad >= 0) { pad_release(touch_pad); touch_pad = -1; }
     return;
   }
 
-  // モードタブのタップ (カスタムページでは V-REC 長押しV-CLRにも対応)
+  // モードタブのタップ: 全ページ共通 [EFCT] [PLAY] [V-REC] [V-MUTE] (V-REC長押しV-CLR対応)
   if (y >= tab_y && y < tab_y + tab_h) {
     // メニュー中は上部の4モードタブを操作対象にしない。メニューの
     // 階層表示を開いたまま、誤って演奏ページへ移動するのを防ぐ。
     if (menu_visible) { return; }
     int tab = x / (M5.Display.width() / (int)sampler_mode_t::mode_max);
     if (tab >= 0 && tab < (int)sampler_mode_t::mode_max) {
-      if (is_custom_90s_page(current_page)) {
-        if (touch_mode_tab < 0) {
-          touch_mode_tab = (int8_t)tab;
-          handle_custom_top_button(tab, true);
-        }
-      } else {
-        set_mode((sampler_mode_t)tab);
+      if (touch_mode_tab < 0) {
+        touch_mode_tab = (int8_t)tab;
+        handle_custom_top_button(tab, true);
       }
     }
     return;
@@ -43213,9 +43159,7 @@ static bool apply_kit_document(JsonDocument& doc, kp::storage_base_t& storage,
   fx_param[fx_delay_index] = (int8_t)std::clamp<int>(
     doc["fx"]["delay"] | (int)fx_param[fx_delay_index],
     0, (int)delay_grid_option_count - 1);
-  fx_target_mask = (uint8_t)(doc["fx"]["target"] | (int)sampler_audio_t::fx_target_live)
-                 & sampler_audio_t::fx_target_all;
-  if (fx_target_mask == 0) { fx_target_mask = sampler_audio_t::fx_target_live; }
+  fx_target_mask = sampler_audio_t::fx_target_all;
   fx_target_pending_mask = 0;
   sampler_audio_t::setFxTargetMask(fx_target_mask);
   load_project_mixes(doc["mixer"].as<JsonObjectConst>());
