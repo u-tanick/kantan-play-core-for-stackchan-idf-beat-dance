@@ -5180,8 +5180,8 @@ static bool efct_rep_active(void)
 static int8_t efct_stackchan_speed_mode(void)
 {
   if (current_mode != sampler_mode_t::mode_fx || efct_rep_active()) { return 0; }
-  if ((fx_active_mask & (1u << 3)) != 0) { return -1; } // P3: HALF 0.5x
-  if ((fx_active_mask & (1u << 2)) != 0) { return +1; } // P2: DOUBLE 2.0x
+  if ((fx_active_mask & (1u << 3)) != 0) { return -1; } // P3: SP-DWN x0.5
+  if ((fx_active_mask & (1u << 2)) != 0) { return +1; } // P2: SP-UP  x1.5
   return 0;
 }
 
@@ -5199,9 +5199,9 @@ static uint16_t beat_dance_bpm_x10(void)
   }
   const int8_t sm = efct_stackchan_speed_mode();
   if (sm < 0) {
-    res = std::clamp<uint32_t>((res + 1u) / 2u, 400u, 2400u);
+    res = std::clamp<uint32_t>((res + 1u) / 2u, 400u, 2400u);        // 0.5x
   } else if (sm > 0) {
-    res = std::clamp<uint32_t>(res * 2u, 400u, 2400u);
+    res = std::clamp<uint32_t>((res * 3u + 1u) / 2u, 400u, 2400u);   // 1.5x
   }
   return (uint16_t)res;
 }
@@ -7232,7 +7232,7 @@ static void draw_fx_panel(void)
     uint8_t count = 0;
     const bool rep_on = efct_rep_active();
     static constexpr const char* chip_names[12] = {
-      "RISE", "JET", "DOUBLE", "HALF",
+      "RISE", "JET", "SP-UP", "SP-DWN",
       "FIL", "GATE", "CRUSH", "DLY",
       "REP 4", "REP 2", "REP 1", "REP 0.5"
     };
@@ -9618,8 +9618,8 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     case 8:  line1 = "DLY";  break;
     case 9:  line1 = "RISE"; break;
     case 10: line1 = "JET";  break;
-    case 11: line1 = "DBL";  line2 = "2.0x"; break;
-    case 12: line1 = "HALF"; line2 = "0.5x"; break;
+    case 11: line1 = "SP-UP";  line2 = "x1.5"; break;
+    case 12: line1 = "SP-DWN"; line2 = "x0.5"; break;
     default: break;
     }
     const bool selected = (fx_active_mask & (1u << pad)) != 0;
@@ -9627,14 +9627,21 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     const uint32_t text = selected ? 0x08080Cu : accent;
     const uint32_t frame = selected ? 0xFFFFFFu : accent;
     d.fillRoundRect(x + 2, y + 2, pad_w - 4, cell_h - 4, 4, background);
-    d.setFont(&fonts::efontJA_16_b);
     d.setTextSize(1);
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
     d.setTextColor(text, background);
-    if (line2[0]) {
+    if (number == 11 || number == 12) {
+      // SP-UP / SP-DWN fit cleanly inside pad_w=44 with efontJA_10_b top + efontJA_16_b x1.5/x0.5
+      d.setFont(&fonts::efontJA_10_b);
+      d.drawString(line1, x + pad_w / 2, y + 13);
+      d.setFont(&fonts::efontJA_16_b);
+      d.drawString(line2, x + pad_w / 2, y + 30);
+    } else if (line2[0]) {
+      d.setFont(&fonts::efontJA_16_b);
       d.drawString(line1, x + pad_w / 2, y + 14);
       d.drawString(line2, x + pad_w / 2, y + 31);
     } else {
+      d.setFont(&fonts::efontJA_16_b);
       d.drawString(line1, x + pad_w / 2, y + cell_h / 2);
     }
     d.drawRoundRect(x, y, pad_w, cell_h, 6, frame);
@@ -33819,9 +33826,9 @@ static void fx_set_active(uint8_t index, bool active)
   if (index == fx_double_speed_index) {
     if (active) {
       reset_master_scratch_control(true);
-      // 1-beat beat-locked 2.0x double-speed cycle (+1 octave)
-      const uint32_t beat_ms = std::clamp<uint32_t>(voice_loop_bar_ms() / 4u, 260u, 900u);
-      const uint32_t cycle_frames = (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * beat_ms) / 1000u);
+      // 2-beat (half-bar) beat-locked 1.5x speed-up cycle (+7 semitones)
+      const uint32_t half_bar_ms = std::clamp<uint32_t>(voice_loop_bar_ms() / 2u, 400u, 1550u);
+      const uint32_t cycle_frames = (uint32_t)(((uint64_t)sampler_audio_t::sample_rate * half_bar_ms) / 1000u);
       sampler_audio_t::setMasterDoubleSpeedCycleFrames(cycle_frames);
     }
     sampler_audio_t::setMasterDoubleSpeed(active);
@@ -34032,11 +34039,11 @@ static void fx_pad_press(int pad)
     return;
   }
   if (fx == fx_double_speed_index && !sampler_audio_t::masterDoubleSpeedAvailable()) {
-    show_status_message("DOUBLE UNAVAILABLE", 1400, false);
+    show_status_message("SP-UP UNAVAILABLE", 1400, false);
     return;
   }
   if (fx == fx_half_speed_index && !sampler_audio_t::masterHalfSpeedAvailable()) {
-    show_status_message("HALF UNAVAILABLE", 1400, false);
+    show_status_message("SP-DWN UNAVAILABLE", 1400, false);
     return;
   }
 
@@ -34765,8 +34772,13 @@ static void service_90s_standalone_tick(int32_t step_index)
   if (loop_playing) { return; }
   const uint8_t step16 = (uint8_t)(step_index & 15);
   const int8_t sm = efct_stackchan_speed_mode();
-  const uint8_t tick_mask = (sm < 0) ? 7u : (sm > 0) ? 1u : 3u;
-  if ((step16 & tick_mask) == 0u && step_index != standalone_90s_last_tick_step) {
+  // 0.5x SP-DWN: 2 ticks/bar (0,8); 1.0x: 4 ticks/bar (0,4,8,12); 1.5x SP-UP: 6 ticks/bar (0,3,5,8,11,13)
+  static constexpr uint16_t tick_mask_1_5x = (1u << 0) | (1u << 3) | (1u << 5)
+                                           | (1u << 8) | (1u << 11) | (1u << 13);
+  const bool fire = (sm < 0) ? ((step16 & 7u) == 0u)
+                  : (sm > 0) ? ((tick_mask_1_5x & (1u << step16)) != 0u)
+                  :            ((step16 & 3u) == 0u);
+  if (fire && step_index != standalone_90s_last_tick_step) {
     standalone_90s_last_tick_step = step_index;
     espnow::enqueueTick((uint8_t)(step16 * 4u), beat_dance_bpm_x10(),
                         beat_dance_key_mood(), beat_dance_flags(false));
@@ -35513,8 +35525,10 @@ static void service_loop(uint32_t now)
     static int8_t prev_beat_sm = 0;
     const int8_t sm = efct_stackchan_speed_mode();
     const uint8_t step64 = (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
-    // 0.5x HALF: 2 ticks/bar (every other beat), 1.0x: 4 ticks/bar, 2.0x DOUBLE: 8 ticks/bar
-    const uint8_t div = (sm < 0) ? (step64 >> 5) : (sm > 0) ? (step64 >> 3) : (step64 >> 4);
+    // 0.5x SP-DWN: 2 ticks/bar, 1.0x: 4 ticks/bar, 1.5x SP-UP: 6 ticks/bar
+    const uint8_t div = (sm < 0) ? (step64 >> 5)
+                      : (sm > 0) ? (uint8_t)(((uint32_t)step64 * 6u) >> 6)
+                      :            (step64 >> 4);
     if (sm != prev_beat_sm) {
       prev_beat_sm = sm;
       prev_beat_div = div;

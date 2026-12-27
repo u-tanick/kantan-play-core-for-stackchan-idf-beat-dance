@@ -185,7 +185,7 @@ public:
   static void setMasterDelay(bool active);
   static void setMasterDelayFreeze(bool active);
   static bool masterDelayAvailable(void);
-  // One-button DJ Vinyl Spinback, Riser, Double-Speed (2.0x), Half-Time (0.5x), and Jet Flanger.
+  // One-button DJ Vinyl Spinback, Riser, Speed-Up (1.5x), Speed-Down (0.5x), and Jet Flanger.
   static void setMasterSpinback(bool active);
   static bool masterSpinbackAvailable(void);
   static void setMasterHalfSpeedCycleFrames(uint32_t cycle_frames);

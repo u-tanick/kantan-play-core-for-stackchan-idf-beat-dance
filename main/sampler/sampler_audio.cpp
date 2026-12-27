@@ -1328,7 +1328,7 @@ bool sampler_audio_t::masterHalfSpeedAvailable(void)
 void sampler_audio_t::setMasterDoubleSpeedCycleFrames(uint32_t cycle_frames)
 {
   master_double.requested_cycle_frames = std::clamp<uint32_t>(
-    cycle_frames, output_sample_rate / 4u, 44000u);
+    cycle_frames, output_sample_rate / 4u, 76800u);
 }
 
 void sampler_audio_t::setMasterDoubleSpeed(bool active)
@@ -2430,9 +2430,10 @@ static inline void process_master_double(int64_t& l, int64_t& r)
                                || master_double.state == master_double_state_t::releasing)) {
     const uint32_t req_cycle = master_double.requested_cycle_frames;
     master_double.cycle_frames = std::clamp<uint32_t>(
-      req_cycle, output_sample_rate / 4u, 44000u);
+      req_cycle, output_sample_rate / 4u, 76800u);
     const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
-    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    // At 1.50x speed, read_fp gains 0.50 * cycle_frames over one cycle.
+    const uint32_t back = std::min<uint32_t>((master_double.cycle_frames >> 1) + 16u, avail);
     master_double.read_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
     master_double.out_pos = 0;
     master_double.fade_frames = 0;
@@ -2457,7 +2458,7 @@ static inline void process_master_double(int64_t& l, int64_t& r)
     const uint32_t pos = master_double.out_pos - (master_double.cycle_frames - half_wrap_crossfade_frames);
     const uint32_t next_q15 = (pos * 32768u) / half_wrap_crossfade_frames;
     const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
-    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    const uint32_t back = std::min<uint32_t>((master_double.cycle_frames >> 1) + 16u, avail);
     int64_t next_l = l;
     int64_t next_r = r;
     if (read_deck_frame(((int64_t)(deck_buffer.write_frames - 1u - back)) << 16, next_l, next_r)) {
@@ -2482,15 +2483,15 @@ static inline void process_master_double(int64_t& l, int64_t& r)
   l = ((l * (32768u - wet_q15)) + (wet_l * wet_q15)) >> 15;
   r = ((r * (32768u - wet_q15)) + (wet_r * wet_q15)) >> 15;
 
-  // Exact 2.00x double-speed (+1 octave) while live dry transport advances untouched underneath
-  master_double.read_fp += 131072ll;
+  // Exact 1.50x speed-up (+7 semitones / musical fifth) while live dry transport advances untouched
+  master_double.read_fp += 98304ll;
   if (++master_double.out_pos >= master_double.cycle_frames) {
     master_double.out_pos = 0;
     const uint32_t req_cycle = master_double.requested_cycle_frames;
     master_double.cycle_frames = std::clamp<uint32_t>(
-      req_cycle, output_sample_rate / 4u, 44000u);
+      req_cycle, output_sample_rate / 4u, 76800u);
     const uint32_t avail = deck_buffer.valid_frames > 16u ? (deck_buffer.valid_frames - 16u) : 1u;
-    const uint32_t back = std::min<uint32_t>(master_double.cycle_frames + 16u, avail);
+    const uint32_t back = std::min<uint32_t>((master_double.cycle_frames >> 1) + 16u, avail);
     master_double.read_fp = ((int64_t)(deck_buffer.write_frames - 1u - back)) << 16;
   }
 }
