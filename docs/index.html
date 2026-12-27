@@ -3,234 +3,516 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>KANTAN Sequencer - かんぷれシーケンサーβ版 ファームウェア書き込みツール</title>
-  <meta name="description" content="KANTAN Sequencer（かんぷれシーケンサーβ版）のファームウェアをブラウザから直接書き込みできます">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <title>KANTAN Sampler — Beat Dance Edition (Unofficial Mod) Web Flasher</title>
+  <meta name="description" content="非公式コミュニティMOD「Beat Dance Edition v1.0.0」for KANTAN Sampler (ESP32-S3 CoreS3) ブラウザ書き込み＆90sサウンドパック配布ページ">
   <script
     type="module"
     src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"
   ></script>
   <style>
+    :root {
+      --bg: #0B0F1A;
+      --bg-card: #111827;
+      --bg-card-alt: #0F172A;
+      --border: rgba(34, 211, 238, 0.22);
+      --border-green: rgba(56, 255, 104, 0.35);
+      --border-pink: rgba(244, 114, 182, 0.35);
+      --text: #E2E8F0;
+      --muted: #94A3B8;
+      --green: #38FF68;
+      --cyan: #22D3EE;
+      --magenta: #F472B6;
+      --amber: #FBBF24;
+    }
+
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans",
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN",
                    "Noto Sans JP", sans-serif;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(circle at 15% 10%, rgba(56, 255, 104, 0.10), transparent 36%),
+        radial-gradient(circle at 85% 15%, rgba(244, 114, 182, 0.12), transparent 38%),
+        radial-gradient(circle at 50% 90%, rgba(34, 211, 238, 0.08), transparent 45%);
+      color: var(--text);
       line-height: 1.7;
-      color: #333;
-      background-color: #f5f5f5;
+      min-height: 100vh;
     }
+
+    .mod-banner {
+      background: linear-gradient(90deg, rgba(244, 114, 182, 0.22), rgba(34, 211, 238, 0.18), rgba(56, 255, 104, 0.20));
+      border-bottom: 1px solid var(--border-pink);
+      padding: 0.7rem 1rem;
+      text-align: center;
+      font-size: 0.86rem;
+      color: #F8FAFC;
+    }
+    .mod-banner .pill {
+      display: inline-block;
+      background: var(--magenta);
+      color: #0B0F1A;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      padding: 0.12rem 0.6rem;
+      border-radius: 999px;
+      margin-right: 0.5rem;
+      font-size: 0.75rem;
+      vertical-align: middle;
+    }
+    .mod-banner a { color: var(--cyan); text-decoration: underline; }
 
     header {
-      background: linear-gradient(135deg, #6c3bb5, #4a2d8a);
-      color: #fff;
       text-align: center;
-      padding: 2rem 1rem;
+      padding: 2.4rem 1.2rem 1.6rem;
+      max-width: 860px;
+      margin: 0 auto;
     }
-
-    h1 { font-size: 2rem; }
-    .subtitle { font-size: 1.1rem; opacity: 0.9; margin-top: 0.3rem; }
+    .edition-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--green);
+      background: rgba(56, 255, 104, 0.10);
+      border: 1px solid var(--border-green);
+      padding: 0.28rem 0.85rem;
+      border-radius: 999px;
+      margin-bottom: 0.9rem;
+    }
+    h1 {
+      font-size: clamp(1.7rem, 4.2vw, 2.55rem);
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      background: linear-gradient(95deg, var(--green) 0%, var(--cyan) 50%, var(--magenta) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+      line-height: 1.25;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.98rem;
+      margin-top: 0.65rem;
+    }
 
     main {
-      max-width: 720px;
+      max-width: 860px;
       margin: 0 auto;
-      padding: 1.5rem 1rem;
+      padding: 0.5rem 1.1rem 3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.35rem;
     }
 
-    section {
-      background: #fff;
-      border-radius: 8px;
-      padding: 1.5rem;
-      margin-bottom: 1.5rem;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    .card {
+      background: linear-gradient(180deg, rgba(17, 24, 39, 0.96), rgba(15, 23, 42, 0.96));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 1.5rem 1.6rem;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
     }
+    .card.highlight-green { border-color: var(--border-green); }
+    .card.highlight-pink { border-color: var(--border-pink); }
 
-    section h2 {
-      font-size: 1.2rem;
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
       margin-bottom: 1rem;
-      padding-bottom: 0.5rem;
-      border-bottom: 2px solid #8b2de2;
+      padding-bottom: 0.65rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    .step-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.75rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      padding: 0.22rem 0.65rem;
+      border-radius: 8px;
+      background: rgba(34, 211, 238, 0.14);
+      color: var(--cyan);
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      white-space: nowrap;
+    }
+    .step-badge.green {
+      background: rgba(56, 255, 104, 0.14);
+      color: var(--green);
+      border-color: var(--border-green);
+    }
+    .step-badge.pink {
+      background: rgba(244, 114, 182, 0.14);
+      color: var(--magenta);
+      border-color: var(--border-pink);
+    }
+    h2 {
+      font-size: 1.18rem;
+      font-weight: 700;
+      color: #F8FAFC;
     }
 
-    .info-grid {
+    .version-grid {
       display: grid;
-      grid-template-columns: auto 1fr;
-      gap: 0.3rem 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 0.9rem;
     }
+    .ver-box {
+      background: rgba(11, 15, 26, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 12px;
+      padding: 0.95rem 1.1rem;
+    }
+    .ver-box .label {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 0.25rem;
+    }
+    .ver-box .value {
+      font-size: 1.08rem;
+      font-weight: 800;
+      color: #F8FAFC;
+    }
+    .ver-box .value.green { color: var(--green); }
+    .ver-box .value.cyan { color: var(--cyan); }
+    .ver-box .meta {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 0.25rem;
+    }
+    .ver-box a { color: var(--cyan); text-decoration: none; }
+    .ver-box a:hover { text-decoration: underline; }
 
-    .info-grid dt { font-weight: bold; }
-
-    .install-button-wrapper {
+    .action-center {
       text-align: center;
-      margin: 1.5rem 0;
+      margin: 1.25rem 0 0.8rem;
     }
 
-    .install-btn {
-      display: inline-block;
-      padding: 1rem 2.5rem;
-      font-size: 1.2rem;
-      font-weight: bold;
-      color: #fff;
-      background: linear-gradient(135deg, #6c3bb5, #8b2de2);
-      border: none;
-      border-radius: 8px;
+    .neon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.55rem;
+      padding: 0.95rem 2.2rem;
+      font-size: 1.06rem;
+      font-weight: 800;
+      border-radius: 12px;
       cursor: pointer;
-      transition: transform 0.1s, box-shadow 0.1s;
+      text-decoration: none;
+      border: none;
+      transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
     }
-
-    .install-btn:hover {
+    .neon-btn.primary {
+      background: linear-gradient(135deg, var(--green), var(--cyan));
+      color: #06121A;
+      box-shadow: 0 0 24px rgba(56, 255, 104, 0.30);
+    }
+    .neon-btn.primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 32px rgba(34, 211, 238, 0.45);
+    }
+    .neon-btn.download {
+      background: linear-gradient(135deg, var(--cyan), var(--magenta));
+      color: #090D18;
+      box-shadow: 0 0 22px rgba(244, 114, 182, 0.28);
+    }
+    .neon-btn.download:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 30px rgba(244, 114, 182, 0.45);
+    }
+    .neon-btn.companion {
+      background: rgba(244, 114, 182, 0.14);
+      color: #FCE7F3;
+      border: 1px solid var(--magenta);
+      padding: 0.8rem 1.7rem;
+      font-size: 0.98rem;
+    }
+    .neon-btn.companion:hover {
+      background: rgba(244, 114, 182, 0.24);
       transform: translateY(-1px);
-      box-shadow: 0 4px 12px rgba(139, 45, 226, 0.4);
     }
 
-    .error-msg {
-      background: #fff3cd;
-      border: 1px solid #ffc107;
-      border-radius: 8px;
-      padding: 1rem;
-      color: #856404;
+    .hint-box {
+      background: rgba(34, 211, 238, 0.08);
+      border: 1px solid rgba(34, 211, 238, 0.22);
+      border-radius: 10px;
+      padding: 0.8rem 1rem;
+      font-size: 0.87rem;
+      color: #CBD5E1;
+      margin-top: 0.9rem;
+    }
+    .warn-box {
+      background: rgba(251, 191, 36, 0.08);
+      border: 1px solid rgba(251, 191, 36, 0.30);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+      font-size: 0.85rem;
+      color: #FDE68A;
+      margin-top: 1rem;
     }
 
-    .dev-warning {
-      background: #fde8e8;
-      border: 1px solid #e2452d;
-      border-radius: 8px;
-      padding: 1rem;
-      color: #8a2d2d;
-      margin-bottom: 1.5rem;
+    ol.steps {
+      padding-left: 1.35rem;
+      margin: 0.85rem 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      font-size: 0.93rem;
+    }
+    ol.steps code {
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(56, 255, 104, 0.25);
+      color: var(--green);
+      padding: 0.08rem 0.42rem;
+      border-radius: 6px;
+      font-size: 0.86rem;
     }
 
-    ol { padding-left: 1.5rem; }
-    ol li { margin-bottom: 0.5rem; }
-
-    .changes ul { padding-left: 1.5rem; }
-    .changes li { margin-bottom: 0.5rem; }
-
-    .notes ul { list-style: none; padding: 0; }
-    .notes li {
-      padding: 0.7rem 0;
-      border-bottom: 1px solid #eee;
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 0.85rem;
     }
-    .notes li:last-child { border-bottom: none; }
+    .guide-item {
+      background: rgba(11, 15, 26, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 12px;
+      padding: 0.85rem 1rem;
+    }
+    .guide-item h3 {
+      font-size: 0.92rem;
+      color: var(--cyan);
+      margin-bottom: 0.3rem;
+    }
+    .guide-item p {
+      font-size: 0.86rem;
+      color: #CBD5E1;
+    }
+    .guide-item .key {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--green);
+      background: rgba(56, 255, 104, 0.12);
+      border: 1px solid rgba(56, 255, 104, 0.30);
+      padding: 0.04rem 0.4rem;
+      border-radius: 5px;
+      margin-right: 0.2rem;
+    }
 
-    footer {
-      text-align: center;
-      padding: 1.5rem;
-      color: #666;
+    .unsupported-msg {
+      background: rgba(244, 114, 182, 0.14);
+      border: 1px solid var(--magenta);
+      color: #FCE7F3;
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
       font-size: 0.9rem;
     }
 
-    footer a { color: #6c3bb5; text-decoration: none; }
-    footer a:hover { text-decoration: underline; }
-    .copyright { margin-top: 0.5rem; font-size: 0.8rem; }
-
-    @media (max-width: 480px) {
-      h1 { font-size: 1.5rem; }
-      .install-btn { padding: 0.8rem 2rem; font-size: 1rem; }
+    .companion-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
     }
+    .companion-row p {
+      font-size: 0.92rem;
+      color: #CBD5E1;
+      max-width: 470px;
+    }
+
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.8rem;
+      padding: 0.5rem 1rem 2.2rem;
+    }
+    footer a { color: var(--cyan); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
+
+  <div class="mod-banner">
+    <span class="pill">UNOFFICIAL COMMUNITY MOD</span>
+    <strong>Beat Dance Edition</strong> は非公式コミュニティ改造版です。公式 KANTAN Sampler をお探しの場合は
+    <a href="https://github.com/U1Nagata/KANTAN_Play_core" target="_blank" rel="noopener">U1Nagata/KANTAN_Play_core</a> をご利用ください。
+  </div>
+
   <header>
-    <h1>KANTAN Sequencer</h1>
-    <p class="subtitle">かんぷれシーケンサーβ版 ファームウェア書き込みツール</p>
+    <div class="edition-tag">⚡ ESP-NOW Ch 1 Sync • KANTAN Play core (CoreS3)</div>
+    <h1>KANTAN Sampler<br>Beat Dance Edition</h1>
+    <p class="subtitle">
+      90s Acid / Techno 3モード（TB-303 / TR-808 / TR-909）・1小節声ループ・12パッドDJエフェクト・<br>
+      ｽﾀｯｸﾁｬﾝ無線ビートダンス連動をブラウザからワンクリック書き込み
+    </p>
   </header>
 
   <main>
-    <div class="dev-warning">
-      <strong>β版ファームウェアです。</strong>
-      機能や仕様は予告なく変わる場合があります。
-      元の KANTAN Play に戻すには
-      <a href="https://instachord.github.io/KANTAN_Play_core/">KANTAN Play Core 書き込みページ</a> から書き込み直してください。
-    </div>
-
-    <section>
-      <h2>ファームウェア情報</h2>
-      <dl class="info-grid">
-        <dt>バージョン</dt><dd id="firmware-version">読み込み中</dd>
-        <dt>対応デバイス</dt><dd>KANTAN Play core（M5Stack CoreS3 + KANTAN Play base）</dd>
-      </dl>
-    </section>
-
-    <section class="changes">
-      <h2>主な変更点</h2>
-      <ul>
-        <li>スロット→セクションに変更、最大64セクションまで追加可能</li>
-        <li>セクションは右上レバーで切り替え</li>
-        <li>左側面ボタンでメロディ編集</li>
-        <li>WiFi, BLE 接続の安定化</li>
-      </ul>
-    </section>
-
-    <section>
-      <h2>ファームウェアを書き込む</h2>
-      <p>下のボタンを押して、USBケーブルで接続したKANTAN Play coreにファームウェアを書き込みます。</p>
-
-      <div class="install-button-wrapper">
-        <esp-web-install-button manifest="manifest.json">
-          <button slot="activate" class="install-btn">書き込み開始</button>
-          <span slot="unsupported">
-            <p class="error-msg">
-              お使いのブラウザは Web Serial API に対応していません。<br>
-              <strong>Google Chrome</strong> または <strong>Microsoft Edge</strong>（デスクトップ版）をお使いください。
-            </p>
-          </span>
-          <span slot="not-allowed">
-            <p class="error-msg">
-              このページはHTTPS接続でアクセスする必要があります。
-            </p>
-          </span>
-        </esp-web-install-button>
+    <!-- Version Card -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-badge">VERSION</span>
+        <h2>ベース公式版 &amp; MOD バージョン情報</h2>
+      </div>
+      <div class="version-grid">
+        <div class="ver-box">
+          <div class="label">Official Base Firmware</div>
+          <div class="value cyan">KANTAN Sampler 0.9.36</div>
+          <div class="meta">
+            Upstream: <code>409b7b58</code> ·
+            <a href="https://github.com/U1Nagata/KANTAN_Play_core" target="_blank" rel="noopener">U1Nagata/KANTAN_Play_core</a>
+          </div>
+        </div>
+        <div class="ver-box">
+          <div class="label">Custom Mod Build</div>
+          <div class="value green">Beat Dance Edition v1.0.0</div>
+          <div class="meta">
+            Target: M5Stack CoreS3 (ESP32-S3, 16MB Flash) · ESP-NOW Ch 1
+          </div>
+        </div>
       </div>
     </section>
 
-    <section>
-      <h2>書き込み手順</h2>
-      <ol>
-        <li>KANTAN Play coreをUSBケーブルでPCに接続します</li>
-        <li>上の「書き込み開始」ボタンをクリックします</li>
-        <li>シリアルポート選択ダイアログが表示されたら、該当するポート（USB JTAG/serial debug unit などと表示されます）を選択します</li>
-        <li>書き込みが完了するまでお待ちください（約1〜2分）</li>
-        <li>書き込み完了後、デバイスが自動的に再起動します</li>
-      </ol>
+    <!-- Step 1: Web Flasher -->
+    <section class="card highlight-green">
+      <div class="card-header">
+        <span class="step-badge green">STEP 1</span>
+        <h2>ファームウェアをブラウザから書き込み（USB-C）</h2>
+      </div>
+      <p style="font-size: 0.93rem; color: #CBD5E1;">
+        KANTAN Play core（M5Stack CoreS3）をデータ通信対応 USB-C ケーブルで PC に接続し、下のボタンから書き込んでください。
+      </p>
+
+      <div class="action-center">
+        <esp-web-install-button manifest="./manifest_beat_dance.json">
+          <button slot="activate" class="neon-btn primary">
+            ⚡ Beat Dance KANTAN Sampler を書き込む
+          </button>
+          <div slot="unsupported" class="unsupported-msg">
+            お使いのブラウザは Web Serial API に非対応です。PC 版 <strong>Google Chrome</strong> または <strong>Microsoft Edge</strong> で開いてください。
+          </div>
+          <div slot="not-allowed" class="unsupported-msg">
+            HTTPS 環境でのみ書き込みできます。GitHub Pages URL からアクセスしてください。
+          </div>
+        </esp-web-install-button>
+      </div>
+
+      <div class="hint-box">
+        <strong>書き込みのポイント:</strong>
+        ポート選択画面で <strong>USB JTAG / serial debug unit</strong>（または COM ポート）を選択してください。
+        初回書き込み時は「Erase device」にチェックを入れるとクリーンに起動します（既存の設定や録音データがある場合は事前にバックアップしてください）。
+        起動スプラッシュに <code>0.9.36 / BD v1.0.0</code> と表示されれば完了です。
+      </div>
     </section>
 
-    <section class="notes">
-      <h2>注意事項</h2>
-      <ul>
-        <li>
-          <strong>対応ブラウザ:</strong>
-          Google Chrome または Microsoft Edge のデスクトップ版が必要です。
-          Safari、Firefox、モバイルブラウザでは動作しません。
+    <!-- Step 2: 90s Sound Pack ZIP -->
+    <section class="card highlight-pink">
+      <div class="card-header">
+        <span class="step-badge pink">STEP 2</span>
+        <h2>90s サウンドパック（microSD 用 11ファイル一式）</h2>
+      </div>
+      <p style="font-size: 0.93rem; color: #CBD5E1;">
+        <strong>TB-303（5音色）・TR-808（8音キット）・TR-909（12音マトリクス）・90s EP（4音色）</strong>を鳴らすための専用サウンドパックです（不要な RaveFX を除いた軽量 11 ファイル構成）。
+      </p>
+
+      <div class="action-center">
+        <a href="./downloads/beat-dance-90s-sound-pack.zip" download class="neon-btn download">
+          ⬇ 90s サウンドパックをダウンロード（ZIP 約 761 KB / 展開後 807 KB）
+        </a>
+      </div>
+
+      <ol class="steps">
+        <li>ダウンロードした <code>beat-dance-90s-sound-pack.zip</code> を展開（解凍）します。</li>
+        <li>展開された <code>sampler</code> フォルダをそのまま <strong>microSD カードのルート直下</strong>へコピーします（<code>/sampler/kits/</code> と <code>/sampler/samples/</code> が配置されます）。<br>
+          <span style="color: var(--muted); font-size: 0.85rem;">※ microSD を PC に挿せない場合は、本体 <strong>Menu → Wi-Fi → File Editor</strong> 経由でもアップロードできます。</span>
         </li>
-        <li>
-          <strong>デバイスが認識されない場合:</strong>
-          シリアルポート選択ダイアログに「USB JTAG...」が表示されない場合は、USBケーブルを外し、KANTAN Play coreのリセットボタンを3秒以上長押しします。側面のランプが緑色に点灯したら、再度ケーブルを接続してください。
-        </li>
-        <li>
-          <strong>初回書き込み:</strong>
-          初めて書き込む場合は、フラッシュの全消去を行うオプションが表示されます。
-          通常は全消去をお勧めします。
-        </li>
-      </ul>
+        <li>microSD カードを KANTAN Play core に挿入して電源を入れれば、起動時に自動で PSRAM へロードされ即演奏できます！</li>
+      </ol>
+
+      <div class="warn-box">
+        <strong>権利・音源に関する注記（Sound &amp; Trademark Notice）:</strong><br>
+        本サウンドパックに含まれる全 11 ファイルの波形データは、100% オリジナルの Python DSP シンセシスにより合成されたものであり、実機ハードウェアの録音データや市販サンプル音源は一切含まれていません。記載されている機種名（TR-909 / TR-808 / TB-303 等）は音色キャラクターの参照表現であり、各社の登録商標です。<br>
+        <span style="opacity: 0.85;">All 90s sound pack waveforms are 100% original Python DSP synthesis; no commercial hardware recordings or samples are included; hardware names are for tonal reference only.</span>
+      </div>
+    </section>
+
+    <!-- Quick Play Guide -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-badge">QUICK PLAY GUIDE</span>
+        <h2>かんたん操作チートシート（Beat Dance Edition）</h2>
+      </div>
+      <div class="guide-grid">
+        <div class="guide-item">
+          <h3>🎹 90s カスタム3ページ</h3>
+          <p><code>TB-303</code> → <code>TR-808</code>（+EP） → <code>TR-909</code> をページ跨ぎでシームレス同時演奏＆ライブ16ステップ波形表示。</p>
+        </div>
+        <div class="guide-item">
+          <h3>🎙 上段4ボタン共通（全ページ）</h3>
+          <p><span class="key">EFCT</span>DJボード切替 / <span class="key">PLAY</span>ビート再生停止 / <span class="key">V-REC</span>1小節声ループ録音 / <span class="key">V-MUTE</span>声ミュート（550ms長押しで消去）。</p>
+        </div>
+        <div class="guide-item">
+          <h3>🔇 Fn2 統一 MUTE / DROP!</h3>
+          <p><span class="key">Fn2</span>押下で即 <code>ALL MUTE</code>、短離しで <code>DROP! RESTORE</code>（ｽﾀｯｸﾁｬﾝ歓喜連動）、550ms長押しで無音クリア。</p>
+        </div>
+        <div class="guide-item">
+          <h3>🕹 右上レバー KNOB</h3>
+          <p><span class="key">KNOB L/R</span>ページ送り・戻し（上下切替）、<span class="key">KNOB 押下</span>本体メニュー開閉。</p>
+        </div>
+        <div class="guide-item">
+          <h3>🎚 右ダイヤル ENC2（速度＆ピッチ）</h3>
+          <p>回転で曲全体のスピード＆ピッチを <code>0.60x..1.50x</code> 変化。<span class="key">ENC2 押下</span>で即 <code>1.00x</code> リセット。</p>
+        </div>
+        <div class="guide-item">
+          <h3>⏱ 左ダイヤル ENC3（ライブ BPM）</h3>
+          <p>回転でピッチを変えず <code>60..200 BPM</code>（2 BPM刻み）。曲のデフォルト BPM を跨ぐと自動スナップ＆<strong>鮮やかな緑色</strong>で表示！</p>
+        </div>
+        <div class="guide-item">
+          <h3>🥁 SIDE_1 / SIDE_2（32ビート即興）</h3>
+          <p>サイドボタンで内蔵32種ビートソングを瞬時に切替（TB-303 では <code>Pad 11</code> で 1/8〜8/8 アシッドパターン切替）。</p>
+        </div>
+        <div class="guide-item">
+          <h3>✨ EFCT 12パッド DJボード</h3>
+          <p><code>RISE</code> / <code>JET</code> / <code>SP-UP x1.5</code> / <code>SP-DWN x0.5</code> 等の掛け合わせ対応。<span class="key">Fn3</span>で <code>HOLD ⇔ LATCH</code> 切替。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Companion Stack-chan Link -->
+    <section class="card highlight-pink">
+      <div class="card-header">
+        <span class="step-badge pink">COMPANION</span>
+        <h2>相棒：Beat Dance ｽﾀｯｸﾁｬﾝ Web Flasher</h2>
+      </div>
+      <div class="companion-row">
+        <p>
+          M5Stack CoreS3 + M5Base のｽﾀｯｸﾁｬﾝに Beat Dance Edition を書き込めば、ペアリング不要（ESP-NOW Ch 1）でビート・パッド打鍵・DJエフェクトに連動して踊ります！
+        </p>
+        <a href="https://u-tanick.github.io/stackchan-idf-beat-dance/" class="neon-btn companion">
+          🤖 Beat Dance ｽﾀｯｸﾁｬﾝを書き込む →
+        </a>
+      </div>
     </section>
   </main>
 
   <footer>
-    <p>
-      <a href="https://github.com/InstaChord/KANTAN_Play_core" target="_blank" rel="noopener">GitHub リポジトリ</a>
-    </p>
-    <p class="copyright">MIT License</p>
+    Unofficial Community Mod:
+    <a href="https://github.com/u-tanick/kantan-play-core-for-stackchan-idf-beat-dance" target="_blank" rel="noopener">u-tanick/kantan-play-core-for-stackchan-idf-beat-dance</a>
+    · Based on
+    <a href="https://github.com/U1Nagata/KANTAN_Play_core" target="_blank" rel="noopener">U1Nagata/KANTAN_Play_core</a> (0.9.36)
   </footer>
-  <script>
-    fetch("manifest.json", { cache: "no-store" })
-      .then((response) => response.ok ? response.json() : Promise.reject())
-      .then((manifest) => {
-        document.getElementById("firmware-version").textContent = `v${manifest.version}`;
-      })
-      .catch(() => {
-        document.getElementById("firmware-version").textContent = "取得できません";
-      });
-  </script>
+
 </body>
 </html>
-

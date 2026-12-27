@@ -14011,8 +14011,8 @@ static void draw_wait_screen_frame(bool& static_drawn, uint8_t& frame,
     d.releasePngMemory();
     d.setTextSize(1);
     d.setTextColor(0xA0C8E8u, bg);
-    char version[20];
-    snprintf(version, sizeof(version), "ver.%u.%u.%u",
+    char version[32];
+    snprintf(version, sizeof(version), "%u.%u.%u / BD v1.0.0",
              (unsigned)def::app::app_version_major,
              (unsigned)def::app::app_version_minor,
              (unsigned)def::app::app_version_patch);
@@ -15434,12 +15434,24 @@ static bool render_menu_content(M5Canvas& d, int scroll_px = 0)
     render_menu_item_row(d, index, y, count, items, menu_dynamic_list_active());
   }
   if (status_message_visible()) {
-    const int status_h = status_message_busy ? 44 : tab_h + 2;
+    const char* nl = !status_message_busy ? strchr(status_message, '\n') : nullptr;
+    const int status_h = status_message_busy ? 44 : (nl ? 40 : tab_h + 2);
     const int status_y = tab_y - menu_area_y - status_h;
     d.fillRoundRect(8, status_y, 224, status_h, 5, 0x202030u);
     d.setTextColor(0xFFFFFFu, 0x202030u);
     d.setTextDatum(m5gfx::textdatum_t::middle_center);
-    d.drawString(status_message, 120, status_message_busy ? status_y + 11 : status_y + status_h / 2);
+    if (nl) {
+      char line1[64];
+      const size_t n1 = std::min<size_t>((size_t)(nl - status_message), sizeof(line1) - 1u);
+      memcpy(line1, status_message, n1);
+      line1[n1] = 0;
+      d.setFont(&fonts::efontJA_10_b);
+      d.drawString(line1, 120, status_y + 13);
+      d.setTextColor(0x38FF68u, 0x202030u);
+      d.drawString(nl + 1, 120, status_y + 28);
+    } else {
+      d.drawString(status_message, 120, status_message_busy ? status_y + 11 : status_y + status_h / 2);
+    }
     if (status_message_busy) {
       const uint8_t phase = (uint8_t)(((M5.millis() - status_message_anim_msec) / 180u) & 3u);
       for (int i = 0; i < 4; ++i) {
@@ -18592,16 +18604,12 @@ static void menu_execute_action(menu_action_t action)
     else { load_sampler_sd(); }
     return;
   case menu_action_t::system_info: {
-    char msg[64];
-    snprintf(msg, sizeof(msg), "v%d.%d.%d RAM %u%%"
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Base: KANTAN Sampler %d.%d.%d\nMod: Beat Dance v1.0.0 RAM %u%%"
       , (int)def::app::app_version_major, (int)def::app::app_version_minor, (int)def::app::app_version_patch
       , (unsigned)(((sampler_pool_t::pool_budget_bytes - sampler_pool_t::freeBytes()) * 100)
                    / sampler_pool_t::pool_budget_bytes));
-#if !defined(M5UNIFIED_PC_BUILD)
-    const size_t used = strlen(msg);
-    snprintf(msg + used, sizeof(msg) - used, " %s", sampler_reset::reason(esp_reset_reason()));
-#endif
-    show_status_message(msg, 4000, false);
+    show_status_message(msg, 4500, false);
     break; }
   case menu_action_t::web_manual:
     clear_status_message(false);
@@ -45165,7 +45173,7 @@ static void init(void)
       kp::def::system::task_cpu_i2s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (loop_task_result != pdPASS) { loop_clock_task_handle = nullptr; }
-  printf("[KP:BOOT] fw=%s ver=%u.%u.%u role=sender bat=%u%% chg=%u dram_free=%u psram_free=%u\n",
+  printf("[KP:BOOT] fw=%s ver=%u.%u.%u mod=BD-v1.0.0 role=sender bat=%u%% chg=%u dram_free=%u psram_free=%u\n",
          def::app::app_name,
          (unsigned)def::app::app_version_major,
          (unsigned)def::app::app_version_minor,
