@@ -1666,7 +1666,7 @@ static constexpr const char* tb303_variant_labels[tb303_variant_count] = {
 };
 static sample_slot_t* tb303_slots_buf = nullptr;
 static sample_slot_t tb303_empty_slot;
-static uint8_t tb303_variant = 0;
+static constexpr uint8_t tb303_variant = 0; // Locked to default 1/5 (Normal); Pad 11 cycles 1/8..8/8 acid pattern
 static uint8_t tb303_loaded_count = 0;
 static bool tb303_load_attempted = false;
 static pitched_page_settings_t tb303_settings = {
@@ -6677,9 +6677,9 @@ static void draw_custom_90s_timeline(M5Canvas& c, bool page_switch)
     page_is_ghost = ghost;
     const uint16_t draw_mask = ghost ? saved_mask : active_mask;
 
-    snprintf(header_text, sizeof(header_text), "303 %u/5 %s P%u%s%s",
-             (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant],
-             (unsigned)(pat_idx + 1u),
+    snprintf(header_text, sizeof(header_text), "303 %u/%u %s%s%s",
+             (unsigned)(pat_idx + 1u), (unsigned)tb303_acid_pattern_count,
+             pat.name,
              tb303_looper.auto_filter ? " [FLT]" : "",
              ghost ? " MUTE" : "");
 
@@ -8721,12 +8721,12 @@ static void draw_wave(void) {
       snprintf(lines[line_count++], sizeof(lines[0]), "%s", tr_hint_str);
     } else if (current_page == performance_page_t::tb303) {
       title = "TB-303";
-      snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %u/5 %s%s",
-        (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant],
-        tb303_looper.auto_filter ? " [FLT]" : "");
-      snprintf(lines[line_count++], sizeof(lines[0]), "Pat    : %u/8 %s",
+      snprintf(lines[line_count++], sizeof(lines[0]), "Pat    : %u/8 %s%s",
         (unsigned)(tb303_acid_pattern + 1u),
-        tb303_acid_patterns[tb303_acid_pattern % tb303_acid_pattern_count].name);
+        tb303_acid_patterns[tb303_acid_pattern % tb303_acid_pattern_count].name,
+        tb303_looper.auto_filter ? " [FLT]" : "");
+      snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %s (1/5 fixed)",
+        tb303_variant_labels[tb303_variant]);
       if (tb303_free) {
         snprintf(lines[line_count++], sizeof(lines[0]), "Mode   : KEY+SLIDE (%s)",
           key_names[harmony_key()]);
@@ -8743,7 +8743,7 @@ static void draw_wave(void) {
             key_names[harmony_key()]);
         }
       }
-      snprintf(lines[line_count++], sizeof(lines[0]), "Fn2:Mute/Drp Fn3:Md SIDE:Pt");
+      snprintf(lines[line_count++], sizeof(lines[0]), "P12:Pat/Flt Fn2:Mt SIDE:Bt");
     } else if (current_page == performance_page_t::ep90s) {
       title = "TR-808";
       snprintf(lines[line_count++], sizeof(lines[0]), "Sound  : %u/4 %s%s",
@@ -9787,10 +9787,12 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
       d.setTextDatum(m5gfx::textdatum_t::middle_center);
       d.setTextColor(fg, background);
       d.setFont(&fonts::efontJA_10_b);
-      d.drawString(tb303_looper.auto_filter ? "303 FLT" : "303", x + pad_w / 2, y + 12);
+      d.drawString(tb303_looper.auto_filter ? "PAT [FLT]" : "PAT", x + pad_w / 2, y + 12);
       d.setFont(&fonts::efontJA_16_b);
       char vbuf[8];
-      snprintf(vbuf, sizeof(vbuf), "%u/%u", (unsigned)(tb303_variant + 1u), (unsigned)tb303_variant_count);
+      snprintf(vbuf, sizeof(vbuf), "%u/%u",
+               (unsigned)((tb303_acid_pattern % tb303_acid_pattern_count) + 1u),
+               (unsigned)tb303_acid_pattern_count);
       d.drawString(vbuf, x + pad_w / 2, y + 28);
       label_drawn = true;
     } else if (current_page == performance_page_t::tr909) {
@@ -31748,7 +31750,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
   if (current_page == performance_page_t::tb303) {
     const uint32_t now = performance_event_time();
     if (pad == 11) {
-      // Bottom-Right corner button: 303 1/5 Tone Selector (short-tap release) + [FLT] Auto-Filter (450ms hold)
+      // Bottom-Right corner button: 303 1/8..8/8 Acid Pattern Selector (short-tap release) + [FLT] Auto-Filter (450ms hold)
       // Works in BOTH FREE:OFF and FREE:ON; NEVER treated as an acid note toggle or live key.
       tb303_looper.tone_btn_held = true;
       tb303_looper.tone_btn_long_fired = false;
@@ -32201,11 +32203,7 @@ static void performance_pad_release(int pad)
             show_status_message(tb303_looper.auto_filter ? "303 AUTO FLT: ON" : "303 AUTO FLT: OFF",
                                 1200, false);
           } else {
-            tb303_variant = (uint8_t)((tb303_variant + 1u) % tb303_variant_count);
-            char msg[32];
-            snprintf(msg, sizeof(msg), "303 %u/5 %s",
-                     (unsigned)(tb303_variant + 1u), tb303_variant_labels[tb303_variant]);
-            show_status_message(msg, 900, false);
+            cycle_tb303_acid_pattern(1);
           }
           request_wave_draw();
         }
@@ -38481,11 +38479,12 @@ static void cycle_tb303_acid_pattern(int direction)
   if (next < 0) { next += count; }
   tb303_acid_pattern = (uint8_t)next;
   char msg[40];
-  snprintf(msg, sizeof(msg), "303 %u/%u %s",
+  snprintf(msg, sizeof(msg), "%u/%u %s",
            (unsigned)(tb303_acid_pattern + 1u),
            (unsigned)tb303_acid_pattern_count,
            tb303_acid_patterns[tb303_acid_pattern].name);
-  show_status_message(msg, 1600, false);
+  show_status_message(msg, 1400, false);
+  request_pad_draw(11);
   request_wave_draw();
 }
 
@@ -38551,11 +38550,7 @@ static void cycle_builtin_beat_pattern(int direction)
 static void handle_side_pattern_button(int direction)
 {
   if (edit_pad >= 0) { return; }
-  if (current_page == performance_page_t::tb303) {
-    cycle_tb303_acid_pattern(direction);
-  } else {
-    cycle_builtin_beat_pattern(direction);
-  }
+  cycle_builtin_beat_pattern(direction);
 }
 
 static bool start_new_pattern_beat(void)
