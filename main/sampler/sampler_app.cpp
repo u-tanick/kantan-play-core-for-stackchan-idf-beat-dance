@@ -14012,7 +14012,7 @@ static void draw_wait_screen_frame(bool& static_drawn, uint8_t& frame,
     d.setTextSize(1);
     d.setTextColor(0xA0C8E8u, bg);
     char version[32];
-    snprintf(version, sizeof(version), "%u.%u.%u / BD v1.0.0",
+    snprintf(version, sizeof(version), "%u.%u.%u / BD v1.0.1",
              (unsigned)def::app::app_version_major,
              (unsigned)def::app::app_version_minor,
              (unsigned)def::app::app_version_patch);
@@ -18605,7 +18605,7 @@ static void menu_execute_action(menu_action_t action)
     return;
   case menu_action_t::system_info: {
     char msg[96];
-    snprintf(msg, sizeof(msg), "Base: KANTAN Sampler %d.%d.%d\nMod: Beat Dance v1.0.0 RAM %u%%"
+    snprintf(msg, sizeof(msg), "Base: KANTAN Sampler %d.%d.%d\nMod: Beat Dance v1.0.1 RAM %u%%"
       , (int)def::app::app_version_major, (int)def::app::app_version_minor, (int)def::app::app_version_patch
       , (unsigned)(((sampler_pool_t::pool_budget_bytes - sampler_pool_t::freeBytes()) * 100)
                    / sampler_pool_t::pool_budget_bytes));
@@ -45173,7 +45173,7 @@ static void init(void)
       kp::def::system::task_cpu_i2s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   if (loop_task_result != pdPASS) { loop_clock_task_handle = nullptr; }
-  printf("[KP:BOOT] fw=%s ver=%u.%u.%u mod=BD-v1.0.0 role=sender bat=%u%% chg=%u dram_free=%u psram_free=%u\n",
+  printf("[KP:BOOT] fw=%s ver=%u.%u.%u mod=BD-v1.0.1 role=sender bat=%u%% chg=%u dram_free=%u psram_free=%u\n",
          def::app::app_name,
          (unsigned)def::app::app_version_major,
          (unsigned)def::app::app_version_minor,
