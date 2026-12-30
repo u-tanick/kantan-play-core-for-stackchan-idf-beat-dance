@@ -912,9 +912,17 @@ bool togglePeerSelected(uint8_t index)
   portENTER_CRITICAL(&s_peer_spinlock);
 #endif
   if (index < s_peer_count) {
-    s_peers[index].selected = !s_peers[index].selected;
-    new_state = s_peers[index].selected;
-    s_broadcast_all = false; // Checking/unchecking a peer switches to Selected Peers mode
+    if (s_broadcast_all) {
+      // Transitioning from ALL (where all peer checkboxes display unchecked):
+      // select ONLY the clicked peer so visual state matches reality 100%.
+      for (uint8_t i = 0; i < s_peer_count; ++i) { s_peers[i].selected = false; }
+      s_peers[index].selected = true;
+      s_broadcast_all = false;
+      new_state = true;
+    } else {
+      s_peers[index].selected = !s_peers[index].selected;
+      new_state = s_peers[index].selected;
+    }
   }
 #if !defined(M5UNIFIED_PC_BUILD)
   portEXIT_CRITICAL(&s_peer_spinlock);

@@ -16283,10 +16283,6 @@ static void service_ble_device_ui(uint32_t now)
       end_ble_connect_resource_guard();
     }
   }
-  if (menu_page == menu_page_t::stackchan && espnow::isScanning()) {
-    espnow::cancelScan();
-    clear_status_message(false);
-  }
   if (ble_device_ui_state == ble_device_ui_state_t::scanning) {
     const auto state = task_midi.getBLEMidiScanState();
     if (state == kp::task_midi_t::ble_scan_state_t::ready) {
@@ -45230,7 +45226,10 @@ static void init(void)
   // and creating late tasks so esp_wifi_init() gets a clean contiguous DRAM block.
   if (external_input_mode != external_input_mode_t::ble_midi) {
     sampler_audio_t::releaseUnusedSynthSustainCacheMemory();
-    espnow::init(1);
+    if (espnow::init(1)) {
+      // Silent background discovery pass on boot so nearby Stack-chans populate immediately
+      espnow::startScan(M5.millis());
+    }
   }
 #endif
   apply_external_input_mode();
