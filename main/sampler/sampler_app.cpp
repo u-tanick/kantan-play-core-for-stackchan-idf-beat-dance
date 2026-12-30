@@ -19015,11 +19015,15 @@ static void menu_select(void)
     } else if (menu_cursor == 1) {
       if (!espnow::isReady()) {
         show_status_message("ESP-NOW busy", 1800, false);
-      } else {
+      } else if (!espnow::isScanning()) {
         espnow::startScan(M5.millis());
         show_loading_message("SCANNING...");
       }
     } else {
+      if (espnow::isScanning()) {
+        espnow::cancelScan();
+        clear_status_message(false);
+      }
       const uint8_t idx = (uint8_t)(menu_cursor - 2u);
       espnow::peer_info_t peer = {};
       if (espnow::getPeer(idx, &peer)) {
@@ -45627,6 +45631,49 @@ static void update(void)
   service_usb_host_vbus_power();
   service_ble_connection_reset(msec);
   service_ble_device_ui(msec);
+  // Step 6: Run ESP-NOW service + Stack-chan wireless scan UI BEFORE the early
+  // `if (menu_visible)` return below, so Scan Stack-chans bursts, SCAN_ANNOUNCE
+  // drains, 1.5s timeout, live RSSI redraws, and beat ticks all run while Menu is open!
+  {
+    auto reg = kp::system_registry;
+    const bool wifi_idle = (reg != nullptr)
+      && (reg->wifi_control.getOperation() == kp::def::command::wifi_operation_t::wfop_disable)
+      && (reg->wifi_control.getWifiMode() == kp::def::command::wifi_mode_t::wifi_disable)
+      && (reg->runtime_info.getWiFiSTAInfo() == kp::def::command::wifi_sta_info_t::wsi_off)
+      && (reg->runtime_info.getWiFiAPInfo() == kp::def::command::wifi_ap_info_t::wai_off)
+      && !wifi_setup_active && !wifi_file_server_qr_active && !startup_update_check_active
+      && (wifi_radio_request == wifi_radio_request_t::none);
+    const bool ble_active = (external_input_mode == external_input_mode_t::ble_midi)
+      || (reg != nullptr
+          && reg->runtime_info.getMidiPortStateBLE() != kp::def::command::midiport_info_t::mp_off);
+    espnow::service(msec, wifi_idle, ble_active,
+                    beat_dance_bpm_x10(), beat_dance_key_mood(),
+                    beat_dance_step_phase(msec), beat_dance_flags(false));
+    bool sc_scan_done = false;
+    if (espnow::consumeUiDirty(&sc_scan_done)) {
+      if (menu_visible && menu_page == menu_page_t::stackchan) {
+        if (sc_scan_done) {
+          clear_status_message(false);
+          uint8_t found = 0;
+          const uint8_t total = espnow::peerCount();
+          for (uint8_t i = 0; i < total; ++i) {
+            espnow::peer_info_t p = {};
+            if (espnow::getPeer(i, &p) && p.seen_in_scan) { ++found; }
+          }
+          char msg[36];
+          if (found == 0) {
+            snprintf(msg, sizeof(msg), "No Stack-chan found");
+          } else {
+            snprintf(msg, sizeof(msg), "Found %u Stack-chan", (unsigned)found);
+          }
+          show_status_message(msg, 2200, false);
+        }
+        const size_t cnt = menu_dynamic_count();
+        if (cnt > 0 && menu_cursor >= cnt) { menu_cursor = (uint8_t)(cnt - 1u); }
+        draw_menu(true);
+      }
+    }
+  }
   service_wifi_radio_start();
   service_wifi_update();
   service_startup_update_check_finish();
@@ -45863,46 +45910,6 @@ static void update(void)
   // Performance notices sit above wave/timeline/cursor layers. Their backing
   // image is the retained Wave Canvas, restored once when the notice expires.
   service_performance_status_overlay(msec);
-  {
-    auto reg = kp::system_registry;
-    const bool wifi_idle = (reg != nullptr)
-      && (reg->wifi_control.getOperation() == kp::def::command::wifi_operation_t::wfop_disable)
-      && (reg->wifi_control.getWifiMode() == kp::def::command::wifi_mode_t::wifi_disable)
-      && (reg->runtime_info.getWiFiSTAInfo() == kp::def::command::wifi_sta_info_t::wsi_off)
-      && (reg->runtime_info.getWiFiAPInfo() == kp::def::command::wifi_ap_info_t::wai_off)
-      && !wifi_setup_active && !wifi_file_server_qr_active && !startup_update_check_active
-      && (wifi_radio_request == wifi_radio_request_t::none);
-    const bool ble_active = (external_input_mode == external_input_mode_t::ble_midi)
-      || (reg != nullptr
-          && reg->runtime_info.getMidiPortStateBLE() != kp::def::command::midiport_info_t::mp_off);
-    espnow::service(msec, wifi_idle, ble_active,
-                    beat_dance_bpm_x10(), beat_dance_key_mood(),
-                    beat_dance_step_phase(msec), beat_dance_flags(false));
-    bool sc_scan_done = false;
-    if (espnow::consumeUiDirty(&sc_scan_done)) {
-      if (menu_visible && menu_page == menu_page_t::stackchan) {
-        if (sc_scan_done) {
-          clear_status_message(false);
-          uint8_t found = 0;
-          const uint8_t total = espnow::peerCount();
-          for (uint8_t i = 0; i < total; ++i) {
-            espnow::peer_info_t p = {};
-            if (espnow::getPeer(i, &p) && p.seen_in_scan) { ++found; }
-          }
-          char msg[36];
-          if (found == 0) {
-            snprintf(msg, sizeof(msg), "No Stack-chan found");
-          } else {
-            snprintf(msg, sizeof(msg), "Found %u Stack-chan", (unsigned)found);
-          }
-          show_status_message(msg, 2200, false);
-        }
-        const size_t cnt = menu_dynamic_count();
-        if (cnt > 0 && menu_cursor >= cnt) { menu_cursor = (uint8_t)(cnt - 1u); }
-        draw_menu(true);
-      }
-    }
-  }
 }
 
 //-------------------------------------------------------------------------

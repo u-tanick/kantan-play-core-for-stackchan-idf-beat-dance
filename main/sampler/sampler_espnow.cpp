@@ -407,9 +407,8 @@ static void tx_task_func(void*)
           const esp_err_t de = esp_now_send(s_broadcast_mac,
                                             reinterpret_cast<const uint8_t*>(&item.disco),
                                             sizeof(item.disco));
-          if (de != ESP_OK) {
-            printf("[KP:DISCO] SCAN_REQ tx err=%d\n", (int)de);
-          }
+          printf("[KP:DISCO] SCAN_REQ tx nonce=0x%08lx err=%d\n",
+                 (unsigned long)item.disco.scan_nonce, (int)de);
         }
         xSemaphoreGive(s_radio_mutex);
       }
