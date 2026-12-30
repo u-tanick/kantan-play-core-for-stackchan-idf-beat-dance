@@ -136,7 +136,7 @@ public:
   static uint32_t enqueueDeckStream(const int16_t* interleaved_stereo, uint32_t frames);
   static uint32_t deckStreamUnderruns(void);
 
-  // Lightweight bus FX. index: 0=Tempo, 1=Filter, 2=Gater, 3=Crusher.
+  // Lightweight bus FX. index: 0=Tempo, 1=Filter, 2=Gater, 3=Robot (sine ring mod).
   // Repeat/Delay/Tape Stop use their dedicated final-mix paths below.
   static void setFx(uint8_t index, bool active, int8_t param);
   static void setFxActive(uint8_t index, bool active);

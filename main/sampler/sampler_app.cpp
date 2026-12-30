@@ -3326,12 +3326,12 @@ static constexpr const pad_color_t empty_color =
   { 0x282830u, 0x484858u, led_from_rgb24(0x282830u), led_from_rgb24(0x484858u) };
 static constexpr const pad_color_t fn_color =
   { 0x303048u, 0x6060A0u, led_rgb(6, 6, 16), led_rgb(64, 64, 160) };
-// Keep the Filter, Gater and Crusher indices aligned with the audio engine.
+// Keep the Filter, Gater and Robot (ring mod) indices aligned with the audio engine.
 static constexpr uint32_t fx_control_colors[] = {
   0,          // Unused
   0x58C8E8u,  // Filter
   0x58D888u,  // Gater
-  0xE078D0u,  // Crusher
+  0xE078D0u,  // Robot (ring mod)
   0xF0D050u,  // Repeat
   0x40D0A0u,  // Delay
 };
@@ -7287,7 +7287,7 @@ static void draw_fx_panel(void)
     const bool rep_on = efct_rep_active();
     static constexpr const char* chip_names[12] = {
       "RISE", "JET", "SP-UP", "SP-DWN",
-      "FIL", "GATE", "CRUSH", "DLY",
+      "FIL", "GATE", "ROBOT", "DLY",
       "REP 4", "REP 2", "REP 1", "REP 0.5"
     };
     // Show active REP first when REP temporarily suspends other FX
@@ -9667,9 +9667,9 @@ static void draw_pad_content(m5gfx::LovyanGFX& d, int pad, int origin_x = 0, int
     case 3:  line1 = "REP";  line2 = "1";    break;
     case 4:  line1 = "REP";  line2 = "0.5";  break;
     case 5:  line1 = "FIL";  break;
-    case 6:  line1 = "GATE"; break;
-    case 7:  line1 = "CRUSH"; break;
-    case 8:  line1 = "DLY";  break;
+    case 6:  line1 = "GATE";  break;
+    case 7:  line1 = "ROBOT"; break;
+    case 8:  line1 = "DLY";   break;
     case 9:  line1 = "RISE"; break;
     case 10: line1 = "JET";  break;
     case 11: line1 = "SP-UP";  line2 = "x1.5"; break;
@@ -33878,7 +33878,7 @@ static bool efct_is_non_rep_deck_pad(int pad)
 {
   const uint8_t n = pad_display_number((uint8_t)pad);
   // Shared Deck-Buffer non-REP effects: DLY (#8), RISE (#9), DOUBLE (#11), HALF (#12)
-  // Series FX that stack freely with everything: JET (#10), FIL (#5), GATE (#6), CRUSH (#7)
+  // Series FX that stack freely with everything: JET (#10), FIL (#5), GATE (#6), ROBOT (#7)
   return n == 8u || n == 9u || n == 11u || n == 12u;
 }
 
@@ -33997,7 +33997,7 @@ static void fx_set_active(uint8_t index, bool active)
   }
   if (index == fx_crusher_index) {
     if (active) {
-      fx_param[fx_crusher_index] = 84; // Unmistakable punchy retro 8-bit bitcrush (3.0 kHz + 5-bit crunch)
+      fx_param[fx_crusher_index] = 78; // Clean Daft Punk style sine ring modulator (130.8 Hz C3, 78% wet / 22% dry)
     }
     sampler_audio_t::setFx(fx_crusher_index, active, fx_param[fx_crusher_index]);
     request_wave_draw();
@@ -34188,7 +34188,7 @@ static void fx_pad_press(int pad)
   }
 
   // Case 2: Non-REP pad pressed (P0..P7).
-  // Series FX (JET, FIL, GATE, CRUSH) stack freely with each other AND with any non-REP Deck FX (RISE, DOUBLE, HALF, DLY).
+  // Series FX (JET, FIL, GATE, ROBOT) stack freely with each other AND with any non-REP Deck FX (RISE, DOUBLE, HALF, DLY).
   // Non-REP Deck FX (RISE, DOUBLE, HALF, DLY) share the Deck Buffer, so activating one replaces only another non-REP Deck FX.
   if (efct_is_non_rep_deck_pad(pad)) {
     for (int other = 0; other < 8; ++other) {

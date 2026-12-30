@@ -296,9 +296,8 @@ static uint8_t gater_amount = 0;
 static volatile uint32_t gater_phase_request_frames = 0;
 static volatile uint32_t gater_phase_request = 0;
 static uint32_t gater_phase_request_seen = 0;
-static int32_t crusher_hold_l = 0;
-static int32_t crusher_hold_r = 0;
-static uint8_t crusher_hold_remaining = 0;
+static uint32_t robot_phase = 0;
+static uint16_t robot_wet_q15 = 0;
 static int32_t limiter_gain_q15 = 32768;
 
 // Tape Stop, Master Scratch, Master Repeat and Grid Delay share one final-mix
@@ -1037,7 +1036,7 @@ void sampler_audio_t::setFx(uint8_t index, bool active, int8_t param)
   if (index == audio_fx_tempo && !active) { fx_speed_ratio_q8 = 256; }
   if (index == audio_fx_tempo) { update_voice_steps(); }
   if (index == audio_fx_gater && active) { gater_phase = 0; }
-  if (index == audio_fx_crusher && active) { crusher_hold_remaining = 0; }
+  if (index == audio_fx_crusher && active && robot_wet_q15 == 0u) { robot_phase = 0; }
 }
 
 void sampler_audio_t::setFxActive(uint8_t index, bool active)
@@ -1047,7 +1046,7 @@ void sampler_audio_t::setFxActive(uint8_t index, bool active)
     if (index == audio_fx_tempo && !active) { fx_speed_ratio_q8 = 256; }
     if (index == audio_fx_tempo) { update_voice_steps(); }
     if (index == audio_fx_gater && active) { gater_phase = 0; }
-    if (index == audio_fx_crusher && active) { crusher_hold_remaining = 0; }
+    if (index == audio_fx_crusher && active && robot_wet_q15 == 0u) { robot_phase = 0; }
   }
 }
 
@@ -2718,6 +2717,50 @@ static inline uint32_t sync_gater_clock(uint8_t amount, uint32_t step_frames)
   return period;
 }
 
+// Quarter-wave pure sine LUT in Flash (0 bytes DRAM, >96 dB SFDR with linear interp)
+static constexpr int16_t kRobotQuarterSine[65] = {
+      0,   804,  1608,  2410,  3212,  4011,  4808,  5602,
+   6393,  7179,  7962,  8739,  9512, 10278, 11039, 11793,
+  12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
+  18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+  23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+  27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+  30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
+  32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
+  32767,
+};
+
+static inline int32_t robot_sine_q15(uint32_t phase)
+{
+  const uint32_t q = phase >> 30;
+  uint32_t sub = phase & 0x3FFFFFFFu;
+  if (q & 1u) { sub = 0x40000000u - sub; }
+  int32_t s;
+  if (sub >= 0x40000000u) {
+    s = 32767;
+  } else {
+    const uint32_t idx = sub >> 24;
+    const uint32_t frac = (sub >> 16) & 0xFFu;
+    const int32_t a = kRobotQuarterSine[idx];
+    const int32_t b = kRobotQuarterSine[idx + 1u];
+    s = a + (((b - a) * (int32_t)frac) >> 8);
+  }
+  return (q >= 2u) ? -s : s;
+}
+
+// Smooth C1 soft-knee limiter (linear up to 75% FS, asymptotically kisses 96% FS; zero hard clipping)
+static inline int64_t robot_soft_clip_q16(int64_t v)
+{
+  constexpr int64_t kKnee = (int64_t)24576 << 16;
+  constexpr int64_t kHead = (int64_t)6881 << 16;
+  const bool neg = (v < 0);
+  const int64_t a = neg ? -v : v;
+  if (a <= kKnee) { return v; }
+  const int64_t ex16 = (a - kKnee) >> 16;
+  const int64_t curved = kKnee + ((ex16 * kHead) / (ex16 + 6881ll));
+  return neg ? -curved : curved;
+}
+
 static inline void process_master_fx(int64_t& l, int64_t& r)
 {
   if (fx[audio_fx_filter].active) {
@@ -2780,30 +2823,32 @@ static inline void process_master_fx(int64_t& l, int64_t& r)
     }
   }
 
-  if (fx[audio_fx_crusher].active) {
+  if (fx[audio_fx_crusher].active || robot_wet_q15 > 0u) {
     const uint8_t amount = (uint8_t)std::clamp<int>(fx[audio_fx_crusher].param, 0, 100);
-    if (amount != 0) {
-      // Punchy retro bitcrush + sample-rate decimation:
-      // At amount=84: hold_frames=16 (3.0 kHz aliasing) + 1.5x pre-drive + 10-bit mid-tread crunch (~5-bit grit)
-      const uint8_t hold_frames = (uint8_t)(1u + (amount * 18u) / 100u);
-      if (crusher_hold_remaining == 0) {
-        const uint8_t removed_bits = (uint8_t)std::min<uint32_t>(12u, (amount * 13u) / 100u);
-        const int32_t step = removed_bits == 0 ? 1 : (1 << removed_bits);
-        const int32_t half = step >> 1;
-        const int32_t mask = ~(step - 1);
-        const int32_t raw_l = saturate32(l) >> 16;
-        const int32_t raw_r = saturate32(r) >> 16;
-        const int32_t drv_l = std::clamp<int32_t>((raw_l * 3) >> 1, -32767, 32767);
-        const int32_t drv_r = std::clamp<int32_t>((raw_r * 3) >> 1, -32767, 32767);
-        const int32_t q_l = (drv_l + half) & mask;
-        const int32_t q_r = (drv_r + half) & mask;
-        crusher_hold_l = saturate32(((int64_t)q_l * 3ll / 4ll) * 65536ll);
-        crusher_hold_r = saturate32(((int64_t)q_r * 3ll / 4ll) * 65536ll);
-        crusher_hold_remaining = hold_frames;
-      }
-      l = crusher_hold_l;
-      r = crusher_hold_r;
-      --crusher_hold_remaining;
+    const uint16_t target_wet = (fx[audio_fx_crusher].active && amount > 0u)
+      ? (uint16_t)(((uint32_t)amount * 32768u) / 100u)
+      : 0u;
+    // Click-free ~6.2 ms fade-in / fade-out envelope (also smooth across REP suspend/restore)
+    if (robot_wet_q15 < target_wet) {
+      const uint32_t next = (uint32_t)robot_wet_q15 + 110u;
+      robot_wet_q15 = next > target_wet ? target_wet : (uint16_t)next;
+    } else if (robot_wet_q15 > target_wet) {
+      robot_wet_q15 = (robot_wet_q15 > (uint16_t)(target_wet + 110u))
+        ? (uint16_t)(robot_wet_q15 - 110u)
+        : target_wet;
+    }
+    if (robot_wet_q15 > 0u) {
+      // Clean Daft Punk style sine-wave ring modulator:
+      // 130.81 Hz (musical C3) pure sine carrier, ~78% wet / 22% dry at default amount=78,
+      // gentle perceived-unity makeup (+1.22x at 78% wet) + smooth C1 soft-clip safety.
+      const int32_t sin_q15 = robot_sine_q15(robot_phase);
+      robot_phase += 11704930u; // 130.81279 Hz @ 48 kHz
+      const int32_t dry_q15 = 32768 - (int32_t)robot_wet_q15;
+      const int32_t mod_q15 = dry_q15 + (int32_t)(((int64_t)robot_wet_q15 * sin_q15) >> 15);
+      const int32_t makeup_q15 = 32768 + (int32_t)(((int64_t)robot_wet_q15 * 9175ll) >> 15);
+      const int32_t gain_q15 = (int32_t)(((int64_t)mod_q15 * makeup_q15) >> 15);
+      l = robot_soft_clip_q16((l * gain_q15) >> 15);
+      r = robot_soft_clip_q16((r * gain_q15) >> 15);
     }
   }
 
