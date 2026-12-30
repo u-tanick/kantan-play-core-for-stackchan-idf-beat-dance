@@ -1,79 +1,121 @@
-# KANTAN Play Core（かんぷれ）アプリケーション  
-# KANTAN Play Core Application
+# KANTAN Play Core — Beat Dance Edition (v1.1.0)
+
+> [!IMPORTANT]
+> **Unofficial Community Mod / 非公式カスタムファームウェア**
+> 本リポジトリは、[U1Nagata/KANTAN_Play_core](https://github.com/U1Nagata/KANTAN_Play_core)（公式 KANTAN Sampler）をベースに、Stack-chan との無線ビート同期ダンスおよび 90s テクノ／ライブ DJ パフォーマンス向けに拡張した**非公式カスタムファームウェア**です。
+> 本改変版（Beat Dance Edition）に関する不具合報告やご質問は、公式サポートではなく本リポジトリの Issues へお寄せください。
+
+| 項目 | 内容 |
+|---|---|
+| **公式ベース版 (Official Base)** | `KANTAN Sampler 0.9.36` (`409b7b58`) — [U1Nagata/KANTAN_Play_core](https://github.com/U1Nagata/KANTAN_Play_core) |
+| **カスタム版 (Mod Version)** | **Beat Dance Edition `v1.1.0`** |
+| **上流ドキュメント (Upstream README)** | [docs/README_UPSTREAM.md](docs/README_UPSTREAM.md) |
+| **連携 Stack-chan リポジトリ** | [u-tanick/stackchan-idf-beat-dance](https://github.com/u-tanick/stackchan-idf-beat-dance) |
+| **Web Flasher (KANTAN Sampler)** | <https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/> |
+| **Web Flasher (Stack-chan)** | <https://u-tanick.github.io/stackchan-idf-beat-dance/> |
 
 ---
 
-## 概要 / Overview
+## クイックスタート (Web Flasher & セットアップ)
 
-KANTAN Play Core（通称：かんぷれ）は、M5Stack Core2 以降の機種で動作するオープンソース音楽ガジェットです。  
-このプログラムは、専用ハードウェア「KANTAN Play base」と組み合わせてご利用ください。  
-KANTAN Play baseは、スイッチ類、MIDI音源、アンプ回路、バッテリー、各種インターフェイスを内蔵した専用デバイスです。  
-KANTAN Play baseが接続されていない場合は、プログラムは起動しません。
+PC に開発環境を入れなくても、Google Chrome / Microsoft Edge からすぐに導入できます。
 
-KANTAN Play Core is an open-source music gadget for M5Stack Core2 or later devices.  
-This program is designed to be used together with the dedicated hardware "KANTAN Play base."  
-KANTAN Play base is a special hardware device that includes switches, a MIDI sound source, amplifier circuit, battery, and various interfaces.  
-The program will not start if KANTAN Play base is not connected.
+### Step 1: 1 クリック Web Flasher で書き込み
 
----
+1. KANTAN Play core（M5Stack CoreS3 + KANTAN Play base）を PC に USB 接続します。
+2. [KANTAN Sampler Beat Dance Web Flasher](https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/) を開きます。
+3. 画面の案内に従って 1 クリックでファームウェア（`v1.1.0`）を書き込みます。
 
-## 特徴 / Features
+### Step 2: 90s サウンドパックを microSD に配置
 
-- 指一本で簡単にコード演奏が可能  
-  Play chords easily with just one finger  
-- オープンソースによる自由なカスタマイズ  
-  Freely customizable thanks to open-source design  
-- ソフトウェアと専用ハードウェアの組み合わせに最適化  
-  Optimized for use with dedicated hardware  
+1. Web Flasher ページから **`beat-dance-90s-sound-pack.zip`**（約 779 KB / 11 音源ファイル + `README_SD.txt`）をダウンロードします。
+2. ZIP を解凍し、中の **`sampler/`** フォルダごと microSD カードのルート直下へコピーします（`/sampler/kits/`、`/sampler/samples/` がルート直下に配置される構成）。
+3. microSD を KANTAN Play core に挿して電源を入れます。
 
----
+> [!NOTE]
+> **同梱サウンドパックの権利・商標について**
+> 配布している 90s サウンドパックは **100% オリジナルの Python DSP 合成音源**であり、市販サンプリング素材や実機 ROM 波形は一切使用していません。UI やファイル名に含まれるハードウェア名称（`TR-808` / `TR-909` / `TB-303` / `JD-800` 等）は音色キャラクターの目安・参照表現であり、各権利者の商標です。
 
-## インストール方法 / Installation
+### Step 3: Stack-chan と無線同期
 
-1. このリポジトリをクローンします。  
-   Clone this repository.
-2. 必要な依存関係をインストールします。  
-   Install required dependencies.
-3. ビルドしてM5Stack Core2（以降）に書き込みます。  
-   Build and flash to your M5Stack Core2 (or later).
+連携する M5Stack CoreS3 Stack-chan にも [Stack-chan Beat Dance Web Flasher](https://u-tanick.github.io/stackchan-idf-beat-dance/) からファームウェアを書き込むだけで（microSD 不要）、ESP-NOW Ch 1 経由のビート／ダンス／LED 同期がすぐに動作します。
 
 ---
 
-## ドキュメント / Documentation
+## 主な機能・操作チートシート
 
-- [開発ドキュメント一覧](./docs/development/README.md) — KANTAN Play core / Sampler の資料案内
-- [アーキテクチャ](./docs/development/core/architecture.md) — KANTAN Play core の構成とビルド方法
-- [HTTP API](./docs/development/core/api.md) — ブラウザからSD上のソング／コード進行を操作するAPI
-- [ソング形式](./docs/development/core/song-format.md) — ソングデータ形式
-- [Sampler 製品仕様](./docs/development/sampler/product-spec.md) — KANTAN Sampler のUI・体験仕様
-- [Sampler プログラム仕様](./docs/development/sampler/program-spec.md) — 実装仕様とデータ形式
-- [Sampler 開発ガイド](./docs/development/sampler/development.md) — ビルド・書き込み・開発方針
+### 1. KANTAN Play ページ (`TB-303` / `TR-808` / `TR-909`)
 
-### 公開用ファームウェア
+ページを切り替えても各パートのシーケンスが止まらない**クロスページ同時再生**に対応し、ライブ演奏向けの統一操作体系を備えています。
 
-- `docs/` はGitHub Pagesで公開する書き込みページ、Web UI、現行ファームウェアを置くディレクトリです。
-- `ota_bin/` はビルドで更新される**現行OTAバイナリのみ**を置きます。
-- 過去のOTAバイナリは [archive/firmware](./archive/firmware/README.md) に保管しています。
+| 操作 | 動作 |
+|---|---|
+| **ページ構成** | `TB-303` / `TR-808` / `TR-909`（クロスページ同時再生対応） |
+| **`Fn1`** | 再生 / `BASE STOP` / `ALL STOP` |
+| **`Fn2`** | 統一ミュート制御：`MUTE` / `RESTORE`（OR 復元で手動 ON 中のパッドを維持）/ `550ms` 長押しで `CLEAR` |
+| **`Fn3`** | 各ページの `FREE` モード切替 |
+
+### 2. トップ行グローバル操作・ボイスルーパー・ビジュアライザ
+
+どの演奏ページからでもアクセスできるグローバル操作行と、リアルタイム可視化キャンバスを搭載しています。
+
+| 要素 | 内容 |
+|---|---|
+| **`[EFCT]`** | 12 パッド DJ エフェクトボードへ即切替 |
+| **`[PLAY]`** | 再生・停止のグローバル制御 |
+| **`[V-REC]`** | 1 小節 PSRAM ボイスルーパー録音（テンポ同期で自動 1 小節ループ再生） |
+| **`[V-MUTE]`** | ボイスルーパーの即座ミュート／解除 |
+| **Top Wave Canvas** | 16 ステップ進行インジケータ + リアルタイムオーディオ波形ビジュアライザ |
+
+### 3. `EFCT` 12 パッド DJ エフェクトボード
+
+ライブパフォーマンス向けに再編された 12 パッド DJ エフェクトボードを搭載しています。`Fn3` で **`HOLD`**（押下中のみ有効）と **`LATCH`**（トグル保持）を切り替えられます。
+
+| カテゴリ | パッド | 内容 |
+|---|---|---|
+| **スイープ／ジェット** | `RISE` / `JET` | ライザー／フランジャー系スイープ効果 |
+| **スピード変化** | `SP-UP x1.5` / `SP-DWN x0.5` | 瞬時 1.5 倍速／0.5 倍速エフェクト |
+| **音色・変調** | `FIL` / `GATE` / `ROBOT` / `DLY` | フィルター / トランスゲート / 130.8 Hz クリーンサイン・リングモジュレータ (`ROBOT`) / ディレイ |
+| **ビートリピート** | `REP 4` / `REP 2` / `REP 1` / `REP 0.5` | 4 拍〜0.5 拍のステップ同期ビートリピート |
+
+### 4. ハードウェア操作チートシート
+
+| 操作子 | 割り当て機能 |
+|---|---|
+| **`KNOB`（上下フリック）** | 演奏ページの切替 |
+| **`KNOB_K`（押込み）** | メニューを開く（`Stack-chan` 探索メニュー等） |
+| **`ENC2`（回転 / 押込み）** | ラッチ式スピード／ピッチ変更（`0.60x` 〜 `1.50x`） / 押込みで **`1.00x` 即リセット** |
+| **`ENC3`（回転）** | ライブ BPM 調整（`60` 〜 `200`、デフォルト BPM は緑ハイライト表示） |
+| **`SIDE_1` / `SIDE_2`** | 32 種類のビートパターン選択 |
+
+### 5. マルチ Stack-chan 無線スキャン & ターゲット選択 (Step 6)
+
+- **`KNOB_K` → `Stack-chan`** から周囲の Beat Dance 対応 Stack-chan を ESP-NOW で無線スキャンできます（RSSI 順・最大 8 台表示）。
+- **`ALL (Broadcast)`** での全台同時送信に加え、複数台の MAC アドレスを個別チェックしての選択送信に対応します。
+- 選択した接続先設定は microSD の `/sampler/stackchan_peers.json` に自動保存され、再起動後も引き継がれます。
 
 ---
 
-## ライセンス / License
+## ソースからビルド (PlatformIO)
 
-- このリポジトリ全体はMITライセンスの下で公開されています。詳細は [LICENSE](./LICENSE) をご覧ください。  
-  The main repository is licensed under the MIT License. See [LICENSE](./LICENSE) for details.
+ローカル環境でビルドする場合は PlatformIO を使用します。
 
-- `main/kantan-music/` フォルダ内の KANTAN Music API は、別のライセンス条件が適用されます。詳細は [main/kantan-music/LICENSE_KANTAN_MUSIC.md](./main/kantan-music/LICENSE_KANTAN_MUSIC.md) をご覧ください。  
-  The `main/kantan-music/` folder contains the KANTAN Music API, which is subject to a separate license. See [main/kantan-music/LICENSE_KANTAN_MUSIC.md](./main/kantan-music/LICENSE_KANTAN_MUSIC.md) for details.
+```sh
+pio run -e sampler_check_s3
+# USB 書き込みを行う場合:
+# pio run -e sampler_check_s3 -t upload
+```
 
----
+上流のシステムアーキテクチャ、HTTP API、ソング形式、詳細な開発・ビルド手順については、保存済みの上流ドキュメントを参照してください。
 
-## お問い合わせ / Contact
-
-- 技術的なご質問は、[GitHub Issues](https://github.com/InstaChord/KANTAN_Play_core/issues) からご連絡ください。
-- その他のお問い合わせは、[公式WEBサイトのコンタクトフォーム](https://instachord.com/contact/) よりご連絡ください。
-
-For technical questions, please use [GitHub Issues](https://github.com/InstaChord/KANTAN_Play_core/issues).
-For other inquiries, please contact us via our [official website contact form](https://en.instachord.com/#contact).
-
+- 上流 README: [docs/README_UPSTREAM.md](docs/README_UPSTREAM.md)
+- 開発ドキュメント一覧: [docs/development/README.md](docs/development/README.md)
 
 ---
+
+## ライセンス・クレジット (License & Credits)
+
+- **本体リポジトリ**: **MIT License** — `Copyright (c) 2025 InstaChord Corp.`（詳細は [LICENSE](LICENSE) を参照）
+- **`main/kantan-music/` (KANTAN Music API)**: **KANTAN Music 準拠 (Compliant with KANTAN Music)** — 本フォルダ内には個別ライセンス条件が適用されます（詳細は [main/kantan-music/LICENSE_KANTAN_MUSIC.md](main/kantan-music/LICENSE_KANTAN_MUSIC.md) を参照）
+- **Upstream Authors**: InstaChord Corp. / [U1Nagata/KANTAN_Play_core](https://github.com/U1Nagata/KANTAN_Play_core)（`KANTAN Sampler 0.9.36`）
+- **Beat Dance Edition Mod**: `u-tanick` ([kantan-play-core-for-stackchan-idf-beat-dance](https://github.com/u-tanick/kantan-play-core-for-stackchan-idf-beat-dance) / [stackchan-idf-beat-dance](https://github.com/u-tanick/stackchan-idf-beat-dance))
