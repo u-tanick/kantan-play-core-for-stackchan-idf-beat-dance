@@ -7,11 +7,25 @@
 #define KANTAN_SAMPLER_ESPNOW_HPP
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include "beat_dance_packet.h"
 
 namespace sampler_ns {
 namespace espnow {
+
+// Step 6: Multi-Stack-chan peer discovery & unicast selection (max 8 peers, zero DRAM bloat)
+static constexpr uint8_t kMaxPeers = 8;
+
+struct peer_info_t {
+  uint8_t mac[6];
+  char    label[8];     // e.g. "SC-C9A8"
+  int8_t  rssi;         // dBm (-127 if loaded from SD and not yet seen in current scan)
+  bool    selected;     // checked in Selected Peers unicast mode
+  bool    seen_in_scan; // true if responded in last/current scan
+  uint8_t face_style;
+  uint8_t face_color;
+};
 
 // Initialize sender queue, Core 0 TX task, and register task_wifi suspend hook.
 // Safe to call once during sampler_ns::init().
@@ -22,8 +36,8 @@ bool init(uint8_t channel = 1);
 void suspendForWiFi(void);
 
 // Periodic service called from sampler_ns::update() (UI/main loop).
-// Handles automatic ESP-NOW resume after Wi-Fi closes and streams 30 Hz
-// 3-bus audio envelopes (or 1 Hz idle heartbeat ticks).
+// Handles automatic ESP-NOW resume after Wi-Fi closes, drains discovery replies,
+// emits scan bursts during active scan, and streams 30 Hz audio envelopes.
 void service(uint32_t now_ms,
              bool wifi_idle,
              bool ble_active,
@@ -31,6 +45,22 @@ void service(uint32_t now_ms,
              uint8_t key_mood,
              uint8_t step_phase,
              uint8_t flags);
+
+// Step 6: Peer routing & wireless scan control (thread-safe, non-blocking)
+bool isBroadcastAll(void);
+void setBroadcastAll(bool broadcast);
+uint8_t peerCount(void);
+uint8_t selectedPeerCount(void);
+bool getPeer(uint8_t index, peer_info_t* out);
+bool togglePeerSelected(uint8_t index);
+void startScan(uint32_t now_ms);
+void cancelScan(void);
+bool isScanning(void);
+bool consumeUiDirty(bool* scan_finished_out = nullptr);
+
+// Step 6: Compact JSON persistence helpers for /sampler/stackchan_peers.json
+bool loadPeersFromJson(const char* json, size_t len);
+size_t formatPeersToJson(char* out, size_t out_cap);
 
 // Non-blocking enqueue helpers (safe from loop_clock_task and UI loop).
 void enqueueDrumPadHit(uint8_t pad, uint8_t velocity, uint16_t bpm_x10,

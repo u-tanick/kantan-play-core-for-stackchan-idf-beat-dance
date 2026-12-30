@@ -10649,6 +10649,7 @@ enum class menu_page_t : uint8_t {
   ble_device,
   connection_info,
   input_source,
+  stackchan,
   wifi,
   wifi_setup,
   system,
@@ -10839,6 +10840,7 @@ static const sampler_menu_item_t* menu_root_items_for_current_page(size_t* count
     { "Music Setting",   menu_item_kind_t::submenu, menu_page_t::music,       menu_value_t::none, menu_action_t::none },
     { "Loop",            menu_item_kind_t::submenu, menu_page_t::loop,        menu_value_t::none, menu_action_t::none },
     { "External Device", menu_item_kind_t::submenu, menu_page_t::connections, menu_value_t::none, menu_action_t::none },
+    { "Stack-chan",      menu_item_kind_t::submenu, menu_page_t::stackchan,   menu_value_t::none, menu_action_t::none },
     { "Wi-Fi",           menu_item_kind_t::submenu, menu_page_t::wifi,        menu_value_t::none, menu_action_t::none },
     { "System",          menu_item_kind_t::submenu, menu_page_t::system,      menu_value_t::none, menu_action_t::none },
     { "WEB Manual",      menu_item_kind_t::action,  menu_page_t::root,        menu_value_t::none, menu_action_t::web_manual },
@@ -10850,9 +10852,10 @@ static const sampler_menu_item_t* menu_root_items_for_current_page(size_t* count
   items[2] = { "Music Setting", menu_item_kind_t::submenu, menu_page_t::music, menu_value_t::none, menu_action_t::none };
   items[3] = { "Loop", menu_item_kind_t::submenu, menu_page_t::loop, menu_value_t::none, menu_action_t::none };
   items[4] = { "External Device", menu_item_kind_t::submenu, menu_page_t::connections, menu_value_t::none, menu_action_t::none };
-  items[5] = { "Wi-Fi", menu_item_kind_t::submenu, menu_page_t::wifi, menu_value_t::none, menu_action_t::none };
-  items[6] = { "System", menu_item_kind_t::submenu, menu_page_t::system, menu_value_t::none, menu_action_t::none };
-  items[7] = { "WEB Manual", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::web_manual };
+  items[5] = { "Stack-chan", menu_item_kind_t::submenu, menu_page_t::stackchan, menu_value_t::none, menu_action_t::none };
+  items[6] = { "Wi-Fi", menu_item_kind_t::submenu, menu_page_t::wifi, menu_value_t::none, menu_action_t::none };
+  items[7] = { "System", menu_item_kind_t::submenu, menu_page_t::system, menu_value_t::none, menu_action_t::none };
+  items[8] = { "WEB Manual", menu_item_kind_t::action, menu_page_t::root, menu_value_t::none, menu_action_t::web_manual };
 
   switch (current_page) {
   case performance_page_t::bass:
@@ -11901,6 +11904,7 @@ static const sampler_menu_item_t* menu_raw_items(menu_page_t page, size_t* count
   case menu_page_t::ble_device:   *count = sizeof(menu_ble_device_items) / sizeof(menu_ble_device_items[0]); return menu_ble_device_items;
   case menu_page_t::connection_info: *count = 0; return nullptr;
   case menu_page_t::input_source: *count = sizeof(menu_input_source_items) / sizeof(menu_input_source_items[0]); return menu_input_source_items;
+  case menu_page_t::stackchan:    *count = 0; return nullptr;
   case menu_page_t::wifi:         *count = sizeof(menu_wifi_items) / sizeof(menu_wifi_items[0]); return menu_wifi_items;
   case menu_page_t::wifi_setup:   *count = sizeof(menu_wifi_setup_items) / sizeof(menu_wifi_setup_items[0]); return menu_wifi_setup_items;
   case menu_page_t::system:       *count = sizeof(menu_system_items) / sizeof(menu_system_items[0]); return menu_system_items;
@@ -11996,6 +12000,7 @@ static const char* menu_page_title(menu_page_t page)
   case menu_page_t::ble_device: title = "BLE MIDI Connection"; break;
   case menu_page_t::connection_info: title = "Connected Device Info"; break;
   case menu_page_t::input_source: title = "Input Source"; break;
+  case menu_page_t::stackchan: title = "Stack-chan"; break;
   case menu_page_t::wifi: title = "Wi-Fi"; break;
   case menu_page_t::wifi_setup: title = "Wi-Fi Setup"; break;
   case menu_page_t::system: title = "System"; break;
@@ -12047,6 +12052,7 @@ static menu_page_t menu_parent_page(menu_page_t page)
   case menu_page_t::loop:
   case menu_page_t::synthesizer:
   case menu_page_t::connections:
+  case menu_page_t::stackchan:
   case menu_page_t::wifi:
   case menu_page_t::system:
   default:
@@ -12494,6 +12500,31 @@ static bool load_external_input_config(void)
   snprintf(ble_preferred_address, sizeof(ble_preferred_address), "%s", config.ble_address);
   snprintf(ble_preferred_name, sizeof(ble_preferred_name), "%s", config.ble_name);
   return true;
+}
+
+static constexpr const char* stackchan_peers_sd_path = "/sampler/stackchan_peers.json";
+
+static void load_stackchan_peers_sd(void)
+{
+  if (!kp::storage_sd.isMounted()) { return; }
+  const int fsize = kp::storage_sd.getFileSize(stackchan_peers_sd_path);
+  if (fsize <= 0 || fsize >= 1024) { return; }
+  char buf[1024];
+  const int loaded = kp::storage_sd.loadFromFileToMemory(
+    stackchan_peers_sd_path, reinterpret_cast<uint8_t*>(buf), (size_t)fsize);
+  if (loaded <= 0 || loaded >= (int)sizeof(buf)) { return; }
+  buf[loaded] = '\0';
+  espnow::loadPeersFromJson(buf, (size_t)loaded);
+}
+
+static bool save_stackchan_peers_sd(void)
+{
+  if (!kp::storage_sd.isMounted()) { return false; }
+  char buf[1024];
+  const size_t len = espnow::formatPeersToJson(buf, sizeof(buf));
+  if (len == 0) { return false; }
+  return kp::storage_sd.saveFromMemoryToFile(
+    stackchan_peers_sd_path, reinterpret_cast<const uint8_t*>(buf), len) >= 0;
 }
 
 static bool load_resume_ble_boot_config(bool preserve_input_mode)
@@ -14466,6 +14497,7 @@ static void draw_menu_header(bool force = false)
 
 static size_t menu_dynamic_count(void)
 {
+  if (menu_page == menu_page_t::stackchan) { return (size_t)(2u + espnow::peerCount()); }
   if (input_assignment_list_active) { return input_assignment_list.size(); }
   if (ble_device_ui_state == ble_device_ui_state_t::list) { return ble_device_count; }
   if (ble_device_ui_state == ble_device_ui_state_t::confirm) { return 2; }
@@ -14498,7 +14530,8 @@ static size_t menu_dynamic_count(void)
 
 static bool menu_dynamic_list_active(void)
 {
-  return input_assignment_list_active
+  return menu_page == menu_page_t::stackchan
+      || input_assignment_list_active
       || ble_device_ui_state == ble_device_ui_state_t::list
       || ble_device_ui_state == ble_device_ui_state_t::confirm
       || kit_edit_state == kit_edit_state_t::select_music_file
@@ -14524,6 +14557,24 @@ static void menu_dynamic_label(size_t index, char* out, size_t out_len)
 {
   if (out_len == 0) { return; }
   out[0] = 0;
+  if (menu_page == menu_page_t::stackchan) {
+    if (index == 0) {
+      snprintf(out, out_len, "%s ALL (Bcast)", espnow::isBroadcastAll() ? "[x]" : "[ ]");
+    } else if (index == 1) {
+      if (espnow::isScanning()) {
+        snprintf(out, out_len, sampler_menu_is_japanese() ? "スキャン中..." : "Scanning...");
+      } else {
+        snprintf(out, out_len, sampler_menu_is_japanese() ? "無線スキャン" : "Scan Stack-chans");
+      }
+    } else {
+      espnow::peer_info_t peer = {};
+      if (espnow::getPeer((uint8_t)(index - 2u), &peer)) {
+        const bool checked = !espnow::isBroadcastAll() && peer.selected;
+        snprintf(out, out_len, "%s %s", checked ? "[x]" : "[ ]", peer.label);
+      }
+    }
+    return;
+  }
   if (ble_device_ui_state == ble_device_ui_state_t::list) {
     if (index >= ble_device_count) { return; }
     const auto& device = ble_device_list[index];
@@ -15239,7 +15290,43 @@ static void render_menu_item_row(M5Canvas& d, int index, int y, size_t count,
   }
   d.drawString(label, 10, y + menu_row_h / 2);
   if (dynamic) {
-    if (kit_edit_state == kit_edit_state_t::select_music_file
+    if (menu_page == menu_page_t::stackchan) {
+      d.setTextDatum(m5gfx::textdatum_t::middle_right);
+      if (index == 0) {
+        if (espnow::isBroadcastAll()) {
+          set_row_color(0x38FF68u);
+          d.drawString("ALL", 230, y + menu_row_h / 2);
+        } else {
+          const uint8_t sel = espnow::selectedPeerCount();
+          if (sel == 0) {
+            set_row_color(0xFFB830u);
+            d.drawString("MUTED", 230, y + menu_row_h / 2);
+          } else {
+            char badge[12];
+            snprintf(badge, sizeof(badge), "SEL %u", (unsigned)sel);
+            set_row_color(0x80D0FFu);
+            d.drawString(badge, 230, y + menu_row_h / 2);
+          }
+        }
+      } else if (index == 1) {
+        set_row_color(0x80D0FFu);
+        d.drawString(espnow::isScanning() ? "..." : ">", 230, y + menu_row_h / 2);
+      } else {
+        espnow::peer_info_t peer = {};
+        if (espnow::getPeer((uint8_t)(index - 2u), &peer)) {
+          if (peer.seen_in_scan && peer.rssi > -120) {
+            char rssi_s[12];
+            snprintf(rssi_s, sizeof(rssi_s), "%ddB", (int)peer.rssi);
+            const bool active_peer = !espnow::isBroadcastAll() && peer.selected;
+            set_row_color(active_peer ? 0x38FF68u : 0x80D0FFu);
+            d.drawString(rssi_s, 230, y + menu_row_h / 2);
+          } else {
+            set_row_color(0x90A0B8u);
+            d.drawString("SAVED", 230, y + menu_row_h / 2);
+          }
+        }
+      }
+    } else if (kit_edit_state == kit_edit_state_t::select_music_file
      && index < (int)kit_wav_list.size()) {
       d.setTextDatum(m5gfx::textdatum_t::middle_right);
       set_row_color(0x80D0FFu);
@@ -16196,6 +16283,10 @@ static void service_ble_device_ui(uint32_t now)
       end_ble_connect_resource_guard();
     }
   }
+  if (menu_page == menu_page_t::stackchan && espnow::isScanning()) {
+    espnow::cancelScan();
+    clear_status_message(false);
+  }
   if (ble_device_ui_state == ble_device_ui_state_t::scanning) {
     const auto state = task_midi.getBLEMidiScanState();
     if (state == kp::task_midi_t::ble_scan_state_t::ready) {
@@ -16279,6 +16370,10 @@ static void menu_back(void)
     draw_menu_header(true);
     draw_menu(true);
     return;
+  }
+  if (menu_page == menu_page_t::stackchan && espnow::isScanning()) {
+    espnow::cancelScan();
+    clear_status_message(false);
   }
   if (ble_device_ui_state == ble_device_ui_state_t::scanning) {
     task_midi.cancelBLEMidiScan();
@@ -18897,6 +18992,51 @@ static void menu_select(void)
     return;
   }
   if (kit_edit_state == kit_edit_state_t::pad_list) {
+    return;
+  }
+  if (menu_page == menu_page_t::stackchan) {
+    menu_sound_navigate(1);
+    if (menu_cursor == 0) {
+      const bool next_bcast = !espnow::isBroadcastAll();
+      espnow::setBroadcastAll(next_bcast);
+      save_stackchan_peers_sd();
+      if (next_bcast) {
+        show_status_message("ALL (Broadcast)", 1600, false);
+      } else {
+        const uint8_t sel = espnow::selectedPeerCount();
+        if (sel == 0) {
+          show_status_message("NONE (Muted)", 2000, false);
+        } else {
+          char msg[32];
+          snprintf(msg, sizeof(msg), "Selected: %u", (unsigned)sel);
+          show_status_message(msg, 1600, false);
+        }
+      }
+    } else if (menu_cursor == 1) {
+      if (!espnow::isReady()) {
+        show_status_message("ESP-NOW busy", 1800, false);
+      } else {
+        espnow::startScan(M5.millis());
+        show_loading_message("SCANNING...");
+      }
+    } else {
+      const uint8_t idx = (uint8_t)(menu_cursor - 2u);
+      espnow::peer_info_t peer = {};
+      if (espnow::getPeer(idx, &peer)) {
+        const bool now_sel = espnow::togglePeerSelected(idx);
+        save_stackchan_peers_sd();
+        const uint8_t total_sel = espnow::selectedPeerCount();
+        if (total_sel == 0) {
+          show_status_message("NONE (Muted)", 2000, false);
+        } else {
+          char msg[36];
+          snprintf(msg, sizeof(msg), "%s %s (Sel %u)",
+                   peer.label, now_sel ? "ON" : "OFF", (unsigned)total_sel);
+          show_status_message(msg, 1600, false);
+        }
+      }
+    }
+    draw_menu(true);
     return;
   }
   size_t count = 0;
@@ -45080,6 +45220,7 @@ static void init(void)
   }
   startup_loading_active = false;
   load_90s_techno_banks(true);
+  load_stackchan_peers_sd();
 #if !defined(M5UNIFIED_PC_BUILD)
   // Initialize ESP-NOW Wi-Fi driver BEFORE priming internal-RAM synth sustain caches
   // and creating late tasks so esp_wifi_init() gets a clean contiguous DRAM block.
@@ -45737,6 +45878,30 @@ static void update(void)
     espnow::service(msec, wifi_idle, ble_active,
                     beat_dance_bpm_x10(), beat_dance_key_mood(),
                     beat_dance_step_phase(msec), beat_dance_flags(false));
+    bool sc_scan_done = false;
+    if (espnow::consumeUiDirty(&sc_scan_done)) {
+      if (menu_visible && menu_page == menu_page_t::stackchan) {
+        if (sc_scan_done) {
+          clear_status_message(false);
+          uint8_t found = 0;
+          const uint8_t total = espnow::peerCount();
+          for (uint8_t i = 0; i < total; ++i) {
+            espnow::peer_info_t p = {};
+            if (espnow::getPeer(i, &p) && p.seen_in_scan) { ++found; }
+          }
+          char msg[36];
+          if (found == 0) {
+            snprintf(msg, sizeof(msg), "No Stack-chan found");
+          } else {
+            snprintf(msg, sizeof(msg), "Found %u Stack-chan", (unsigned)found);
+          }
+          show_status_message(msg, 2200, false);
+        }
+        const size_t cnt = menu_dynamic_count();
+        if (cnt > 0 && menu_cursor >= cnt) { menu_cursor = (uint8_t)(cnt - 1u); }
+        draw_menu(true);
+      }
+    }
   }
 }
 

@@ -118,6 +118,34 @@ typedef struct {
 
 #ifdef __cplusplus
 static_assert(sizeof(beat_dance_packet_t) == 16, "beat_dance_packet_t must be 16 bytes");
+#endif
+
+// Step 6: Lightweight ESP-NOW Ch 1 wireless discovery protocol (distinct magic + 20-byte size
+// so BeatDance 16B packets and official 8B Pose packets never collide).
+#define BEAT_DISCO_MAGIC_0 0xBD
+#define BEAT_DISCO_MAGIC_1 0xD1
+#define BEAT_DISCO_VERSION 1
+
+typedef enum {
+    BEAT_DISCO_SCAN_REQ      = 1, // KANTAN Play core -> Broadcast FF:FF:FF:FF:FF:FF
+    BEAT_DISCO_SCAN_ANNOUNCE = 2, // Stack-chan -> Broadcast (after 15..120ms MAC-seeded jitter)
+} beat_disco_type_t;
+
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  magic[2];     // [0..1] 0xBD, 0xD1
+    uint8_t  type;         // [2]    beat_disco_type_t (1=SCAN_REQ, 2=SCAN_ANNOUNCE)
+    uint8_t  version;      // [3]    BEAT_DISCO_VERSION (1)
+    uint32_t scan_nonce;   // [4..7] Scan session ID echoed by announcer
+    uint8_t  mac[6];       // [8..13] Wi-Fi STA MAC of announcer (or requester in SCAN_REQ)
+    char     label[4];     // [14..17] Last 4 uppercase hex chars of MAC (e.g. "C9A8")
+    uint8_t  face_style;   // [18]   Current face_style (0..8)
+    uint8_t  face_color;   // [19]   Current face_color (0..7)
+} beat_disco_packet_t;
+#pragma pack(pop)
+
+#ifdef __cplusplus
+static_assert(sizeof(beat_disco_packet_t) == 20, "beat_disco_packet_t must be 20 bytes");
 }
 #endif
 
