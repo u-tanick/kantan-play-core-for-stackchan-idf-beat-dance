@@ -130,16 +130,17 @@ inline bool advance_envelope(Voice& v)
   return true;
 }
 
-// Ordinary forward PCM playback. Scratch, seeking, filters and chopped-edge
-// fades keep the general renderer. Check once per voice/block, not per sample.
+// Ordinary forward PCM playback, including per-voice tone filter (e.g. TB-303
+// Auto-Filter) and boosted 909/808 drum gain (up to 640 / 250%). Scratch,
+// seeking, and chopped-edge fades keep the general renderer. Check once per
+// voice/block, not per sample.
 template <class Voice>
 inline bool supports(const Voice& v)
 {
   return !v.reverse && v.playback_rate_q16 == 65536 && v.pos_fp >= 0
       && !v.seek_pending && v.seek_fade_state == 0
-      && v.tone_cutoff == 127 && v.tone_resonance == 0
       && !v.edge_fade_in_end && v.edge_fade_out_start >= v.frames
-      && v.volume_q8 <= 512 && v.target_volume_q8 <= 512
+      && v.volume_q8 <= 640 && v.target_volume_q8 <= 640
       && v.sustain_cache_stride == 1;
 }
 
@@ -182,6 +183,16 @@ inline void render(Voice& v, Bus* output, size_t count, bool beat)
   bool valid = v.render_sample_valid;
   int32_t held = v.render_sample;
   uint32_t ui_frame = v.frame_for_ui;
+  // Hoist per-voice tone filter coefficients once per 1ms block (48 frames),
+  // avoiding 48x divisions and keeping filter state in registers.
+  const uint8_t tone_cutoff = v.tone_cutoff;
+  const uint8_t tone_resonance = v.tone_resonance;
+  const bool tone_filter_active = (tone_cutoff < 127u) || (tone_resonance != 0u);
+  const int32_t tone_alpha = tone_filter_active
+    ? (4 + ((int32_t)tone_cutoff * 252) / 127) : 256;
+  const int32_t tone_res_gain = (int32_t)tone_resonance * 3;
+  int32_t tf1 = v.tone_filter_1;
+  int32_t tf2 = v.tone_filter_2;
 
   for (size_t i = 0; i < count; ++i) {
     if (!advance_envelope(v)) {
@@ -221,9 +232,17 @@ inline void render(Voice& v, Bus* output, size_t count, bool beat)
     if (volume < target_volume) { ++volume; }
     else if (volume > target_volume) { --volume; }
     if (volume != 256) { sample = (sample * volume) >> 8; }
-    // At <= 200% gain the product still fits int32_t, including full-scale
-    // negative PCM. Preserve the original per-frame envelope and smoothing.
-    if (v.envelope_q15 != 32768) { sample = (sample * v.envelope_q15) >> 15; }
+    // Up to 250% (640) gain produces |sample| <= 81920, so widen the envelope
+    // multiply to int64_t to stay overflow-free while preserving per-frame smoothing.
+    if (v.envelope_q15 != 32768) {
+      sample = (int32_t)(((int64_t)sample * v.envelope_q15) >> 15);
+    }
+    if (tone_filter_active) {
+      tf1 += ((sample - tf1) * tone_alpha) >> 8;
+      tf2 += ((tf1 - tf2) * tone_alpha) >> 8;
+      const int32_t band = tf1 - tf2;
+      sample = tf2 + (band * tone_res_gain) / 256;
+    }
     if (beat) { output[i].beat += (int64_t)sample * 65536; }
     else { output[i].parts += (int64_t)sample * 65536; }
     if (++phase >= divider) { phase = 0; }
@@ -239,6 +258,10 @@ inline void render(Voice& v, Bus* output, size_t count, bool beat)
   v.render_sample = held;
   v.render_sample_valid = valid;
   v.volume_q8 = volume;
+  if (tone_filter_active) {
+    v.tone_filter_1 = tf1;
+    v.tone_filter_2 = tf2;
+  }
 }
 
 } // namespace sampler_ns::pcm_render

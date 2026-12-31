@@ -5560,6 +5560,8 @@ static void wait_wave_transfer_job(void)
 #endif
 }
 
+static void invalidate_fx_panel_cache(void);
+
 static void service_wave_transfer(void)
 {
   if (!wave_transfer_active) { return; }
@@ -5571,12 +5573,14 @@ static void service_wave_transfer(void)
     wave_transfer_active = false;
     wave_transfer_full_frame = false;
     wave_transfer_page_switch = false;
+    invalidate_fx_panel_cache();
     return;
   }
   if (ui_surface_exclusive) {
     wave_transfer_active = false;
     wave_transfer_full_frame = false;
     wave_transfer_page_switch = false;
+    invalidate_fx_panel_cache();
     return;
   }
   if (!wave_transfer_full_frame && !uses_incremental_wave_transfer()) {
@@ -5680,6 +5684,19 @@ static void queue_wave_canvas_full_transfer(bool page_switch = false)
   c.drawRect(1, 1, c.width() - 2, c.height() - 2, color);
   wave_transfer_y = 0;
   wave_transfer_h = c.height();
+  wave_transfer_full_frame = true;
+  wave_transfer_page_switch = page_switch;
+  wave_transfer_active = true;
+}
+
+static void queue_wave_canvas_band_transfer(int y, int h, bool page_switch = true)
+{
+  const int max_h = wave_canvas.height();
+  const int top = std::clamp<int>(y, 0, max_h);
+  const int height = std::clamp<int>(h, 0, max_h - top);
+  if (height <= 0) { return; }
+  wave_transfer_y = top;
+  wave_transfer_h = height;
   wave_transfer_full_frame = true;
   wave_transfer_page_switch = page_switch;
   wave_transfer_active = true;
@@ -7272,50 +7289,85 @@ static void present_mixer_meter(uint8_t part)
   M5.Display.clearClipRect();
 }
 
-static void draw_fx_panel(void)
+struct fx_panel_cache_t {
+  bool lcd_synced = false;
+  bool latch_mode = false;
+  bool vloop_has = false;
+  bool vloop_muted = false;
+  uint8_t vloop_bars = 0;
+  uint32_t border_color = 0;
+};
+static fx_panel_cache_t fx_panel_cache;
+
+static void invalidate_fx_panel_cache(void)
+{
+  fx_panel_cache.lcd_synced = false;
+}
+
+static void draw_fx_panel(bool force_full = false)
 {
   auto& c = wave_canvas;
   const int w = c.width();
   const int h = c.height();
-  c.fillScreen(0x100818u);
+  const uint32_t border_color = voice_looper.recording
+    ? 0xFF3030u : mode_info[(int)current_mode].screen_color;
+  const bool full_needed = force_full
+    || !fx_panel_cache.lcd_synced
+    || fx_panel_cache.latch_mode != fx_latch_mode
+    || fx_panel_cache.vloop_has != voice_looper.has_loop
+    || fx_panel_cache.vloop_muted != voice_looper.muted
+    || fx_panel_cache.vloop_bars != voice_looper.bars
+    || fx_panel_cache.border_color != border_color;
 
-  // Top Header: Large bold "EFCT" title + HOLD/LATCH badge (left) + Voice Loop pill (right)
-  c.setFont(&fonts::efontJA_16_b);
-  c.setTextSize(2);
-  c.setTextDatum(m5gfx::textdatum_t::top_center);
-  c.setTextColor(0xE8C8FFu, 0x100818u);
-  c.drawString("EFCT", w / 2, 6);
+  // Lower chip band (y=56..87, 32px = 2x16px strips) fully encloses both the
+  // 28px chips (y=58..85) and the 10px idle hint (y=73..83) while leaving the
+  // 2px border and top header/pills untouched.
+  static constexpr int fx_chip_band_y = 56;
+  static constexpr int fx_chip_band_h = 32;
 
-  // Left Mode Pill (HOLD vs LATCH)
-  {
-    const uint32_t pill_bg = fx_latch_mode ? 0xB830E0u : 0x28243Cu;
-    const uint32_t pill_fg = fx_latch_mode ? 0xFFFFFFu : 0xB8B0D0u;
-    c.fillRoundRect(6, 10, 56, 20, 4, pill_bg);
-    c.setFont(&fonts::efontJA_10_b);
-    c.setTextSize(1);
-    c.setTextDatum(m5gfx::textdatum_t::middle_center);
-    c.setTextColor(pill_fg, pill_bg);
-    c.drawString(fx_latch_mode ? "LATCH" : "HOLD", 6 + 28, 20);
+  if (full_needed) {
+    c.fillScreen(0x100818u);
+
+    // Top Header: Large bold "EFCT" title + HOLD/LATCH badge (left) + Voice Loop pill (right)
+    c.setFont(&fonts::efontJA_16_b);
+    c.setTextSize(2);
+    c.setTextDatum(m5gfx::textdatum_t::top_center);
+    c.setTextColor(0xE8C8FFu, 0x100818u);
+    c.drawString("EFCT", w / 2, 6);
+
+    // Left Mode Pill (HOLD vs LATCH)
+    {
+      const uint32_t pill_bg = fx_latch_mode ? 0xB830E0u : 0x28243Cu;
+      const uint32_t pill_fg = fx_latch_mode ? 0xFFFFFFu : 0xB8B0D0u;
+      c.fillRoundRect(6, 10, 56, 20, 4, pill_bg);
+      c.setFont(&fonts::efontJA_10_b);
+      c.setTextSize(1);
+      c.setTextDatum(m5gfx::textdatum_t::middle_center);
+      c.setTextColor(pill_fg, pill_bg);
+      c.drawString(fx_latch_mode ? "LATCH" : "HOLD", 6 + 28, 20);
+    }
+
+    // Right Voice Loop Pill if recorded
+    if (voice_looper.has_loop) {
+      const uint32_t pill_bg = voice_looper.muted ? button_red : button_green;
+      const uint32_t pill_fg = voice_looper.muted ? 0xFFFFFFu : 0x08080Cu;
+      char vbadge[12];
+      if (voice_looper.muted) { snprintf(vbadge, sizeof(vbadge), "V:MUTE"); }
+      else { snprintf(vbadge, sizeof(vbadge), "V:%uB", (unsigned)voice_looper.bars); }
+      const int pw = voice_looper.muted ? 54 : 42;
+      const int px = w - pw - 6;
+      c.fillRoundRect(px, 10, pw, 20, 4, pill_bg);
+      c.setFont(&fonts::efontJA_10_b);
+      c.setTextSize(1);
+      c.setTextDatum(m5gfx::textdatum_t::middle_center);
+      c.setTextColor(pill_fg, pill_bg);
+      c.drawString(vbadge, px + pw / 2, 20);
+    }
+
+    c.drawFastHLine(16, 42, w - 32, 0x504068u);
+  } else {
+    c.fillRect(2, fx_chip_band_y, w - 4, fx_chip_band_h, 0x100818u);
   }
-
-  // Right Voice Loop Pill if recorded
-  if (voice_looper.has_loop) {
-    const uint32_t pill_bg = voice_looper.muted ? button_red : button_green;
-    const uint32_t pill_fg = voice_looper.muted ? 0xFFFFFFu : 0x08080Cu;
-    char vbadge[12];
-    if (voice_looper.muted) { snprintf(vbadge, sizeof(vbadge), "V:MUTE"); }
-    else { snprintf(vbadge, sizeof(vbadge), "V:%uB", (unsigned)voice_looper.bars); }
-    const int pw = voice_looper.muted ? 54 : 42;
-    const int px = w - pw - 6;
-    c.fillRoundRect(px, 10, pw, 20, 4, pill_bg);
-    c.setFont(&fonts::efontJA_10_b);
-    c.setTextSize(1);
-    c.setTextDatum(m5gfx::textdatum_t::middle_center);
-    c.setTextColor(pill_fg, pill_bg);
-    c.drawString(vbadge, px + pw / 2, 20);
-  }
-
-  c.drawFastHLine(16, 42, w - 32, 0x504068u);
 
   // Lower Live DJ Status: Glowing chips of ALL active / stacked FX (zero confusing numbers!)
   if (fx_active_mask != 0) {
@@ -7368,7 +7420,18 @@ static void draw_fx_panel(void)
       : "HOLD PADS FOR LIVE FX  (Fn3: LATCH)",
       w / 2, h / 2 + 22);
   }
-  push_wave_canvas();
+
+  if (full_needed) {
+    fx_panel_cache.latch_mode = fx_latch_mode;
+    fx_panel_cache.vloop_has = voice_looper.has_loop;
+    fx_panel_cache.vloop_muted = voice_looper.muted;
+    fx_panel_cache.vloop_bars = voice_looper.bars;
+    fx_panel_cache.border_color = border_color;
+    fx_panel_cache.lcd_synced = true;
+    queue_wave_canvas_full_transfer(true);
+  } else {
+    queue_wave_canvas_band_transfer(fx_chip_band_y, fx_chip_band_h, true);
+  }
 }
 
 static void draw_sample_points(M5Canvas& c, const sample_slot_t& slot, bool show_active_param)
@@ -7842,6 +7905,7 @@ static void service_hold_progress(uint32_t now)
   if (!hold_progress_needs_redraw && hold_progress_static_drawn
    && hold_progress_drawn_percent == percent) { return; }
   hold_progress_draw_msec = now;
+  invalidate_fx_panel_cache();
   // Draw directly to the display: this keeps a held button responsive even
   // when the background timeline is intentionally throttled.
   auto& d = M5.Display;
@@ -8309,6 +8373,7 @@ static void draw_wave(void) {
   rendered_wave_page = current_page;
   rendered_wave_mode = current_mode;
   if (chop_prompt.active) {
+    invalidate_fx_panel_cache();
     auto& c = wave_canvas;
     const int cx = c.width() / 2;
     const bool ja = sampler_menu_is_japanese();
@@ -8343,16 +8408,29 @@ static void draw_wave(void) {
   const bool timeline_visible = loop_timeline_visible();
   if (timeline_visible) { fn_information_panel_visible = false; }
   if (voice_looper.recording) {
+    invalidate_fx_panel_cache();
     reset_live_wave();
     draw_voice_recording_panel(wave_canvas);
     push_wave_canvas();
     return;
   }
-  if (recording_pad < 0 && !timeline_visible && draw_fn_information_panel()) { return; }
+  if (recording_pad < 0 && !timeline_visible && draw_fn_information_panel()) {
+    invalidate_fx_panel_cache();
+    return;
+  }
   if (uses_incremental_wave_transfer()) {
+    invalidate_fx_panel_cache();
     draw_live_wave();
     return;
   }
+  if (current_mode == sampler_mode_t::mode_fx
+   && !timeline_visible && recording_pad < 0
+   && !(edit_pad >= 0 && edit_pad < (int)def::pad::pad_count && edit_sample_slot_const().isValid())) {
+    reset_live_wave();
+    draw_fx_panel(page_switch);
+    return;
+  }
+  invalidate_fx_panel_cache();
   // Loop/REC/FXの静的表示を描く間は、ライブ波形の残像を無効化する。
   // Playへ戻った最初の一枚だけ全面転送し、以後は帯域更新に戻る。
   reset_live_wave();
@@ -8996,7 +9074,7 @@ static void draw_wave(void) {
     return;
   }
   if (current_mode == sampler_mode_t::mode_fx) {
-    draw_fx_panel();
+    draw_fx_panel(true);
     return;
   }
   if (current_mode == sampler_mode_t::mode_play) {
@@ -10598,6 +10676,7 @@ static void draw_all(void) {
   dirty_wave = false;
   dirty_header = false;
   invalidate_loop_timeline_cache();
+  invalidate_fx_panel_cache();
   // fillScreen() erased the physical Wave region. Sampler PLAY normally
   // transfers only the changing waveform band, so force its next frame to
   // include the retained SAMPLER title, divider, and border as well.
@@ -10633,6 +10712,7 @@ static void restore_performance_surface_from_cache(void)
   dirty_wave = false;
   dirty_header = false;
   invalidate_loop_timeline_cache();
+  invalidate_fx_panel_cache();
   reset_live_wave();
   draw_header(true);
   draw_wave();
@@ -13925,6 +14005,7 @@ static void service_performance_status_overlay(uint32_t now)
   if (!status_message_visible(now)) {
     if (performance_status_overlay_drawn) {
       performance_status_overlay_drawn = false;
+      invalidate_fx_panel_cache();
       request_wave_draw();
     }
     return;
@@ -35993,6 +36074,7 @@ static void page_selector_move(int delta)
     wave_transfer_generation = wave_transfer_generation + 1;
     wave_transfer_active = false;
     wave_transfer_full_frame = false;
+    invalidate_fx_panel_cache();
     wait_wave_transfer_job();
     page_selector_restore_pending = false;
     page_selector_visible = true;
