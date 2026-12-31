@@ -27631,7 +27631,9 @@ static void trigger_beat_pad(uint8_t pad, bool live_performance, uint8_t velocit
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
-  const bool is_beat_accent = (pad == 3u || pad == 9u || pad == 10u);
+  // Baseline automated playback (live_performance == false) NEVER sets BEAT_FLAG_ACCENT;
+  // only explicit user presses on Clap(3) / Crash(9) / Ride(10) fire the upward head-pop accent.
+  const bool is_beat_accent = live_performance && (pad == 3u || pad == 9u || pad == 10u);
   espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
                             beat_dance_bpm_x10(),
                             beat_dance_flags(live_performance, is_beat_accent));
