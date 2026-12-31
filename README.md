@@ -1,4 +1,4 @@
-# KANTAN Play Core — Beat Dance Edition (v1.2.0)
+# KANTAN Play Core — Beat Dance Edition (v1.2.1)
 
 > [!IMPORTANT]
 > **Unofficial Community Mod / 非公式カスタムファームウェア**
@@ -8,7 +8,7 @@
 | 項目 | 内容 |
 |---|---|
 | **公式ベース版 (Official Base)** | `KANTAN Sampler 0.9.36` (`409b7b58`) — [U1Nagata/KANTAN_Play_core](https://github.com/U1Nagata/KANTAN_Play_core) |
-| **カスタム版 (Mod Version)** | **Beat Dance Edition `v1.2.0`** |
+| **カスタム版 (Mod Version)** | **Beat Dance Edition `v1.2.1`**（`TB-303` + `TR-808` + `TR-909` 同時再生時の `EFCT` 操作応答性を高速化） |
 | **上流ドキュメント (Upstream README)** | [docs/README_UPSTREAM.md](docs/README_UPSTREAM.md) |
 | **連携 Stack-chan リポジトリ** | [u-tanick/stackchan-idf-beat-dance](https://github.com/u-tanick/stackchan-idf-beat-dance) |
 | **Web Flasher (KANTAN Sampler)** | <https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/> |
@@ -26,7 +26,7 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 
 1. KANTAN Play core（M5Stack CoreS3 + KANTAN Play base）を PC に USB 接続します。
 2. [KANTAN Sampler Beat Dance Web Flasher](https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/) を開きます。
-3. 画面の案内に従って 1 クリックでファームウェア（`v1.2.0`）を書き込みます。
+3. 画面の案内に従って 1 クリックでファームウェア（`v1.2.1`）を書き込みます。
 
 ### Step 2: 90s サウンドパックを microSD に配置
 
@@ -73,7 +73,7 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 
 ### 3. `EFCT` 12 パッド DJ エフェクトボード
 
-ライブパフォーマンス向けに再編された 12 パッド DJ エフェクトボードを搭載しています。`Fn3` で **`HOLD`**（押下中のみ有効）と **`LATCH`**（トグル保持）を切り替えられます。
+ライブパフォーマンス向けに再編された 12 パッド DJ エフェクトボードを搭載しています。`Fn3` で **`HOLD`**（押下中のみ有効）と **`LATCH`**（トグル保持）を切り替えられます（`v1.2.1` では Core 0 非同期部分ストリップ描画と高速ボイスレンダリングにより、`TB-303` + `TR-808` + `TR-909` 同時再生時の操作応答性を大幅に改善しました）。
 
 | カテゴリ | パッド | 内容 |
 |---|---|---|

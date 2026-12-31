@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>KANTAN Sampler — Beat Dance Edition (Unofficial Mod) Web Flasher</title>
-  <meta name="description" content="非公式コミュニティMOD「Beat Dance Edition v1.2.0」for KANTAN Sampler (ESP32-S3 CoreS3) ブラウザ書き込み＆90sサウンドパック配布ページ">
+  <meta name="description" content="非公式コミュニティMOD「Beat Dance Edition v1.2.1」for KANTAN Sampler (ESP32-S3 CoreS3) ブラウザ書き込み＆90sサウンドパック配布ページ">
   <script
     type="module"
     src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"
@@ -421,9 +421,9 @@
         </div>
         <div class="ver-box">
           <div class="label">Custom Mod Build</div>
-          <div class="value green">Beat Dance Edition v1.2.0</div>
+          <div class="value green">Beat Dance Edition v1.2.1</div>
           <div class="meta">
-            Target: M5Stack CoreS3 (ESP32-S3, 16MB Flash) · ESP-NOW Ch 1 · 3段階シンクロダンス連動 (Sway / ∞ / V-Hop)
+            Target: M5Stack CoreS3 (ESP32-S3, 16MB Flash) · ESP-NOW Ch 1 · 3段階シンクロダンス連動 (Sway / ∞ / V-Hop) · <strong>v1.2.1:</strong> TB-303+TR-808+TR-909 同時再生時の EFCT 応答性を高速化（Core 0 非同期部分転送＆音声高速レンダリング）
           </div>
         </div>
       </div>
@@ -440,7 +440,7 @@
       </p>
 
       <div class="action-center">
-        <esp-web-install-button manifest="./manifest_beat_dance.json?v=1.2.0">
+        <esp-web-install-button manifest="./manifest_beat_dance.json?v=1.2.1">
           <button slot="activate" class="neon-btn primary">
             ⚡ Beat Dance KANTAN Sampler を書き込む
           </button>
@@ -457,7 +457,7 @@
         <strong>書き込みのポイント:</strong>
         ポート選択画面で <strong>USB JTAG / serial debug unit</strong>（または COM ポート）を選択してください。
         初回書き込み時は「Erase device」にチェックを入れるとクリーンに起動します（既存の設定や録音データがある場合は事前にバックアップしてください）。
-        起動スプラッシュに <code>0.9.36 / BD v1.2.0</code> と表示されれば完了です。
+        起動スプラッシュに <code>0.9.36 / BD v1.2.1</code> と表示されれば完了です。
       </div>
     </section>
 
@@ -532,8 +532,8 @@
           <p><span class="key">KNOB 押下</span> → <code>Stack-chan</code> で <code>ALL (Bcast)</code> ⇔ <code>無線スキャン</code>＆複数台 MAC 個別選択。演奏状態に応じ <strong>Baseline 左右首振り → 90s 1ページ 八の字(∞) → 声ループ/EFCT/2ページ以上 V字ホップ</strong> ＋ CLAP/CRASH/上段アクセントを自動送信！</p>
         </div>
         <div class="guide-item">
-          <h3>✨ EFCT 12パッド DJボード（ROBOT搭載）</h3>
-          <p><code>ROBOT</code>（130.8Hz クリーン・リングモジュレーター）/ <code>RISE</code> / <code>JET</code> / <code>SP-UP x1.5</code> / <code>SP-DWN x0.5</code> / <code>FIL</code> / <code>GATE</code> / <code>DLY</code> の掛け合わせ対応。<span class="key">Fn3</span>で <code>HOLD ⇔ LATCH</code> 切替。</p>
+          <h3>✨ EFCT 12パッド DJボード（v1.2.1 高速応答）</h3>
+          <p><code>ROBOT</code>（130.8Hz クリーン・リングモジュレーター）/ <code>RISE</code> / <code>JET</code> / <code>SP-UP x1.5</code> / <code>SP-DWN x0.5</code> / <code>FIL</code> / <code>GATE</code> / <code>DLY</code> の掛け合わせ対応。<span class="key">Fn3</span>で <code>HOLD ⇔ LATCH</code> 切替。303+808+909 同時再生時も軽快に操作できます。</p>
         </div>
       </div>
     </section>
