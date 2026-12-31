@@ -1,4 +1,4 @@
-# KANTAN Play Core — Beat Dance Edition (v1.1.0)
+# KANTAN Play Core — Beat Dance Edition (v1.2.0)
 
 > [!IMPORTANT]
 > **Unofficial Community Mod / 非公式カスタムファームウェア**
@@ -8,7 +8,7 @@
 | 項目 | 内容 |
 |---|---|
 | **公式ベース版 (Official Base)** | `KANTAN Sampler 0.9.36` (`409b7b58`) — [U1Nagata/KANTAN_Play_core](https://github.com/U1Nagata/KANTAN_Play_core) |
-| **カスタム版 (Mod Version)** | **Beat Dance Edition `v1.1.0`** |
+| **カスタム版 (Mod Version)** | **Beat Dance Edition `v1.2.0`** |
 | **上流ドキュメント (Upstream README)** | [docs/README_UPSTREAM.md](docs/README_UPSTREAM.md) |
 | **連携 Stack-chan リポジトリ** | [u-tanick/stackchan-idf-beat-dance](https://github.com/u-tanick/stackchan-idf-beat-dance) |
 | **Web Flasher (KANTAN Sampler)** | <https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/> |
@@ -26,7 +26,7 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 
 1. KANTAN Play core（M5Stack CoreS3 + KANTAN Play base）を PC に USB 接続します。
 2. [KANTAN Sampler Beat Dance Web Flasher](https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/) を開きます。
-3. 画面の案内に従って 1 クリックでファームウェア（`v1.1.0`）を書き込みます。
+3. 画面の案内に従って 1 クリックでファームウェア（`v1.2.0`）を書き込みます。
 
 ### Step 2: 90s サウンドパックを microSD に配置
 
@@ -96,11 +96,11 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 
 ![KANTAN Play core ハードウェア操作ガイド](docs/images/kantan_hardware_controls.png)
 
-### 5. マルチ Stack-chan 無線スキャン & ターゲット選択 (Step 6)
+### 5. マルチ Stack-chan 無線スキャン & 3 段階シンクロダンス連動 (v1.2.0)
 
 - **`KNOB_K` → `Stack-chan`** から周囲の Beat Dance 対応 Stack-chan を ESP-NOW で無線スキャンできます（RSSI 順・最大 8 台表示）。
-- **`ALL (Broadcast)`** での全台同時送信に加え、複数台の MAC アドレスを個別チェックしての選択送信に対応します。
-- 選択した接続先設定は microSD の `/sampler/stackchan_peers.json` に自動保存され、再起動後も引き継がれます。
+- **`ALL (Broadcast)`** での全台同時送信に加え、複数台の MAC アドレスを個別チェックしての選択送信に対応し、microSD の `/sampler/stackchan_peers.json` に自動保存されます。
+- **3 段階シンクロダンス連動（v1.2.0）**: 演奏状態に応じて 16 バイト ESP-NOW パケットにダンスモードを自動付与（Baseline のみ = **左右首振り Sway** / カスタム 90s 1 ページ = **八の字 ∞ Figure-8** / 声ループ再生・EFCT・カスタム 2 ページ以上 = **V 字ホップ V-Hop**）し、CLAP / CRASH / 上段アクセント打鍵時は専用アクセントフラグを送信します。
 
 ---
 
