@@ -14,6 +14,8 @@
 | **Web Flasher (KANTAN Sampler)** | <https://u-tanick.github.io/kantan-play-core-for-stackchan-idf-beat-dance/> |
 | **Web Flasher (Stack-chan)** | <https://u-tanick.github.io/stackchan-idf-beat-dance/> |
 
+![Beat Dance Edition システム全体図](docs/images/system_overview.png)
+
 ---
 
 ## クイックスタート (Web Flasher & セットアップ)
@@ -55,6 +57,8 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 | **`Fn2`** | 統一ミュート制御：`MUTE` / `RESTORE`（OR 復元で手動 ON 中のパッドを維持）/ `550ms` 長押しで `CLEAR` |
 | **`Fn3`** | 各ページの `FREE` モード切替 |
 
+![TB-303 / TR-808 / TR-909 パッドレイアウト図解](docs/images/kantan_303_808_909_layouts.png)
+
 ### 2. トップ行グローバル操作・ボイスルーパー・ビジュアライザ
 
 どの演奏ページからでもアクセスできるグローバル操作行と、リアルタイム可視化キャンバスを搭載しています。
@@ -78,6 +82,8 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 | **音色・変調** | `FIL` / `GATE` / `ROBOT` / `DLY` | フィルター / トランスゲート / 130.8 Hz クリーンサイン・リングモジュレータ (`ROBOT`) / ディレイ |
 | **ビートリピート** | `REP 4` / `REP 2` / `REP 1` / `REP 0.5` | 4 拍〜0.5 拍のステップ同期ビートリピート |
 
+![モード構成 & EFCT 12 パッド DJ エフェクトボード図解](docs/images/kantan_modes_and_efct.png)
+
 ### 4. ハードウェア操作チートシート
 
 | 操作子 | 割り当て機能 |
@@ -87,6 +93,8 @@ PC に開発環境を入れなくても、Google Chrome / Microsoft Edge から�
 | **`ENC2`（回転 / 押込み）** | ラッチ式スピード／ピッチ変更（`0.60x` 〜 `1.50x`） / 押込みで **`1.00x` 即リセット** |
 | **`ENC3`（回転）** | ライブ BPM 調整（`60` 〜 `200`、デフォルト BPM は緑ハイライト表示） |
 | **`SIDE_1` / `SIDE_2`** | 32 種類のビートパターン選択 |
+
+![KANTAN Play core ハードウェア操作ガイド](docs/images/kantan_hardware_controls.png)
 
 ### 5. マルチ Stack-chan 無線スキャン & ターゲット選択 (Step 6)
 

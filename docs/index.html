@@ -332,6 +332,50 @@
       max-width: 470px;
     }
 
+    .visual-guide-list {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .visual-guide-figure {
+      background: rgba(11, 15, 26, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 14px;
+      padding: 0.85rem;
+    }
+    .visual-guide-figure figcaption {
+      font-size: 0.86rem;
+      font-weight: 700;
+      color: var(--cyan);
+      margin-bottom: 0.6rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .visual-guide-figure figcaption span.open-hint {
+      font-size: 0.76rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .visual-guide-figure a {
+      display: block;
+      text-decoration: none;
+    }
+    .visual-guide-img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+      border: 1px solid rgba(34, 211, 238, 0.28);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .visual-guide-img:hover {
+      border-color: var(--green);
+      transform: translateY(-1px);
+    }
+
     footer {
       text-align: center;
       color: var(--muted);
@@ -491,6 +535,43 @@
           <h3>✨ EFCT 12パッド DJボード（ROBOT搭載）</h3>
           <p><code>ROBOT</code>（130.8Hz クリーン・リングモジュレーター）/ <code>RISE</code> / <code>JET</code> / <code>SP-UP x1.5</code> / <code>SP-DWN x0.5</code> / <code>FIL</code> / <code>GATE</code> / <code>DLY</code> の掛け合わせ対応。<span class="key">Fn3</span>で <code>HOLD ⇔ LATCH</code> 切替。</p>
         </div>
+      </div>
+    </section>
+
+    <!-- Visual Guide -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-badge green">VISUAL GUIDE</span>
+        <h2>手描き図解マニュアル（ハードウェア・EFCT・3モード配置）</h2>
+      </div>
+      <div class="visual-guide-list">
+        <figure class="visual-guide-figure">
+          <figcaption>
+            <span>1. ハードウェア操作 &amp; ダイヤル／ボタン配置</span>
+            <span class="open-hint">クリックで拡大表示</span>
+          </figcaption>
+          <a href="./images/kantan_hardware_controls.png" target="_blank" rel="noopener">
+            <img src="./images/kantan_hardware_controls.png" alt="KANTAN Play core ハードウェア操作ガイド" class="visual-guide-img" loading="lazy">
+          </a>
+        </figure>
+        <figure class="visual-guide-figure">
+          <figcaption>
+            <span>2. 演奏モード構成 &amp; EFCT 12 パッド DJ ボード</span>
+            <span class="open-hint">クリックで拡大表示</span>
+          </figcaption>
+          <a href="./images/kantan_modes_and_efct.png" target="_blank" rel="noopener">
+            <img src="./images/kantan_modes_and_efct.png" alt="KANTAN Sampler モード構成および EFCT 12 パッド DJ エフェクトボード図解" class="visual-guide-img" loading="lazy">
+          </a>
+        </figure>
+        <figure class="visual-guide-figure">
+          <figcaption>
+            <span>3. TB-303 / TR-808 / TR-909 パッドレイアウト一覧</span>
+            <span class="open-hint">クリックで拡大表示</span>
+          </figcaption>
+          <a href="./images/kantan_303_808_909_layouts.png" target="_blank" rel="noopener">
+            <img src="./images/kantan_303_808_909_layouts.png" alt="TB-303 / TR-808 / TR-909 パッドレイアウト図解" class="visual-guide-img" loading="lazy">
+          </a>
+        </figure>
       </div>
     </section>
 
