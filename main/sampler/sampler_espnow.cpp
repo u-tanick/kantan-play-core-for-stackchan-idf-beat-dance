@@ -467,10 +467,11 @@ static void tx_task_func(void*)
                              (item.beat.event_type == BEAT_EVENT_SECTION);
       if (important || (uint32_t)(now - s_last_tx_log_ms) >= 1000u) {
         s_last_tx_log_ms = now;
-        printf("[KP:TX_BEAT] seq=%u type=%u part=%u note=%u vel=%u bpm=%.1f flags=0x%02X dst=%s ok=%lu fail=%lu\n",
+        printf("[KP:TX_BEAT] seq=%u type=%u part=%u note=%u vel=%u bpm=%.1f dm=%u flags=0x%02X dst=%s ok=%lu fail=%lu\n",
                (unsigned)item.beat.seq_num, (unsigned)item.beat.event_type, (unsigned)item.beat.part_id,
                (unsigned)item.beat.note_number, (unsigned)item.beat.velocity,
-               item.beat.bpm_x10 / 10.0f, (unsigned)item.beat.flags,
+               item.beat.bpm_x10 / 10.0f, (unsigned)BEAT_FLAG_GET_DANCE(item.beat.flags),
+               (unsigned)item.beat.flags,
                bcast ? "BCAST" : "UCAST",
                (unsigned long)s_tx_ok_count, (unsigned long)s_tx_fail_count);
       }

@@ -3122,7 +3122,7 @@ static void service_master_speed_loop(uint32_t now);
 static void service_master_speed_ui(uint32_t now);
 static void reset_master_speed(bool reset_latch = false);
 static uint16_t beat_dance_bpm_x10(void);
-static uint8_t beat_dance_flags(bool live_hit);
+static uint8_t beat_dance_flags(bool live_hit, bool accent = false);
 static uint32_t background_expected_frame(uint32_t loop_pos_ms, uint32_t frames);
 static void fx_set_active(uint8_t index, bool active);
 static void fx_pad_press(int pad);
@@ -5267,21 +5267,59 @@ static uint8_t beat_dance_key_mood(void)
   return BEAT_KEY_MOOD_PACK(true, minor, harmony_key());
 }
 
-static uint8_t beat_dance_flags(bool live_hit)
+static uint8_t beat_dance_compute_mode(void)
+{
+  const bool page_303 = (tb303_looper.active_mask != 0)
+                     || (tb303_looper.hold_auto_mask != 0)
+                     || (tb303_looper.key_held_mask != 0);
+  const bool page_808 = (ep90s_state.synth_mask != 0)
+                     || (ep90s_state.drum_mask != 0)
+                     || (ep90s_state.hold_auto_synth_mask != 0)
+                     || (ep90s_state.hold_auto_drum_mask != 0)
+                     || (ep90s_state.hold_synth_mask != 0)
+                     || (ep90s_state.hold_drum_mask != 0);
+  const bool page_909 = (tr909_rhythm.groove_mask != 0)
+                     || (tr909_rhythm.fill_mask != 0)
+                     || (tr909_rhythm.hold_auto_mask != 0)
+                     || (tr909_rhythm.hold_raw_mask != 0);
+  const uint8_t active_custom_pages = (uint8_t)((page_303 ? 1u : 0u)
+                                              + (page_808 ? 1u : 0u)
+                                              + (page_909 ? 1u : 0u));
+  const bool voice_active = voice_loop_is_audible();
+  const bool efct_active = (fx_active_mask != 0);
+  if (voice_active || efct_active || active_custom_pages >= 2u) {
+    return DANCE_MODE_VHOP;
+  }
+  if (active_custom_pages == 1u) {
+    return DANCE_MODE_FIGURE8;
+  }
+  return DANCE_MODE_SWAY;
+}
+
+static uint8_t beat_dance_flags(bool live_hit, bool accent)
 {
   uint8_t f = 0;
-  if (loop_playing || sampler_music_player_t::isPlaying() || any_90s_toggle_playing()) f |= BEAT_FLAG_PLAYING;
+  if (loop_playing || sampler_music_player_t::isPlaying() || any_90s_engine_running()) f |= BEAT_FLAG_PLAYING;
   if (beat_format == beat_format_t::audio) f |= BEAT_FLAG_AUDIO_BEAT;
   if (live_hit) f |= BEAT_FLAG_LIVE_HIT;
+  if (accent) f |= BEAT_FLAG_ACCENT;
   f |= (uint8_t)((current_loop_section & 0x03u) << BEAT_FLAG_SECTION_SHIFT);
+  f |= BEAT_FLAG_PACK_DANCE(beat_dance_compute_mode());
   return f;
 }
 
 static uint8_t beat_dance_step_phase(uint32_t now_ms)
 {
-  if (!loop_playing || !loop_length_fixed || loop_length_msec == 0) return 0;
-  const uint32_t pos = loop_pos_ms(now_ms);
-  return (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+  if (loop_playing && loop_length_fixed && loop_length_msec > 0) {
+    const uint32_t pos = loop_pos_ms(now_ms);
+    return (uint8_t)(((uint64_t)pos * 64u / loop_length_msec) & 0x3Fu);
+  }
+  if (standalone_90s_clock_origin_msec != 0u && any_90s_engine_running()) {
+    const uint32_t bar_ms = std::max<uint32_t>(750u, voice_loop_bar_ms());
+    const uint32_t pos = (now_ms - standalone_90s_clock_origin_msec) % bar_ms;
+    return (uint8_t)(((uint64_t)pos * 64u / bar_ms) & 0x3Fu);
+  }
+  return 0;
 }
 
 static void play_sample_once(int pad, uint32_t source_offset_frames = 0,
@@ -27479,9 +27517,10 @@ static void trigger_tr909_pad(uint8_t pad, bool live_performance, uint8_t veloci
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
+  const bool is_909_accent = (pad == 0u || pad == 2u || pad == 11u);
   espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
                             beat_dance_bpm_x10(),
-                            beat_dance_flags(live_performance));
+                            beat_dance_flags(live_performance, is_909_accent));
 }
 
 static void trigger_tr808_pad(uint8_t pad, bool live_performance, uint8_t velocity)
@@ -27536,9 +27575,10 @@ static void trigger_tr808_pad(uint8_t pad, bool live_performance, uint8_t veloci
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
+  const bool is_808_accent = (pad == 0u || pad == 11u);
   espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
                             beat_dance_bpm_x10(),
-                            beat_dance_flags(live_performance));
+                            beat_dance_flags(live_performance, is_808_accent));
 }
 
 static void trigger_beat_pad(uint8_t pad, bool live_performance, uint8_t velocity)
@@ -27591,9 +27631,10 @@ static void trigger_beat_pad(uint8_t pad, bool live_performance, uint8_t velocit
   beat_voice_live[selected] = live_performance;
   beat_voice_age[selected] = beat_voice_age_counter++;
   if (beat_voice_age_counter == 0) { beat_voice_age_counter = 1; }
+  const bool is_beat_accent = (pad == 3u || pad == 9u || pad == 10u);
   espnow::enqueueDrumPadHit(pad, sanitize_beat_velocity(velocity),
                             beat_dance_bpm_x10(),
-                            beat_dance_flags(live_performance));
+                            beat_dance_flags(live_performance, is_beat_accent));
 }
 
 static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_flags,
@@ -27678,7 +27719,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
     }
     espnow::enqueueSynthPadHit(bd_part, pad, notes[0], bd_vel,
                                beat_dance_bpm_x10(),
-                               beat_dance_flags(live_performance));
+                               beat_dance_flags(live_performance, live_performance && pad < 4u));
     return;
   }
 
@@ -27803,7 +27844,7 @@ static void trigger_synth_pad(performance_page_t page, uint8_t pad, int chord_fl
   }
   espnow::enqueueSynthPadHit(bd_part, pad, notes[0], bd_vel,
                              beat_dance_bpm_x10(),
-                             beat_dance_flags(live_performance));
+                             beat_dance_flags(live_performance, live_performance && pad < 4u));
 }
 
 static bool touch_play_supported_page(void)
@@ -31761,7 +31802,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           trigger_tr909_pad(slot, true, velocity);
           if (pad == 0) {
             espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
-                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+                                       beat_dance_bpm_x10(), beat_dance_flags(true, true));
           }
         }
         tr909_rhythm.hold_raw_mask |= (uint16_t)(1u << pad);
@@ -31808,7 +31849,7 @@ static void performance_pad_press(int pad, uint8_t velocity = beat_velocity_defa
           if (pad == 0 && pad_now_on) {
             // Crash toggle ON onset: Stack-chan Crash Banzai cue (note 9)
             espnow::enqueueSynthPadHit(BEAT_PART_DRUM_OTHER, 0, 9, velocity,
-                                       beat_dance_bpm_x10(), beat_dance_flags(true));
+                                       beat_dance_bpm_x10(), beat_dance_flags(true, true));
           }
           service_tr909_rhythm(now);
         } else {

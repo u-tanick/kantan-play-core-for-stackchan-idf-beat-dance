@@ -91,12 +91,24 @@ typedef enum {
 #define BEAT_KEY_MOOD_IS_MINOR(v) (((v) & 0x80u) != 0)
 #define BEAT_KEY_MOOD_KEY(v)      ((uint8_t)((v) & 0x0Fu))
 
+// 3-Tier Synchronized Dance Mode (packed in flags bits 6..7; 0 is backward-compatible default)
+typedef enum {
+    DANCE_MODE_SWAY           = 0, // Baseline only: calm horizontal sway
+    DANCE_MODE_FIGURE8        = 1, // 1 custom 90s page active: silky Figure-8 Lissajous
+    DANCE_MODE_VHOP           = 2, // Voice Loop OR EFCT OR >=2 custom pages: high-energy V-Hop
+} beat_dance_mode_t;
+
 // Flags byte bit definitions
 #define BEAT_FLAG_PLAYING         0x01u
 #define BEAT_FLAG_AUDIO_BEAT      0x02u
 #define BEAT_FLAG_LIVE_HIT        0x04u
+#define BEAT_FLAG_ACCENT          0x08u // CLAP / CRASH / Top-Row upward head-pop accent
 #define BEAT_FLAG_SECTION_SHIFT   4u
 #define BEAT_FLAG_SECTION_MASK    0x30u
+#define BEAT_FLAG_DANCE_SHIFT     6u
+#define BEAT_FLAG_DANCE_MASK      0xC0u
+#define BEAT_FLAG_PACK_DANCE(m)   ((uint8_t)(((uint8_t)(m) & 0x03u) << BEAT_FLAG_DANCE_SHIFT))
+#define BEAT_FLAG_GET_DANCE(f)    ((uint8_t)(((uint8_t)(f) & BEAT_FLAG_DANCE_MASK) >> BEAT_FLAG_DANCE_SHIFT))
 
 #pragma pack(push, 1)
 typedef struct {
